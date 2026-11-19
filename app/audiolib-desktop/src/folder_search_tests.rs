@@ -5,6 +5,110 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 #[test]
+fn search_revision_drift_refreshes_before_or_after_joining_multiple_pages() {
+    for change_after in [1, 2] {
+        let revision = Cell::new(7);
+        let calls = Cell::new(0);
+        let guard = SearchRevisionGuard::new(Some(revision.get()));
+        let mut request = SearchRequest {
+            limit: 2,
+            ..Default::default()
+        };
+        let result = result_window::load_forward(
+            &mut request,
+            &AtomicBool::new(false),
+            |_| {
+                guard.search(
+                    || Some(revision.get()),
+                    || {
+                        let call = calls.get() + 1;
+                        calls.set(call);
+                        if call == change_after {
+                            revision.set(8);
+                        }
+                        Ok(audiolib_core::SearchPage {
+                            results: vec![AudioFile::from(audiolib_core::AudioFileData {
+                                id: call,
+                                ..Default::default()
+                            })],
+                            returned_count: 1,
+                            total_count: 2,
+                            total_count_exact: true,
+                            ..Default::default()
+                        })
+                    },
+                )
+            },
+            |_| {},
+        );
+        if change_after == 1 {
+            assert!(matches!(result, Err(audiolib_core::Error::Cancelled)));
+            assert_eq!(calls.get(), 1, "The obsolete second query must not run");
+        } else {
+            assert_eq!(result.unwrap().page.results.len(), 2);
+        }
+        assert!(guard.requires_refresh(Some(revision.get())));
+        assert!(
+            guard.requires_refresh(Some(7)),
+            "A detected internal invalidation remains distinct from user cancellation"
+        );
+    }
+}
+
+#[test]
+fn search_revision_refresh_does_not_swallow_provider_cancellation_or_single_pages() {
+    let cancelled = SearchRevisionGuard::new(Some(7));
+    let result = cancelled.search(|| Some(7), || Err(audiolib_core::Error::Cancelled));
+    assert!(matches!(result, Err(audiolib_core::Error::Cancelled)));
+    assert!(!cancelled.requires_refresh(Some(7)));
+
+    let single = SearchRevisionGuard::new(Some(7));
+    single
+        .search(|| Some(7), || Ok(audiolib_core::SearchPage::default()))
+        .unwrap();
+    assert!(
+        !single.requires_refresh(Some(8)),
+        "One completed query does not join rows across separate provider calls"
+    );
+
+    let unknown = SearchRevisionGuard::new(None);
+    for _ in 0..2 {
+        unknown
+            .search(|| None, || Ok(audiolib_core::SearchPage::default()))
+            .unwrap();
+    }
+    assert!(
+        !unknown.requires_refresh(None),
+        "An unavailable revision token is not evidence of internal invalidation"
+    );
+
+    let unavailable = SearchRevisionGuard::new(Some(7));
+    unavailable
+        .search(|| Some(7), || Ok(audiolib_core::SearchPage::default()))
+        .unwrap();
+    let result = unavailable.search(|| None, || panic!("Unverified rows must not be joined"));
+    assert!(matches!(result, Err(audiolib_core::Error::Cancelled)));
+    assert!(!unavailable.requires_refresh(None));
+    assert!(!unavailable.requires_refresh(Some(7)));
+
+    let missing_final = SearchRevisionGuard::new(Some(7));
+    for _ in 0..2 {
+        missing_final
+            .search(|| Some(7), || Ok(audiolib_core::SearchPage::default()))
+            .unwrap();
+    }
+    assert!(!missing_final.requires_refresh(None));
+    assert!(matches!(
+        missing_final.finish(None, Ok(())),
+        Err(audiolib_core::Error::Cancelled)
+    ));
+    assert!(matches!(
+        missing_final.finish::<()>(None, Err(audiolib_core::Error::Cancelled)),
+        Err(audiolib_core::Error::Cancelled)
+    ));
+}
+
+#[test]
 fn search_updates_navigation_counts_and_preserves_cross_folder_choices() {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
@@ -119,11 +223,14 @@ fn child_search_navigation() {
         .unwrap();
     let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
     let ui = AppWindow::new().unwrap();
+    let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
+    // The navigation checks below assert English status messages.
+    config.language = "en".into();
     let controller = Controller::new(
         &ui,
         provider.clone(),
         engine.handle(),
-        AppConfig::load_in(root.join("preferences")).unwrap(),
+        config,
         PlaybackConfig::default(),
     );
     // A validation failure must supersede both queued and already-running searches.
@@ -545,6 +652,7 @@ fn child_facet_publication() {
     controller.search_folders_computed(&ui, failed, Err("Later folder error".into()));
     controller.search_folders_computed(&ui, failed, Ok(folders("must stay hidden", 10)));
     assert_eq!(ui.get_status(), "Page failed");
+    assert!(!ui.get_folder_counts_pending());
     assert_eq!(ui.get_folders(), old_model);
     assert!(
         controller
@@ -562,10 +670,11 @@ fn child_facet_publication() {
     let facets_first = pending_publication(&controller, &ui);
     controller.search_folders_computed(&ui, facets_first, Ok(folders("facets first", 2)));
     assert_eq!(ui.get_folders(), old_model);
-    ui.set_status("Updating folders".into());
+    ui.set_status("Page is usable".into());
     controller.search_page_published(&ui, facets_first, true);
     assert_eq!(ui.get_folders(), old_model);
-    assert_eq!(ui.get_status(), "Updating folders");
+    assert!(ui.get_folder_counts_pending());
+    assert_eq!(ui.get_status(), "Page is usable");
     controller.reload_tree();
     let c = controller.clone();
     let window = ui.as_weak();
@@ -596,25 +705,28 @@ fn child_facet_publication() {
                 return;
             }
             match next.get() {
-                0 if ui.get_status().starts_with("Ready") => {
+                0 if !ui.get_folder_counts_pending() => {
                     assert_eq!(ui.get_folders().row_count(), 1);
                     assert_eq!(ui.get_folders().row_data(0).unwrap().path, "facets first");
                     assert_eq!(ui.get_folders().row_data(0).unwrap().count, "2");
                     let old_model = ui.get_folders();
                     let page_first = pending_publication(&c, &ui);
-                    ui.set_status("Updating folders".into());
+                    ui.set_status("Page is usable".into());
                     c.search_page_published(&ui, page_first, true);
                     assert_eq!(ui.get_folders(), old_model);
-                    assert_eq!(ui.get_status(), "Updating folders");
+                    assert!(ui.get_folder_counts_pending());
+                    assert_eq!(ui.get_status(), "Page is usable");
                     // Failure from the previous query cannot overwrite this query.
                     c.search_folders_computed(&ui, facets_first, Err("Stale failed facets".into()));
-                    assert_eq!(ui.get_status(), "Updating folders");
+                    assert!(ui.get_folder_counts_pending());
+                    assert_eq!(ui.get_status(), "Page is usable");
                     c.search_folders_computed(&ui, page_first, Ok(folders("page first", 3)));
                     assert_eq!(ui.get_folders(), old_model);
-                    assert_eq!(ui.get_status(), "Updating folders");
+                    assert!(ui.get_folder_counts_pending());
+                    assert_eq!(ui.get_status(), "Page is usable");
                     next.set(1);
                 }
-                1 if ui.get_status().starts_with("Ready") => {
+                1 if !ui.get_folder_counts_pending() => {
                     assert_eq!(ui.get_folders().row_data(0).unwrap().path, "page first");
                     assert_eq!(ui.get_folders().row_data(0).unwrap().count, "3");
                     assert!(
@@ -681,7 +793,7 @@ fn child_facet_publication() {
                     c.search_page_published(&ui, range_generation.get(), true);
                     next.set(4);
                 }
-                4 if ui.get_status().starts_with("Ready") => {
+                4 if !ui.get_folder_counts_pending() => {
                     assert!(!ui.get_searching());
                     assert_eq!(
                         c.search_generation.load(Ordering::Acquire),
@@ -897,7 +1009,9 @@ fn child_million_record_gui_navigation_sample() {
                 slint::quit_event_loop().unwrap();
                 return;
             }
-            let ready = !ui.get_searching() && ui.get_status().starts_with("Ready");
+            let ready = !ui.get_searching()
+                && !ui.get_folder_counts_pending()
+                && ui.get_status().starts_with("Ready");
             match next_stage.get() {
                 0 if ready
                     && ui.get_folders().row_count() > 0

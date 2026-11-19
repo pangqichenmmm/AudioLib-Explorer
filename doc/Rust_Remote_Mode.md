@@ -121,10 +121,17 @@ settings files load as local mode):
   once to `settings.json.pre-profiles`. When an older client later edits `mode`/`server_url`
   directly, those fields win on the next load (an unknown URL becomes a new profile).
   Migration is idempotent.
-- Tokens are per profile in the same DPAPI `secrets.bin` (`profiles: {id: {token}}`);
+- Tokens are per profile in the same DPAPI `secrets.bin` (`profiles: {id: {token, server_url?}}`);
   the old single token moves to the first profile, and the top-level `token` stays the
   active profile's for older clients. An older client that rewrites `secrets.bin` drops
   the map; the next start migrates its single token again.
+- New saves bind profile tokens and the mirrored legacy token (`token_server_url`)
+  to the canonical API address, preserving path-prefix case. Legacy unbound files
+  remain readable. If credentials save but settings do not, mismatched tokens are
+  quarantined before any network use, including after restart; matching profiles
+  and the raw records needed for repair remain available. An explicit replacement
+  token or a matching address repairs the binding. Saving an unresolved mismatch
+  fails rather than forwarding its token or dropping unrelated credentials.
 - The 「音效库管理」 window (see *Desktop usage*) lists 本地素材库 and every profile
   and edits exactly the selected one; editing never switches the source. Save on a
   non-active profile only stores settings (no runtime reset); on the active profile a
@@ -557,11 +564,29 @@ its root status cache and never touches the NAS). Each root carries `online`, `s
 online, and the older `available`/`reachable` names are accepted as `online`
 (`RemoteRoot::state()`).
 
-| State | Header | Notice / status |
+| State | Data-source label | Notice / status |
 |---|---|---|
 | all online | — | — |
-| `waking` (no answer from the disk for > 5 s) | `· disk waking: <root>` | no notice; playback of its records shows the waking hint at once |
+| `waking` (no answer from the disk for > 5 s) | no waking suffix | no notice; playback of its records shows the live audition wait hint at once |
 | `offline` | `· root offline: <root>` | offline roots with their reason; their records stay listed (not missing), cached copies still play (shown when no revision notice is pending) |
+
+The accent-colored source label appears at the native window's bottom right. It does
+not repeat the cached `waking` state: the separate foreground audition wait hint
+indicates an actual pending audio request. Offline-root warnings still precede the
+longer server/library identity so they remain readable when the label is elided;
+the tooltip retains the complete identity. Root polling and the status displayed in
+the library management dialog are unchanged.
+
+2026-11-13 beta correction: the cached root warning could appear after the actual
+audition wait and remain until a later revision poll. The footer now keeps only the
+live audition hint for waking; offline warnings and management-page root states
+remain available. Three desktop regressions passed for wait completion/cancellation,
+stale callbacks, mixed root states, both languages and Classic / Studio footer
+layout. The final desktop ASIO strict Clippy and format checks also passed after
+the accompanying AI tag-button change. Evidence: `.rust-validation/wake-hint-single-status/`.
+No server, root-polling, audio transport or library-write behavior changed; those
+unchanged paths retain their previous acceptance identity. Real NAS sleep cycles
+were not forced for this UI correction.
 
 The Data source dialog lists each root with its status (warning color when offline), and
 `remote test` lists `N roots: name status; …`. An offline root does **not** mark its
@@ -588,6 +613,15 @@ refreshes. After the first response it counts as a transient error (3 bounded re
 like `503`). A `404` means the file is missing on a reachable root: "the server cannot
 find this file in its root <name>: moved, renamed or deleted". `remote download` and
 drag-out report the same message.
+
+Snapshot-based audio details, Waveform, audition previews and original-file downloads
+send `X-AudioLib-Library-Id` from the opened cache. The server validates a supplied
+identity against the same pinned AppState used to serve the response, including HEAD,
+Range and conditional reads. A mismatch returns `409 LIBRARY_CHANGED` before opening
+the other library's file. Memory-cache reuse also compares the source library identity.
+Older clients may omit the header; an older server that ignores it must be upgraded
+to provide this atomic read protection. Discovery and snapshot synchronization remain
+unbound so they can discover and open a replacement library.
 
 ## Writes in server mode
 
@@ -848,6 +882,31 @@ any shared cache entry alive.
    `Retry-After`). With a user-configured WebDAV URL for the root a failed server stream
    falls back to WebDAV (original file); while `/roots` reports the root offline WebDAV is
    tried first.
+   The bottom-right foreground wake hint (white in the dark theme) belongs to the
+   current audition, so search completion and background sync cannot replace it.
+   The adjacent accent-colored data-source label does not duplicate the server's
+   cached `waking` state. The live hint clears when the stream is ready,
+   fails or is cancelled, and on selection, task or source changes. Old queued
+   updates cannot restore a cancelled hint or clear the next audition's hint.
+   Cancelling an old stream during a selection change stops its reader quietly;
+   it is not a playback failure. Genuine current-stream errors remain visible.
+   Once playback recovers, the status bar removes its own previous error without
+   replacing newer search or Metadata feedback. Late snapshots from an older
+   source or transport cannot restore the cancelled error or consume the next
+   confirmed audition update.
+
+   2026-11-13 cancellation correction: explicit stream cancellation now uses the
+   existing typed read interruption. An absent fetch worker and real source failures
+   remain I/O errors. The status worker commits its error, audition and progress
+   publication state only after validating the queued snapshot, so superseded
+   callbacks cannot consume a later recovery or overwrite unconfirmed GUI drafts.
+   Selected Windows MSVC ASIO validation passed: strict Clippy for the remote and
+   desktop packages, four remote-stream regressions, two audio interruption
+   consumers and four desktop playback-feedback/button regressions. The unchanged
+   audio backend, AI provider/storage and library write paths retain their earlier
+   acceptance baselines; tests used owned fixtures and loopback streams. Package,
+   installed-startup and playback/IPC delivery evidence is recorded separately in
+   `.rust-validation/tag-button-polish-playback-status/`.
 9. **Waveform.** `GET /audio/{id}/waveform?buckets=<segment columns>&colors=1&start_frame=&end_frame=`
    with `Accept-Encoding: zstd` and `If-None-Match`, drawn independently of the audio:
    memory (per revision) → disk `cache/waveforms/server/<library>/<key>.json` + `.etag`

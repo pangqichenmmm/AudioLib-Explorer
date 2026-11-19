@@ -142,6 +142,8 @@ impl std::fmt::Debug for SourceAuth {
 pub struct StreamSource {
     pub url: String,
     pub auth: SourceAuth,
+    /// Snapshot identity for server API reads; WebDAV and legacy unbound callers omit it.
+    pub library_id: Option<String>,
     /// Wait for the response of each request ([`FIRST_BYTE_TIMEOUT`] by default).
     pub first_byte_timeout: Duration,
     /// `Some(duration)` for a `codec=flac` preview: decoded into a PCM WAV of that
@@ -157,6 +159,7 @@ impl StreamSource {
         Self {
             url: url.into(),
             auth,
+            library_id: None,
             first_byte_timeout: FIRST_BYTE_TIMEOUT,
             flac_duration: None,
             read_ahead: None,
@@ -489,7 +492,13 @@ impl Entry {
             if let Some(failure) = &state.failure {
                 return Err(io::Error::other(failure.to_string()));
             }
-            if state.cancelled || state.worker.is_none() {
+            if state.cancelled {
+                // Replacing a selection cancels its fetch before the audio worker
+                // receives the next Load. Its old decoder must stop quietly just
+                // like a read interrupted by Stop, rather than publish an I/O fault.
+                return Err(audiolib_core::read_interrupted_error());
+            }
+            if state.worker.is_none() {
                 return Err(io::Error::other("audio stream cancelled"));
             }
             Self::note_reader(&mut state, offset);
@@ -701,10 +710,25 @@ impl MemoryCache {
         length: Option<u64>,
         output: &mut dyn io::Write,
     ) -> io::Result<bool> {
+        self.copy_complete_for_library(url, None, etag, length, output)
+    }
+
+    pub(crate) fn copy_complete_for_library(
+        &self,
+        url: &str,
+        library_id: Option<&str>,
+        etag: &str,
+        length: Option<u64>,
+        output: &mut dyn io::Write,
+    ) -> io::Result<bool> {
         let found = self
             .entries()
             .iter()
-            .find(|entry| entry.source.url == url && entry.source.flac_duration.is_none())
+            .find(|entry| {
+                entry.source.url == url
+                    && entry.source.flac_duration.is_none()
+                    && entry.source.library_id.as_deref() == library_id
+            })
             .cloned();
         let Some(entry) = found else {
             return Ok(false);
@@ -1405,6 +1429,9 @@ pub fn probe_stream(source: &StreamSource) -> Result<StreamProbe> {
     if let Some(value) = source.auth.header() {
         request = request.header("Authorization", &value);
     }
+    if let Some(identity) = &source.library_id {
+        request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
+    }
     let mut response = request
         .call()
         .map_err(|error| RemoteError::from_transport(error, url))?;
@@ -1492,6 +1519,9 @@ fn fetch(
         let mut request = agent.get(url).header("Range", &range);
         if let Some(value) = entry.source.auth.header() {
             request = request.header("Authorization", &value);
+        }
+        if let Some(identity) = &entry.source.library_id {
+            request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
         }
         if let Some(etag) = &if_range {
             request = request.header("If-Range", etag);
@@ -1699,6 +1729,9 @@ fn fetch_flac(
         let mut request = agent.get(&url);
         if let Some(value) = entry.source.auth.header() {
             request = request.header("Authorization", &value);
+        }
+        if let Some(identity) = &entry.source.library_id {
+            request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
         }
         request
     })
@@ -2164,6 +2197,10 @@ mod tests {
         let server = {
             let (bytes, log, calls) = (bytes.clone(), log.clone(), calls.clone());
             TestServer::start(move |request| {
+                assert_eq!(
+                    request.header("x-audiolib-library-id"),
+                    Some("resume-library")
+                );
                 note(request, &log);
                 let response = serve(request, &bytes, "\"v1\"");
                 if calls.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -2173,7 +2210,11 @@ mod tests {
                 }
             })
         };
-        let stream = start("4", format!("{}/s", server.url));
+        let client = crate::RemoteClient::new(&server.url, "secret-token")
+            .unwrap()
+            .with_library_id("resume-library")
+            .unwrap();
+        let stream = MemoryStream::start(&cache(), "4", client.stream_source(1)).unwrap();
         stream.wait_complete(Duration::from_secs(10)).unwrap();
         assert_eq!(read_all(&stream), *bytes);
         let log = log.lock().unwrap();
@@ -2182,6 +2223,51 @@ mod tests {
             log[1],
             ("bytes=100000-".to_owned(), Some("\"v1\"".to_owned()))
         );
+    }
+
+    #[test]
+    fn identical_stream_urls_and_etags_do_not_share_bytes_across_library_bindings() {
+        let server = TestServer::start(|request| {
+            let fill = match request.header("x-audiolib-library-id") {
+                Some("library-a") => 11,
+                Some("library-b") => 42,
+                _ => return TestResponse::json(409, r#"{"error_code":"LIBRARY_CHANGED"}"#),
+            };
+            serve(request, &[fill; 64], "\"same-validator\"")
+        });
+        let cache = cache();
+        let client = crate::RemoteClient::new(&server.url, "").unwrap();
+        let source_a = client
+            .clone()
+            .with_library_id("library-a")
+            .unwrap()
+            .stream_source(1);
+        let source_b = client
+            .with_library_id("library-b")
+            .unwrap()
+            .stream_source(1);
+        assert_eq!(probe_stream(&source_a).unwrap().total, Some(64));
+        let first = MemoryStream::start(&cache, "shared-key", source_a.clone()).unwrap();
+        first.wait_complete(Duration::from_secs(5)).unwrap();
+        let reused = MemoryStream::start(&cache, "shared-key", source_a.clone()).unwrap();
+        assert!(first.shares_buffer_with(&reused));
+        assert_eq!(read_all(&reused), vec![11; 64]);
+        assert!(
+            !cache
+                .copy_complete_for_library(
+                    &source_a.url,
+                    Some("library-b"),
+                    "\"same-validator\"",
+                    Some(64),
+                    &mut Vec::new()
+                )
+                .unwrap()
+        );
+        let second = MemoryStream::start(&cache, "shared-key", source_b).unwrap();
+        second.wait_complete(Duration::from_secs(5)).unwrap();
+        assert!(!first.shares_buffer_with(&second));
+        assert_eq!(read_all(&second), vec![42; 64]);
+        assert_eq!(read_all(&first), vec![11; 64]);
     }
 
     /// Serves `old` (ETag v1, cut after 100 kB) on the first request and `new` (v2) after.
@@ -2206,13 +2292,19 @@ mod tests {
         let stream = start("5", format!("{}/s", server.url));
         ready(&stream);
         // A decoder is reading the first version: it must not get bytes of the second.
-        let _reader = stream.reader().unwrap();
+        let mut reader = stream.reader().unwrap();
         assert!(matches!(
             stream.wait_complete(Duration::from_secs(10)),
             Err(RemoteError::Changed(_))
         ));
         assert!(stream.is_failed());
         assert!(stream.reader().is_err());
+        // Cancelling after a real source-version failure must not relabel it as
+        // an intentional read interruption and hide the actual fault.
+        stream.cancel();
+        reader.seek(SeekFrom::Start(200_000)).unwrap();
+        let error = audiolib_core::Error::Io(reader.read(&mut [0; 16]).unwrap_err());
+        assert!(!error.is_read_interrupted(), "{error}");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -2592,7 +2684,8 @@ mod tests {
         assert!(wait_until(|| !stream.is_active()));
         let started = Instant::now();
         reader.seek(SeekFrom::Start(1_900_000)).unwrap();
-        assert!(reader.read(&mut [0; 16]).is_err());
+        let error = audiolib_core::Error::Io(reader.read(&mut [0; 16]).unwrap_err());
+        assert!(error.is_read_interrupted(), "{error}");
         assert!(started.elapsed() < Duration::from_secs(2));
         // The bytes that had arrived are still readable.
         reader.seek(SeekFrom::Start(0)).unwrap();
@@ -2603,6 +2696,61 @@ mod tests {
             stream.wait_complete(Duration::from_secs(1)),
             Err(RemoteError::Cancelled)
         ));
+    }
+
+    #[test]
+    fn cancelling_a_stream_interrupts_an_already_waiting_decoder_read() {
+        let bytes = data(256 * 1024, 6);
+        let server = TestServer::start(move |request| {
+            serve(request, &bytes, "\"v1\"").slow(16 * 1024, Duration::from_secs(5))
+        });
+        let stream = start("cancel-waiting-reader", format!("{}/s", server.url));
+        ready(&stream);
+        assert!(wait_until(|| stream.is_buffered(0, 16 * 1024)));
+        let mut reader = stream.reader().unwrap();
+        // Stay inside the minimum seek-jump distance, so the read waits for
+        // sequential body data instead of starting another ranged request.
+        reader.seek(SeekFrom::Start(60_000)).unwrap();
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (finished, result) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            finished.send(reader.read(&mut [0; 16])).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            result.recv_timeout(Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let cancelled_at = Instant::now();
+        stream.cancel();
+        let error = audiolib_core::Error::Io(
+            result
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .unwrap_err(),
+        );
+        assert!(error.is_read_interrupted(), "{error}");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_stopped_fetch_without_explicit_cancellation_remains_an_io_failure() {
+        let bytes = data(256 * 1024, 7);
+        let server = TestServer::start(move |request| {
+            serve(request, &bytes, "\"v1\"").slow(16 * 1024, Duration::from_secs(5))
+        });
+        let stream = start("stopped-fetch-reader", format!("{}/s", server.url));
+        ready(&stream);
+        assert!(wait_until(|| stream.is_buffered(0, 16 * 1024)));
+        let mut reader = stream.reader().unwrap();
+        // A reader can outlive the last stream handle. With no explicit cancel
+        // intent, missing bytes remain a real failure instead of a quiet Stop.
+        drop(stream);
+        reader.seek(SeekFrom::Start(60_000)).unwrap();
+        let error = audiolib_core::Error::Io(reader.read(&mut [0; 16]).unwrap_err());
+        assert!(!error.is_read_interrupted(), "{error}");
     }
 
     #[test]

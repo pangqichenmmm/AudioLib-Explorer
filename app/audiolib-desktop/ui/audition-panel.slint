@@ -1,10 +1,11 @@
 // app/audiolib-desktop/ui/audition-panel.slint
 import { ComboBox } from "std-widgets.slint";
+import { LineEdit as NativeLineEdit } from "std-widgets.slint";
 import { Theme, ThemedSlider as Slider, ThemedLineEdit as LineEdit } from "theme.slint";
 
 /// One time-ruler tick: its position as a fraction of the visible range and, on
 /// major ticks, the time label drawn beside it.
-export struct RulerTick { fraction: float, label: string, major: bool }
+export struct RulerTick { fraction: float, label: string, major: bool, label-index: int }
 
 // Text formats shared by the hover, scrub and remaining-time readouts.
 global Clock {
@@ -15,7 +16,7 @@ global Clock {
         let ms = floor(max(0, seconds) * 1000);
         return Clock.pad2(floor(ms / 60000)) + ":" + Clock.pad2(Math.mod(floor(ms / 1000), 60)) + "." + Clock.pad3(Math.mod(ms, 1000));
     }
-    // Two fixed decimals, the Pitch / Rate field format published by the controller.
+    // Rounded hundredths for Pitch, Rate and selection duration.
     public pure function fixed2(value: float) -> string {
         let hundredths = Math.round(abs(value) * 100);
         let part = Math.mod(hundredths, 100);
@@ -43,7 +44,58 @@ component Tip inherits Rectangle {
         ? root.anchor-height + 6px * Theme.ui-scale - (1 - self.shown) * 3px * Theme.ui-scale
         : -self.height - 6px * Theme.ui-scale + (1 - self.shown) * 3px * Theme.ui-scale;
     background: Theme.tooltip; border-width: 1px; border-color: Theme.strong-border; border-radius: 3px * Theme.ui-scale;
-    tip-text := Text { text: root.text; color: Theme.ink; font-size: Theme.font(10); horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+    tip-text := Text { text: root.text; color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(10); horizontal-alignment: center; vertical-alignment: center; accessible-role: none; }
+}
+
+// Track hover even while unavailable, but only activate a gesture that began
+// enabled and remained enabled. Loading/EOF can otherwise arm a held pointer.
+component GuardedActionArea inherits TouchArea {
+    in property <bool> available: true;
+    property <bool> armed: false;
+    callback activated();
+    mouse-cursor: root.available ? pointer : default;
+    changed available => { if !root.available { root.armed = false; } }
+    clicked => {
+        let activate = root.armed && root.available;
+        root.armed = false;
+        if activate { root.activated(); }
+    }
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.cancel { root.armed = false; return; }
+        if event.button != PointerEventButton.left { return; }
+        if event.kind == PointerEventKind.down { root.armed = root.available; }
+        else if event.kind == PointerEventKind.up { root.armed = false; }
+    }
+}
+
+// Transport and monitoring actions fire once on release, as in Classic. Native
+// key repeat must not alternate playback or a monitoring toggle while held.
+component ActionKeyScope inherits FocusScope {
+    in property <bool> keyboard-active: true;
+    property <string> held-key;
+    out property <bool> held: root.held-key != "";
+    callback activated();
+    changed enabled => { if !root.enabled { root.held-key = ""; } }
+    changed keyboard-active => { if !root.keyboard-active { root.held-key = ""; } }
+    changed has-focus => { if !root.has-focus { root.held-key = ""; } }
+    key-pressed(event) => {
+        if event.text == Key.Escape && root.held { root.held-key = ""; return accept; }
+        if root.enabled && root.keyboard-active && (event.text == " " || event.text == Key.Return) {
+            if !root.held && !event.repeat { root.held-key = event.text; }
+            return accept;
+        }
+        reject
+    }
+    key-released(event) => {
+        if root.enabled && root.keyboard-active && (event.text == " " || event.text == Key.Return) {
+            if root.held-key == event.text {
+                root.held-key = "";
+                root.activated();
+            }
+            return accept;
+        }
+        reject
+    }
 }
 
 component Tool inherits Rectangle {
@@ -59,6 +111,7 @@ component Tool inherits Rectangle {
     in property <int> tip-align: 0;
     in property <bool> enabled: true;
     in property <bool> active: false;
+    in property <bool> checkable: false;
     in property <bool> primary: false;
     in property <bool> subtle: false;
     in property <length> icon-size: 20px * Theme.ui-scale;
@@ -71,7 +124,7 @@ component Tool inherits Rectangle {
     callback clicked();
     width: 32px * Theme.ui-scale; height: 32px * Theme.ui-scale; border-radius: 5px * Theme.ui-scale;
     property <bool> hovered: hit.has-hover && root.enabled;
-    property <bool> pressed: hit.pressed && root.enabled;
+    property <bool> pressed: (hit.pressed || focus.held) && root.enabled;
     property <bool> tip-ready: false;
     property <bool> show-alt: root.alt && root.alt-icon.width > 0;
     property <color> ink: root.primary ? Theme.on-accent : (root.active ? Theme.accent-hover : Theme.ink);
@@ -85,7 +138,8 @@ component Tool inherits Rectangle {
     opacity: root.enabled ? 1 : 0.4;
     animate background, border-color { duration: Theme.motion-fast; easing: ease-out; }
     animate opacity { duration: Theme.motion-base; easing: ease-out; }
-    accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
+    accessible-role: button; accessible-label: root.label; accessible-description: root.hint;
+    accessible-enabled: root.enabled; accessible-checkable: root.checkable; accessible-checked: root.active;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     forward-focus: focus;
     if root.primary: Rectangle {
@@ -114,20 +168,20 @@ component Tool inherits Rectangle {
             animate opacity, width { duration: Theme.motion-base; easing: ease-out; }
             animate colorize { duration: Theme.motion-fast; }
         }
-        if root.icon.width == 0: Text { text: root.symbol; color: root.ink; font-size: root.symbol-size; horizontal-alignment: center; vertical-alignment: center; animate color { duration: Theme.motion-fast; } }
+        if root.icon.width == 0: Text { text: root.symbol; color: Theme.text(4, !root.enabled ? 3 : root.pressed ? 14 : root.hovered ? 4 : root.primary ? 10 : root.active ? 6 : 0, root.ink); font-size: root.symbol-size; horizontal-alignment: center; vertical-alignment: center; animate color { duration: Theme.motion-fast; } }
     }
-    focus := FocusScope { enabled: root.enabled; key-pressed(event) => { if root.keyboard-active && (event.text == " " || event.text == Key.Return) { root.clicked(); return accept; } reject } }
+    focus := ActionKeyScope { enabled: root.enabled; keyboard-active: root.keyboard-active; activated => { root.clicked(); } }
     // Hover is tracked while disabled too, so the tooltip can say why.
-    hit := TouchArea {
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { if root.enabled { root.clicked(); } }
+    hit := GuardedActionArea {
+        available: root.enabled;
+        activated => { root.clicked(); }
         changed has-hover => { if !self.has-hover { root.tip-ready = false; } }
     }
     Timer { interval: Theme.tooltip-delay; running: root.show-tip && hit.has-hover && !root.tip-ready; triggered => { root.tip-ready = true; } }
     Tip {
         z: 10; anchor-width: root.width; anchor-height: root.height; align: root.tip-align;
         text: root.label + (root.hint != "" ? "  ·  " + root.hint : "");
-        show: root.tip-ready && !hit.pressed;
+        show: root.tip-ready && !hit.pressed && !focus.held;
     }
 }
 // Play / Pause. The triangle splits into two bars (and joins back) by moving its
@@ -148,7 +202,7 @@ component PlayToggle inherits Rectangle {
     callback clicked();
     width: 32px * Theme.ui-scale; height: 30px * Theme.ui-scale;
     property <bool> hovered: hit.has-hover && root.enabled;
-    property <bool> pressed: hit.pressed && root.enabled;
+    property <bool> pressed: (hit.pressed || focus.held) && root.enabled;
     property <bool> tip-ready: false;
     // 0 draws Play, 1 draws Pause; values between are the morph.
     property <float> morph: root.playing ? 1 : 0;
@@ -166,7 +220,7 @@ component PlayToggle inherits Rectangle {
     }
     opacity: root.enabled ? 1 : 0.4;
     animate opacity { duration: Theme.motion-base; easing: ease-out; }
-    accessible-role: button; accessible-label: root.label; accessible-enabled: root.enabled;
+    accessible-role: button; accessible-label: root.label; accessible-description: root.hint; accessible-enabled: root.enabled;
     accessible-action-default => { root.activate(); }
     forward-focus: focus;
     // While playing, a quiet halo marks the live transport.
@@ -218,20 +272,39 @@ component PlayToggle inherits Rectangle {
         }
     }
     // A mouse click does not claim focus, so Space keeps serving the result list.
-    focus := FocusScope { enabled: root.enabled; key-pressed(event) => { if event.text == " " || event.text == Key.Return { root.activate(); return accept; } reject } }
-    hit := TouchArea {
-        mouse-cursor: root.enabled ? pointer : default;
-        clicked => { root.activate(); }
+    focus := ActionKeyScope { enabled: root.enabled; activated => { root.activate(); } }
+    hit := GuardedActionArea {
+        available: root.enabled;
+        activated => { root.activate(); }
         changed has-hover => { if !self.has-hover { root.tip-ready = false; } }
     }
     Timer { interval: Theme.tooltip-delay; running: hit.has-hover && !root.tip-ready; triggered => { root.tip-ready = true; } }
     Tip {
         z: 10; anchor-width: root.width; anchor-height: root.height; align: root.tip-align;
         text: root.label + (root.hint != "" ? "  ·  " + root.hint : "");
-        show: root.tip-ready && !hit.pressed;
+        show: root.tip-ready && !hit.pressed && !focus.held;
     }
 }
-component Caption inherits Text { color: Theme.dim; font-size: Theme.font(11); vertical-alignment: center; }
+component Caption inherits Text { color: Theme.text(4, 1, Theme.dim); font-size: Theme.font(11); vertical-alignment: center; }
+
+component ClassicTransformField inherits Rectangle {
+    in property <string> input-label;
+    in property <bool> enabled <=> edit.enabled;
+    in-out property <string> text <=> edit.text;
+    out property <bool> has-focus: edit.has-focus;
+    callback accepted <=> edit.accepted;
+    forward-focus: edit;
+    edit := NativeLineEdit {
+        accessible-label: root.input-label;
+        width: root.width; height: root.height;
+    }
+    height: max(24px * Theme.ui-scale, Theme.font(12) + 6px * Theme.ui-scale);
+    if root.has-focus && root.enabled: Rectangle {
+        x: 4px * Theme.ui-scale; y: parent.height - 2px * Theme.ui-scale;
+        width: parent.width - 8px * Theme.ui-scale; height: 2px * Theme.ui-scale;
+        background: Theme.accent;
+    }
+}
 
 // A Pitch / Rate entry: type a value and press Enter, or step it with the mouse
 // wheel or Up / Down (Shift for fine steps). The controller rejects out-of-range
@@ -437,10 +510,10 @@ component OutputPill inherits Rectangle {
             }
         }
         Text {
-            min-width: 0px; overflow: elide; vertical-alignment: center; font-size: Theme.font(10); color: Theme.dim;
-            text: root.idle ? (root.chinese ? "输出空闲" : "Output idle") : root.backend + (!root.compact && root.rate != "" ? " · " + root.rate : "");
+            min-width: 0px; overflow: elide; vertical-alignment: center; font-size: Theme.font(10); color: Theme.text(4, 1, Theme.dim);
+            text: root.failed ? (root.chinese ? "播放异常" : "Playback error") : root.idle ? (root.chinese ? "输出空闲" : "Output idle") : root.backend + (!root.compact && root.rate != "" ? " · " + root.rate : "");
         }
-        if root.xruns > 0: Text { text: root.xruns + " xruns"; color: Theme.warning; font-size: Theme.font(10); vertical-alignment: center; }
+        if root.xruns > 0: Text { text: root.xruns + " xruns"; color: Theme.text(4, 8, Theme.warning); font-size: Theme.font(10); vertical-alignment: center; }
     }
     hit := TouchArea {
         mouse-cursor: pointer; clicked => { root.clicked(); }
@@ -573,11 +646,13 @@ export component PlayedRegion {
         background: root.tint;
         opacity: root.faded ? 0.5 : 1;
         animate opacity { duration: Theme.motion-slow; }
-        Rectangle { x: 0px; width: parent.width; y: parent.height - 3px * Theme.ui-scale; height: 3px * Theme.ui-scale; background: Theme.accent; }
+        Rectangle { x: 0px; width: parent.width; y: parent.height - self.height; height: 1px; background: Theme.dim.mix(Theme.accent, 0.8).with-alpha(0.62); }
     }
 }
 
 component ClassicTool inherits Rectangle {
+    in property <color> primary-tone: Theme.primary-button;
+    in property <color> primary-hover-tone: Theme.primary-button-hover;
     in property <string> symbol;
     in property <image> icon;
     in property <string> label;
@@ -633,12 +708,12 @@ component ClassicTool inherits Rectangle {
         width: root.width; height: root.height;
         border-radius: 5px * Theme.ui-scale;
         background: root.primary
-            ? (root.pressed ? Theme.accent.darker(0.18) : (root.hovered ? Theme.accent-hover : Theme.accent))
+            ? (root.pressed ? root.primary-tone.darker(0.18) : (root.hovered ? root.primary-hover-tone : root.primary-tone))
             : root.active
-                ? (root.pressed ? Theme.selected : Theme.checked)
+                ? (root.pressed ? Theme.selected : root.hovered ? Theme.hover : Theme.checked)
                 : (root.pressed ? Theme.trough : (root.hovered ? Theme.hover : Theme.raised.mix(Theme.player, 0.3)));
         border-width: 1px;
-        border-color: root.primary || root.active ? Theme.accent : (root.hovered ? Theme.strong-border : Theme.player-border);
+        border-color: root.primary ? root.primary-tone : root.active ? (root.hovered ? Theme.accent-hover : Theme.accent) : (root.hovered ? Theme.strong-border : Theme.player-border);
         animate background, border-color, y { duration: Theme.motion-fast; easing: ease-out; }
         property <color> ink: root.primary ? Theme.on-accent : (root.active ? Theme.accent-hover : Theme.ink);
         property <length> glyph: min(19px * Theme.ui-scale, max(10px * Theme.ui-scale, root.height - 6px * Theme.ui-scale)) - (root.pressed ? 2px * Theme.ui-scale : 0px);
@@ -647,11 +722,12 @@ component ClassicTool inherits Rectangle {
             x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
             animate width, height, colorize { duration: Theme.motion-fast; easing: ease-out; }
         }
-        if root.icon.width == 0: Text {
+        if root.icon.width == 0 && root.symbol != "": Text {
             text: root.symbol; color: face.ink; font-size: Theme.font(14);
             horizontal-alignment: center; vertical-alignment: center;
             animate color { duration: Theme.motion-fast; }
         }
+        @children
         if root.flashing: Rectangle {
             width: parent.width; height: parent.height; border-radius: 5px * Theme.ui-scale;
             background: Theme.ink.with-alpha(0.18 * (1 - root.flash));
@@ -666,7 +742,7 @@ component ClassicTool inherits Rectangle {
                 return accept;
             }
             if root.keyboard-active && (event.text == " " || event.text == Key.Return) {
-                if !root.keyboard-held { root.held-key = event.text; }
+                if !root.keyboard-held && !event.repeat { root.held-key = event.text; }
                 return accept;
             }
             reject
@@ -714,6 +790,65 @@ component ClassicTool inherits Rectangle {
         show: root.tip-ready && !hit.pressed && !root.keyboard-held;
     }
 }
+// Both players offer discrete monitoring only when the source and output support it.
+component MonitorModeButton inherits ClassicTool {
+    in property <bool> chinese;
+    in property <int> source-channels;
+    in property <int> output-channels;
+    in property <bool> mono;
+    in property <bool> stereo-pair;
+    callback select-mode(bool, bool);
+    property <bool> multi-available: root.source-channels > 2 && root.output-channels > 2;
+    property <bool> stereo-only: root.source-channels == 2 && root.output-channels > 2;
+    property <bool> is-mono: !root.stereo-only && (root.mono || root.output-channels == 1 || (root.source-channels == 1 && !root.stereo-pair));
+    property <bool> is-multi: root.multi-available && !root.is-mono && !root.stereo-pair;
+    property <string> mode-name: root.is-mono ? "MONO" : root.is-multi ? "MULTI" : "STEREO";
+    property <string> next-mode: root.is-multi ? "STEREO" : !root.is-mono ? "MONO" : root.multi-available ? "MULTI" : "STEREO";
+    checkable: !root.multi-available;
+    active: root.is-mono || root.is-multi;
+    enabled: root.output-channels != 1 && !root.stereo-only;
+    label: root.multi-available || root.stereo-only ? (root.chinese ? "监听模式" : "Monitor mode") : (root.chinese ? "单声道监听" : "Mono monitoring");
+    hint: root.stereo-only ? (root.chinese ? "双声道素材 · 立体声监听" : "Stereo source · Stereo monitoring")
+        : !root.enabled ? (root.chinese ? "设备只有一个输出声道" : "Device has one output channel")
+        : root.mode-name + (root.chinese ? " · 点击切换到 " : " · Switch to ") + root.next-mode;
+    clicked => { root.select-mode(root.next-mode == "MONO", root.next-mode == "STEREO"); }
+    width: 20px * Theme.ui-scale + Theme.font(11) * 4.5;
+    HorizontalLayout {
+        alignment: center; spacing: 3px * Theme.ui-scale;
+        Image {
+            width: 13px * Theme.ui-scale; height: self.width; y: (parent.height - self.height) / 2;
+            source: root.is-multi ? @image-url("icons/monitor-multi.svg") : root.is-mono ? @image-url("icons/monitor-mono.svg") : @image-url("icons/monitor-stereo.svg");
+            colorize: root.active ? Theme.accent : Theme.dim; accessible-role: none;
+        }
+        Text {
+            text: root.mode-name;
+            font-size: Theme.font(11); font-weight: 700; letter-spacing: 0.55px * Theme.ui-scale;
+            color: Theme.text(4, root.active ? 6 : 0, root.active ? Theme.accent-hover : Theme.ink);
+            vertical-alignment: center; accessible-role: none;
+        }
+    }
+}
+
+// Paint-only overlay; the selection surface retains all input and cursor ownership.
+component WaveHoverGuide inherits Rectangle {
+    in property <length> pointer-x;
+    in property <float> seconds;
+    Rectangle { x: clamp(root.pointer-x, 0px, parent.width - 1px); y: 0px; width: 1px; height: parent.height; background: Theme.ink.with-alpha(0.68); }
+    Rectangle {
+        y: 3px * Theme.ui-scale; height: max(16px * Theme.ui-scale, stamp.preferred-height + 2px);
+        width: stamp.preferred-width + 8px * Theme.ui-scale;
+        x: clamp(root.pointer-x + self.width + 5px <= root.width ? root.pointer-x + 4px : root.pointer-x - self.width - 4px, 0px, max(0px, root.width - self.width));
+        background: Theme.tooltip.with-alpha(0.94); border-radius: 3px * Theme.ui-scale;
+        drop-shadow-blur: 3px; drop-shadow-offset-y: 1px; drop-shadow-color: #00000070;
+        stamp := Text {
+            width: parent.width; height: parent.height; text: Clock.format(root.seconds); accessible-role: text; accessible-value: self.text;
+            color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(10);
+            font-family: Theme.font-family == "" ? "Consolas" : Theme.font-family;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
+    }
+}
+
 // One shared SVG vocabulary is used by the native cursor bridge and the
 // paint-only fallback. Cursor size follows system DPI, independently of GUI zoom.
 // Hotspots are expressed in unscaled 20x20 source pixels.
@@ -725,8 +860,7 @@ component WaveformPointer inherits Image {
     image-fit: contain; accessible-role: none;
 }
 
-// The plot and its independent feedback row share one gesture owner. The row
-// never participates in source-time mapping, even for a very narrow selection.
+// Plot coordinates map directly to source time; the grip occupies a separate dock slot.
 component WaveSelectionOverlay inherits Rectangle {
     in property <bool> enabled;
     in property <bool> seek-enabled;
@@ -747,7 +881,6 @@ component WaveSelectionOverlay inherits Rectangle {
     in property <bool> shift-held;
     in property <int> cancel-revision;
     callback committed(float,float);
-    callback cleared();
     callback drag-requested();
     callback drag-ended();
     callback cancel-requested();
@@ -755,8 +888,12 @@ component WaveSelectionOverlay inherits Rectangle {
     callback zoom-at(float,float);
     callback cursor-changed(MouseCursor);
     callback pointer-feedback-changed();
-    out property <length> feedback-height: 26px * Theme.ui-scale;
-    out property <length> plot-height: max(1px, root.height - root.feedback-height);
+    in property <Point> feedback-offset;
+    in property <length> feedback-width;
+    // Keep the drag handle stationary as preparation, progress and hover hints change.
+    out property <length> preferred-feedback-width: (root.chinese ? 182px : 206px) * max(Theme.ui-scale, Theme.font(10) / 10px);
+    property <bool> show-grip-label: root.feedback-width >= 14.5 * Theme.font(10);
+    out property <bool> show-feedback: root.shown-active || root.is-preparing || root.export-state != 0;
     out property <bool> gesture: root.mode != 0;
     out property <bool> hovered: hit.has-hover;
     out property <length> pointer-x: clamp(hit.mouse-x, 0px, root.width);
@@ -822,18 +959,23 @@ component WaveSelectionOverlay inherits Rectangle {
     property <bool> left-wins: root.near-left && (!root.near-right || abs(hit.mouse-x - root.left-x) <= abs(hit.mouse-x - root.right-x));
     property <bool> inside: root.selection-active && hit.mouse-x > root.left-x && hit.mouse-x < root.right-x;
     property <bool> grip-gesture: root.mode == 6 || root.mode == 7;
-    property <length> paint-x: root.grip-gesture || (root.mode == 0 && grip.has-hover) ? grip-frame.x + grip.mouse-x : hit.mouse-x;
+    property <length> paint-x: root.grip-gesture || (root.mode == 0 && grip.has-hover) ? feedback.x + grip-frame.x + grip.mouse-x : hit.mouse-x;
     property <length> paint-y: root.grip-gesture || (root.mode == 0 && grip.has-hover) ? feedback.y + grip-frame.y + grip.mouse-y : hit.mouse-y;
     // Ownership never reads paint geometry: the feedback text depends on the
     // pointer kind and can change its row's layout. Snapshot the grip origin at
     // Down, then use only input-local coordinates and that value while captured.
     property <length> grip-origin-x;
     property <length> grip-origin-y;
-    property <bool> hit-in-frame: hit.mouse-x >= 0px && hit.mouse-x <= root.width && hit.mouse-y >= 0px && hit.mouse-y <= root.height;
-    property <bool> grip-in-frame: root.grip-origin-x + grip.mouse-x >= 0px && root.grip-origin-x + grip.mouse-x <= root.width && root.grip-origin-y + grip.mouse-y >= 0px && root.grip-origin-y + grip.mouse-y <= root.height;
+    pure function owns-point(px: length, py: length) -> bool {
+        return (px >= 0px && px <= root.width && py >= 0px && py <= root.height)
+            || (root.show-feedback && px >= root.feedback-offset.x && px <= root.feedback-offset.x + root.feedback-width
+                && py >= root.feedback-offset.y && py <= root.feedback-offset.y + 24px * Theme.ui-scale);
+    }
+    property <bool> hit-in-frame: root.owns-point(hit.mouse-x, hit.mouse-y);
+    property <bool> grip-in-frame: root.owns-point(root.grip-origin-x + grip.mouse-x, root.grip-origin-y + grip.mouse-y);
     property <bool> pointer-owned: root.grip-gesture ? root.grip-in-frame
         : root.mode != 0 ? root.hit-in-frame
-        : grip.has-hover || (hit.has-hover && hit.mouse-y >= 0px && hit.mouse-y <= root.plot-height);
+        : grip.has-hover || (hit.has-hover && hit.mouse-y >= 0px && hit.mouse-y <= root.height);
     property <string> hint: root.pointer-kind == 2 || root.pointer-kind == 3 ? (root.chinese ? "松开试听选区 · Esc 取消本次框选" : "Release to audition · Esc cancels this selection")
         : root.pointer-kind == 4 ? (root.chinese ? "拖动调整起点 · 松开试听" : "Drag to adjust start · Release to audition")
         : root.pointer-kind == 5 ? (root.chinese ? "拖动调整终点 · 松开试听" : "Drag to adjust end · Release to audition")
@@ -846,9 +988,9 @@ component WaveSelectionOverlay inherits Rectangle {
         : root.pointer-kind == 10 ? (root.chinese ? "波形暂不可操作" : "Waveform is currently unavailable")
         : root.pointer-kind == 11 ? (root.chinese ? "拖到目标应用 · Esc 取消" : "Drop in the target application · Esc cancels")
         : root.shift-held ? (root.chinese ? "拖动重新框选 · 松开自动试听" : "Drag a new range · Release to audition")
-        : (root.chinese ? "拖动框选并试听 · 单击定位播放" : "Drag to select and audition · Click to seek and play");
+        : "";
     property <string> export-label: root.is-preparing ? (root.progress-text != "" ? root.progress-text : (root.chinese ? "正在准备 WAV…" : "Preparing WAV…"))
-        : root.export-state == 2 ? (root.chinese ? "WAV 已就绪，拖出导出" : "WAV ready; drag out to export")
+        : root.export-state == 2 ? (root.chinese ? "已就绪" : "Ready")
         : root.export-state == 3 ? (root.chinese ? "正在拖出 WAV" : "Dragging WAV")
         : root.export-state == 4 ? (root.chinese ? "已取消 · 再次拖出可重试" : "Cancelled · Drag again to retry")
         : root.export-state == 5 ? (root.progress-text != "" ? root.progress-text : (root.chinese ? "准备失败 · 再次拖出重试" : "Preparation failed · Drag again to retry"))
@@ -874,24 +1016,24 @@ component WaveSelectionOverlay inherits Rectangle {
     accessible-label: root.chinese ? "波形选区" : "Waveform selection";
     accessible-description: root.hint;
     if root.shown-active && root.shown-end > root.view-start && root.shown-start < root.view-end: Rectangle {
-        x: max(0px, root.left-x); y: 0px; width: max(0px, min(root.width, root.right-x) - self.x); height: root.plot-height;
+        x: max(0px, root.left-x); y: 0px; width: max(0px, min(root.width, root.right-x) - self.x); height: root.height;
         background: Theme.accent.with-alpha(0.24);
         accessible-role: text; accessible-label: root.chinese ? "选中的波形区域" : "Selected waveform region";
     }
     if root.shown-active && root.shown-start >= root.view-start && root.shown-start <= root.view-end: Rectangle {
-        x: clamp(round(root.left-x / 1px) * 1px, 0px, max(0px, root.width - 1px)); y: 0px; width: 1px; height: root.plot-height;
+        x: clamp(round(root.left-x / 1px) * 1px, 0px, max(0px, root.width - 1px)); y: 0px; width: 1px; height: root.height;
         background: root.pointer-kind == 4 ? Theme.accent-hover : Theme.ink.with-alpha(0.82);
         Rectangle { x: 0px; y: 0px; width: 5px * Theme.ui-scale; height: 1px; background: parent.background; accessible-role: none; }
         Rectangle { x: 0px; y: parent.height - 1px; width: 5px * Theme.ui-scale; height: 1px; background: parent.background; accessible-role: none; }
     }
     if root.shown-active && root.shown-end >= root.view-start && root.shown-end <= root.view-end: Rectangle {
-        x: clamp(round(root.right-x / 1px) * 1px - 1px, 0px, max(0px, root.width - 1px)); y: 0px; width: 1px; height: root.plot-height;
+        x: clamp(round(root.right-x / 1px) * 1px - 1px, 0px, max(0px, root.width - 1px)); y: 0px; width: 1px; height: root.height;
         background: root.pointer-kind == 5 ? Theme.accent-hover : Theme.ink.with-alpha(0.82);
         Rectangle { x: 1px - self.width; y: 0px; width: 5px * Theme.ui-scale; height: 1px; background: parent.background; accessible-role: none; }
         Rectangle { x: 1px - self.width; y: parent.height - 1px; width: 5px * Theme.ui-scale; height: 1px; background: parent.background; accessible-role: none; }
     }
     hit := TouchArea {
-        x: 0px; y: 0px; width: parent.width; height: root.plot-height;
+        x: 0px; y: 0px; width: parent.width; height: root.height;
         // Always track hover, including unavailable/seek-only plots. Every
         // mutation below separately checks the actual operation's availability.
         mouse-cursor: root.native-cursor ? crosshair : (root.pointer-kind > 0 && root.pointer-kind < 11 ? none : default);
@@ -935,22 +1077,21 @@ component WaveSelectionOverlay inherits Rectangle {
         }
     }
     feedback := Rectangle {
-        y: root.plot-height; width: parent.width; height: root.feedback-height;
-        background: Theme.player;
+        visible: root.show-feedback;
+        x: root.feedback-offset.x; y: root.feedback-offset.y; width: root.feedback-width; height: 24px * Theme.ui-scale;
         accessible-role: groupbox; accessible-label: root.chinese ? "波形选区操作" : "Waveform selection controls"; accessible-description: root.hint;
-        Rectangle { x: 0px; y: 0px; width: parent.width; height: 1px; background: Theme.player-border; accessible-role: none; }
         HorizontalLayout {
             padding-left: 4px * Theme.ui-scale; padding-right: 2px * Theme.ui-scale; padding-top: 1px; spacing: 5px * Theme.ui-scale;
             grip-frame := Rectangle {
                 visible: root.shown-active;
-                width: !root.shown-active ? 0px : (root.width < 460px * Theme.ui-scale ? 26px : 92px) * Theme.ui-scale;
+                width: !root.shown-active ? 0px : 25px * Theme.ui-scale + (root.show-grip-label ? grip-label.preferred-width : 0px);
                 height: 24px * Theme.ui-scale; background: grip.has-hover ? Theme.control-hover-surface : transparent; border-radius: 3px * Theme.ui-scale;
                 property <bool> tip-ready: false;
                 accessible-role: button; accessible-label: root.chinese ? "拖出选区 WAV" : "Drag selection as WAV";
                 accessible-enabled: root.enabled && root.selection-active && root.export-state != 3;
                 accessible-description: root.chinese ? "按住并拖出，导出当前选区；短选区也可使用此手柄" : "Press and drag to export the current selection; this handle also works for narrow ranges";
                 Image { source: @image-url("icons/export.svg"); colorize: Theme.accent-hover; width: 15px * Theme.ui-scale; height: self.width; x: 5px * Theme.ui-scale; y: (parent.height - self.height) / 2; }
-                if root.width >= 460px * Theme.ui-scale: Text { x: 25px * Theme.ui-scale; width: parent.width - self.x; height: parent.height; text: root.chinese ? "拖出 WAV" : "Drag WAV"; color: Theme.ink; font-size: Theme.font(10); vertical-alignment: center; accessible-role: none; }
+                grip-label := Text { visible: root.show-grip-label; x: 25px * Theme.ui-scale; height: parent.height; text: root.chinese ? "拖出 WAV" : "Drag WAV"; color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(10); vertical-alignment: center; accessible-role: none; }
                 grip := TouchArea {
                     changed has-hover => { if !self.has-hover { grip-frame.tip-ready = false; } }
                     mouse-cursor: root.native-cursor ? crosshair : (root.pointer-kind > 0 && root.pointer-kind < 11 ? none : default);
@@ -961,7 +1102,7 @@ component WaveSelectionOverlay inherits Rectangle {
                             if !root.enabled || !root.selection-active || root.export-state == 3 || root.mode != 0 { return; }
                             root.captured-start = root.view-start; root.captured-end = root.view-end;
                             root.captured-limit = max(0, root.captured-end);
-                            root.grip-origin-x = grip-frame.x;
+                            root.grip-origin-x = feedback.x + grip-frame.x;
                             root.grip-origin-y = feedback.y + grip-frame.y;
                             root.down-x = self.mouse-x; root.down-y = self.mouse-y;
                             root.mode = 6;
@@ -977,29 +1118,34 @@ component WaveSelectionOverlay inherits Rectangle {
                 Tip { z: 10; anchor-width: parent.width; anchor-height: parent.height; align: -1; text: root.hint; show: grip-frame.tip-ready && grip.has-hover && !root.gesture; }
             }
             if root.shown-active: Text {
-                width: (root.width >= 650px * Theme.ui-scale ? 245px : root.width >= 420px * Theme.ui-scale ? 190px : 82px) * Theme.ui-scale;
-                text: root.width >= 420px * Theme.ui-scale ? Clock.format(root.shown-start) + " – " + Clock.format(root.shown-end) + "  ·  " + Clock.format(root.shown-end - root.shown-start) : "Δ " + Clock.format(root.shown-end - root.shown-start);
-                color: Theme.ink; font-size: Theme.font(9); vertical-alignment: center; overflow: elide;
-                accessible-role: text; accessible-label: root.chinese ? "选区起点、终点和时长" : "Selection start, end and duration";
-                accessible-description: Clock.format(root.shown-start) + " – " + Clock.format(root.shown-end) + " · " + Clock.format(root.shown-end - root.shown-start);
+                width: self.preferred-width;
+                text: Clock.fixed2(max(0, root.shown-end - root.shown-start)) + " s";
+                color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(9); vertical-alignment: center; overflow: elide;
+                accessible-role: text; accessible-label: root.chinese ? "选区时长" : "Selection duration"; accessible-description: self.text;
             }
-            Text {
-                horizontal-stretch: 1; min-width: 0px; text: root.editing || root.mode >= 4 ? root.hint : root.export-label;
-                color: root.export-state == 5 && !root.gesture ? Theme.danger : root.export-state == 2 && !root.gesture ? Theme.accent-hover : Theme.dim;
-                font-size: Theme.font(9); vertical-alignment: center; overflow: elide;
+            status := Rectangle {
+                horizontal-stretch: 1; min-width: 0px;
+                property <string> message: root.editing || root.mode >= 4 ? root.hint : root.export-label;
                 accessible-role: text; accessible-label: root.chinese ? "波形导出状态" : "Waveform export status";
-                accessible-description: root.export-label;
+                accessible-description: self.message;
+                status-text := Text {
+                    width: parent.width; height: parent.height;
+                    text: root.editing && status.message != "" ? (root.chinese ? "松开试听" : "Release to audition") : status.message;
+                    color: root.export-state == 5 && !root.gesture ? Theme.text(4, 9, Theme.danger) : root.export-state == 2 && !root.gesture ? Theme.text(4, 4, Theme.accent-hover) : Theme.text(4, 1, Theme.dim);
+                    font-size: Theme.font(9); horizontal-alignment: right; vertical-alignment: center; overflow: elide; accessible-role: none;
+                }
+                property <bool> tip-ready: false;
+                status-hover := TouchArea {
+                    changed has-hover => { if !self.has-hover { status.tip-ready = false; } }
+                }
+                Timer { interval: Theme.tooltip-delay; running: status-hover.has-hover && !root.gesture && !status.tip-ready; triggered => { status.tip-ready = true; } }
+                Tip { anchor-width: parent.width; anchor-height: parent.height; align: 1; text: status-text.text; show: status.tip-ready && status-hover.has-hover && !root.gesture && status-text.preferred-width > parent.width; }
             }
             if root.is-preparing: Tool {
                 width: (root.chinese ? 42px : 52px) * Theme.ui-scale; height: 24px * Theme.ui-scale;
                 symbol: root.chinese ? "取消" : "Cancel"; symbol-size: Theme.font(10); subtle: true;
                 label: root.chinese ? "取消切片准备" : "Cancel slice preparation"; hint: "Esc"; tip-align: 1;
                 clicked => { root.cancel-gesture(); root.cancel-requested(); }
-            }
-            if root.shown-active: Tool {
-                width: 24px * Theme.ui-scale; height: 24px * Theme.ui-scale; symbol: "×"; symbol-size: Theme.font(14); subtle: true;
-                label: root.chinese ? "清除波形选区" : "Clear waveform selection"; hint: "Esc"; tip-align: 1;
-                clicked => { root.cancel-gesture(); root.cleared(); }
             }
         }
     }
@@ -1056,6 +1202,9 @@ component ClassicAuditionPanel inherits Rectangle {
     in property <string> name;
     in property <string> info;
     in property <string> output;
+    in property <string> output-backend;
+    in property <string> output-rate;
+    in property <int> output-xruns;
     in property <float> position;
     in property <float> duration;
     in property <string> time;
@@ -1074,6 +1223,9 @@ component ClassicAuditionPanel inherits Rectangle {
     in-out property <string> pitch-text: "0.00";
     in-out property <string> rate-text: "1.00";
     in-out property <bool> mono: false;
+    in-out property <bool> stereo-pair;
+    in property <int> monitor-source-channels;
+    in property <int> monitor-output-channels;
     in-out property <bool> repeat: false;
     callback play(); callback pause(); callback stop(); callback seek(float); callback seek-play(float);
     callback transform(string,string,bool,bool); callback volume(float);
@@ -1153,12 +1305,12 @@ component ClassicAuditionPanel inherits Rectangle {
         }
         return reject;
     }
-    height: root.compact ? 216px * Theme.ui-scale : 248px * Theme.ui-scale; background: Theme.player; border-width: 1px; border-color: Theme.player-border; border-radius: 7px * Theme.ui-scale;
-    VerticalLayout { padding: 9px * Theme.ui-scale; spacing: 5px * Theme.ui-scale;
+    height: (root.compact ? 176px : 204px) * Theme.ui-scale; background: Theme.player; border-width: 1px; border-color: Theme.player-border; border-radius: 7px * Theme.ui-scale;
+    VerticalLayout { padding: 6px * Theme.ui-scale; spacing: 3px * Theme.ui-scale;
         HorizontalLayout { height: 32px * Theme.ui-scale; spacing: 6px * Theme.ui-scale;
             Rectangle {
                 width: 141px * Theme.ui-scale; height: 32px * Theme.ui-scale;
-                background: Theme.trough; border-width: 1px; border-color: Theme.player-border; border-radius: 7px * Theme.ui-scale;
+                background: Theme.trough; border-radius: 5px * Theme.ui-scale;
                 HorizontalLayout { padding: 2px * Theme.ui-scale; spacing: 3px * Theme.ui-scale;
                     ClassicTool {
                         height: 28px * Theme.ui-scale; icon: @image-url("icons/start.svg");
@@ -1168,7 +1320,7 @@ component ClassicAuditionPanel inherits Rectangle {
                         clicked => { root.seek(0); }
                     }
                     ClassicTool {
-                        height: 28px * Theme.ui-scale; icon: @image-url("icons/play.svg");
+                        height: 28px * Theme.ui-scale; primary: root.state != 3; icon: @image-url("icons/play.svg");
                         label: root.chinese ? "播放" : "Play"; tip-align: -1; checkable: true;
                         active: root.transport-ready && root.state == 3;
                         enabled: root.transport-ready && root.state != 3;
@@ -1180,7 +1332,10 @@ component ClassicAuditionPanel inherits Rectangle {
                         clicked => { root.play(); }
                     }
                     ClassicTool {
-                        height: 28px * Theme.ui-scale; icon: @image-url("icons/pause.svg");
+                        height: 28px * Theme.ui-scale; primary: root.transport-ready && root.state == 3;
+                        primary-tone: Theme.accent-controls ? Theme.primary-button : Theme.mint;
+                        primary-hover-tone: Theme.accent-controls ? Theme.primary-button-hover : Theme.mint.brighter(0.15);
+                        icon: @image-url("icons/pause.svg");
                         label: root.chinese ? "暂停" : "Pause"; tip-align: -1; checkable: true;
                         active: root.transport-ready && root.state == 4;
                         enabled: root.transport-ready && root.state == 3;
@@ -1211,23 +1366,32 @@ component ClassicAuditionPanel inherits Rectangle {
             }
             Rectangle { width: 1px; background: Theme.player-border; }
             Caption { text: root.chinese ? "音高" : "Pitch"; }
-            LineEdit { width: 62px * Theme.ui-scale; text <=> root.pitch-text; enabled: root.ready; input-label: root.chinese ? "变调半音，回车或离开时应用" : "Pitch semitones, applied on Enter or focus loss"; changed has-focus => { if !self.has-focus && root.ready { root.transform(self.text, root.rate-text, root.mono, root.repeat); } } accepted => { root.transform(self.text, root.rate-text, root.mono, root.repeat); } }
+            ClassicTransformField { y: (parent.height - self.height) / 2; width: 24px * Theme.ui-scale + Theme.font(12) * 2.95; text <=> root.pitch-text; enabled: root.ready; input-label: root.chinese ? "变调半音，回车或离开时应用" : "Pitch semitones, applied on Enter or focus loss"; changed has-focus => { if !self.has-focus && root.ready { root.transform(self.text, root.rate-text, root.mono, root.repeat); } } accepted => { root.transform(self.text, root.rate-text, root.mono, root.repeat); } }
             Caption { text: root.chinese ? "半音" : "st"; }
             Caption { text: root.chinese ? "速度" : "Rate"; }
-            LineEdit { width: 57px * Theme.ui-scale; text <=> root.rate-text; enabled: root.ready; input-label: root.chinese ? "保持音高的播放速度，回车或离开时应用" : "Pitch-preserving speed, applied on Enter or focus loss"; changed has-focus => { if !self.has-focus && root.ready { root.transform(root.pitch-text, self.text, root.mono, root.repeat); } } accepted => { root.transform(root.pitch-text, self.text, root.mono, root.repeat); } }
+            ClassicTransformField { y: (parent.height - self.height) / 2; width: 24px * Theme.ui-scale + Theme.font(12) * 2.15; text <=> root.rate-text; enabled: root.ready; input-label: root.chinese ? "保持音高的播放速度，回车或离开时应用" : "Pitch-preserving speed, applied on Enter or focus loss"; changed has-focus => { if !self.has-focus && root.ready { root.transform(root.pitch-text, self.text, root.mono, root.repeat); } } accepted => { root.transform(root.pitch-text, self.text, root.mono, root.repeat); } }
             Caption { text: "×"; }
             ClassicTool { icon: @image-url("icons/reset.svg"); label: root.chinese ? "重置变调与速度" : "Reset Pitch / Rate"; hint: root.chinese ? "恢复 0 半音与 1× 速度" : "Restore 0 semitones and 1× speed"; clicked => { root.pitch-text = "0.00"; root.rate-text = "1.00"; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
             Rectangle { width: 1px; background: Theme.player-border; }
             Caption { text: root.chinese ? "音量" : "Volume"; }
             volume-control := Slider { input-label: root.chinese ? "音量" : "Volume"; min-width: 76px * Theme.ui-scale; max-width: 160px * Theme.ui-scale; horizontal-stretch: 1; minimum: -60; maximum: 0; step: 0.1; value <=> root.volume-db; changed => { root.volume(self.value); } }
             Caption { width: 66px * Theme.ui-scale; text: root.volume-label; horizontal-alignment: right; }
-            ClassicTool { width: 54px * Theme.ui-scale; symbol: root.chinese ? "单声道" : "Mono"; label: root.chinese ? "单声道监听" : "Mono monitoring"; active: root.mono; checkable: true; hint: root.mono ? (root.chinese ? "单声道监听已开启，点击关闭" : "Mono monitoring is on; click to turn off") : (root.chinese ? "单声道监听已关闭，点击开启" : "Mono monitoring is off; click to turn on"); clicked => { root.mono = !root.mono; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
-            Caption { horizontal-stretch: 1; min-width: 0px; text: root.output; overflow: elide; horizontal-alignment: right; font-size: Theme.font(9); }
+            MonitorModeButton {
+                height: max(24px * Theme.ui-scale, Theme.font(11) + 6px * Theme.ui-scale); y: (parent.height - self.height) / 2;
+                chinese: root.chinese; mono: root.mono; stereo-pair: root.stereo-pair;
+                source-channels: root.monitor-source-channels; output-channels: root.monitor-output-channels;
+                select-mode(mono, pair) => { root.mono = mono; root.stereo-pair = pair; root.transform(root.pitch-text, root.rate-text, mono, root.repeat); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            OutputPill {
+                chinese: root.chinese; backend: root.output-backend; rate: root.output-rate;
+                xruns: root.output-xruns; failed: root.state == 7; details: root.output;
+                clicked => { root.output-settings(); }
+            }
             ClassicTool { icon: @image-url("icons/peaks.svg"); label: root.chinese ? "波形显示设置" : "Peak display settings"; tip-align: 1; clicked => { root.peaks(); } }
-            ClassicTool { icon: @image-url("icons/settings.svg"); label: root.chinese ? "音频输出" : "Audio output"; tip-align: 1; clicked => { root.output-settings(); } }
         }
-        wave-frame := Rectangle { horizontal-stretch: 1; vertical-stretch: 1; min-height: (root.compact ? 45px : 70px) * Theme.ui-scale + 26px * Theme.ui-scale;
-            wave := Rectangle { x: 0px; y: 0px; width: parent.width; height: max(1px, parent.height - scrub.feedback-height); background: root.spectral ? Theme.spectral-canvas : Theme.normal-canvas; border-color: Theme.player-border; border-width: 1px; clip: true;
+        wave-frame := Rectangle { horizontal-stretch: 1; vertical-stretch: 1; min-height: (root.compact ? 45px : 70px) * Theme.ui-scale;
+            wave := Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: root.spectral && root.waveform-ready ? Theme.spectral-canvas : Theme.normal-canvas; border-color: Theme.player-border; border-width: 1px; clip: true;
                 accessible-role: groupbox; accessible-label: root.chinese ? "波形时间轴" : "Waveform timeline";
                 property <float> played-fraction: root.duration > 0 ? clamp((root.visual-position - root.shown-start) / max(0.001, root.shown-end - root.shown-start), 0, 1) : 0;
                 changed width => { root.resize(self.width / 1px, self.height / 1px); }
@@ -1237,7 +1401,7 @@ component ClassicAuditionPanel inherits Rectangle {
                     x: (root.view-start - root.shown-start) / root.shown-span * parent.width;
                     width: max(0px, (root.view-end - root.view-start) / root.shown-span * parent.width);
                 }
-                if !root.waveform-ready: Text { text: root.busy || root.missing || root.state == 1 || root.state == 7 ? root.unavailable : root.ready ? (root.spectral ? (root.chinese ? "正在分析频谱峰值…" : "Analyzing spectral peaks…") : (root.chinese ? "正在分析波形…" : "Analyzing waveform…")) : (root.play-on-single-click ? (root.chinese ? "单击声音即可试听" : "Click a sound to audition") : (root.chinese ? "选择声音查看波形 · 双击试听" : "Select a sound to view its waveform · Double-click to audition")); color: root.spectral ? #263238 : Theme.dim; horizontal-alignment: center; vertical-alignment: center; font-size: Theme.font(11); }
+                if !root.waveform-ready: Text { text: root.busy || root.missing || root.state == 1 || root.state == 7 ? root.unavailable : root.ready ? (root.spectral ? (root.chinese ? "正在分析频谱峰值…" : "Analyzing spectral peaks…") : (root.chinese ? "正在分析波形…" : "Analyzing waveform…")) : (root.play-on-single-click ? (root.chinese ? "单击声音即可试听" : "Click a sound to audition") : (root.chinese ? "选择声音查看波形 · 双击试听" : "Select a sound to view its waveform · Double-click to audition")); color: Theme.text(4, 1, Theme.dim); horizontal-alignment: center; vertical-alignment: center; font-size: Theme.font(11); }
                 // These overlays are paint-only, leaving click/scroll ownership to scrub.
                 if root.ready && root.duration > 0: PlayedRegion {
                     x: 0px; y: 0px; width: parent.width; height: parent.height;
@@ -1248,7 +1412,10 @@ component ClassicAuditionPanel inherits Rectangle {
                     x: wave.played-fraction * (parent.width - 1px); width: 1px;
                     background: root.spectral ? #f4faf7 : Theme.accent-hover;
                 }
-                if scrub.hovered && root.ready && root.selection-identity == "": Rectangle { x: scrub.pointer-x; width: 1px; background: #ffffff30; }
+                if scrub.hovered && !scrub.gesture && root.shown-end > root.shown-start && (root.ready || root.waveform-ready): WaveHoverGuide {
+                    width: parent.width; height: parent.height; pointer-x: scrub.pointer-x;
+                    seconds: root.shown-start + self.pointer-x / max(1px, self.width) * (root.shown-end - root.shown-start);
+                }
                 // Preserve current keyboard transport without changing the classic layout.
 
             }
@@ -1272,6 +1439,8 @@ component ClassicAuditionPanel inherits Rectangle {
                     reject
                 }
                 scrub := WaveSelectionOverlay {
+                        feedback-offset: { x: feedback-slot.absolute-position.x - self.absolute-position.x, y: feedback-slot.absolute-position.y - self.absolute-position.y };
+                        feedback-width: feedback-slot.width;
                         width: parent.width; height: parent.height;
                         enabled: root.waveform-ready && root.selection-identity != "" && !root.busy;
                         seek-enabled: root.ready && !root.busy && !root.missing;
@@ -1283,7 +1452,6 @@ component ClassicAuditionPanel inherits Rectangle {
                         export-state: root.selection-export-state; native-cursor: root.selection-native-cursor;
                         shift-held: root.selection-shift-held; cancel-revision: root.selection-cancel-revision;
                         committed(start, end) => { root.selection-committed(start, end); }
-                        cleared => { root.selection-cleared(); }
                         drag-requested => { root.selection-drag-requested(); }
                         drag-ended => { root.selection-drag-ended(); }
                         cancel-requested => { root.selection-cancel-requested(); }
@@ -1294,9 +1462,10 @@ component ClassicAuditionPanel inherits Rectangle {
                     }
             }
         }
-        Rectangle { height: 24px * Theme.ui-scale; accessible-role: groupbox; accessible-label: root.chinese ? "波形时间尺" : "Waveform time ruler";
-            for tick in 51: Rectangle { x: tick * (parent.width - 1px) / 50; width: 1px; height: Math.mod(tick,5) == 0 ? 9px * Theme.ui-scale : 4px * Theme.ui-scale; background: Theme.muted; }
-            for index in 11: Text { x: clamp(index * (parent.width - 1px)/10,0px,parent.width - self.width); y: 10px * Theme.ui-scale; width: 55px * Theme.ui-scale; height: 13px * Theme.ui-scale; text: root.ruler-label(index); color: Theme.dim; font-size: Theme.font(9); horizontal-alignment: index == 10 ? right : left; }
+        Rectangle { height: max(24px * Theme.ui-scale, 10px * Theme.ui-scale + Theme.font(10)); accessible-role: groupbox; accessible-label: root.chinese ? "波形时间尺" : "Waveform time ruler";
+            property <int> label-stride: self.width >= Theme.font(9) * 80 ? 1 : self.width >= Theme.font(9) * 40 ? 2 : 5;
+            for tick in 51: Rectangle { y: 0px; x: tick * (parent.width - 1px) / 50; width: 1px; height: (Math.mod(tick,5) == 0 ? 6px : 3px) * Theme.ui-scale; background: Theme.muted; }
+            for index in 11: Text { visible: Math.mod(index, parent.label-stride) == 0; width: min(self.preferred-width, parent.width * parent.label-stride / 15); x: clamp(index * (parent.width - 1px)/10 - self.width / 2, 0px, parent.width - self.width); y: 8px * Theme.ui-scale; height: parent.height - self.y; overflow: elide; text: root.ruler-label(index); color: Theme.text(4, 1, Theme.dim); font-size: Theme.font(9); horizontal-alignment: index == 10 ? right : left; }
             TouchArea { enabled: root.ready; mouse-cursor: pointer;
                 clicked => { root.seek-play(root.shown-start + clamp(self.mouse-x/self.width,0,1)*(root.shown-end - root.shown-start)); }
                 scroll-event(event) => { return root.wheel-zoom(event.delta-y, self.mouse-x / max(1px,self.width)); }
@@ -1311,16 +1480,24 @@ component ClassicAuditionPanel inherits Rectangle {
             ClassicTool { width: 38px * Theme.ui-scale; height: 18px * Theme.ui-scale; icon: @image-url("icons/fit.svg"); label: root.chinese ? "显示完整声音" : "Fit entire sound"; enabled: root.ready; clicked => { root.zoom-change(0); } }
         }
         HorizontalLayout { height: 25px * Theme.ui-scale; spacing: 12px * Theme.ui-scale;
-            Text { accessible-role: text; accessible-label: root.chinese ? "试听时间" : "Audition time"; width: 208px * Theme.ui-scale; text: root.time + "  /  " + root.end-time; color: Theme.ink; font-family: "Consolas"; font-size: Theme.font(14); vertical-alignment: center; }
+            Text { accessible-role: text; accessible-label: root.chinese ? "试听时间" : "Audition time"; width: 208px * Theme.ui-scale; height: 25px * Theme.ui-scale; text: root.time + "  /  " + root.end-time; color: Theme.text(4, 0, Theme.ink); font-family: Theme.font-family == "" ? "Consolas" : Theme.font-family; font-size: Theme.font(14); vertical-alignment: center; }
             Rectangle { width: 1px; background: Theme.player-border; }
             if root.state != 0 || root.missing || root.busy: Rectangle {
-                width: phase.preferred-width + 14px * Theme.ui-scale; height: 20px * Theme.ui-scale;
-                background: Theme.raised; border-radius: 4px * Theme.ui-scale;
+                width: phase.preferred-width + 14px * Theme.ui-scale; height: 20px * Theme.ui-scale; y: (25px * Theme.ui-scale - self.height) / 2;
+                property <color> phase-ink: root.missing || root.state == 7 ? Theme.text(4, 9, Theme.danger)
+                    : root.busy || root.buffering || root.state == 1 ? Theme.text(4, 8, Theme.warning)
+                    : root.state == 3 ? Theme.text(4, 7, Theme.mint) : Theme.text(4, 1, Theme.dim);
+                background: Theme.player.mix(self.phase-ink, 0.90); border-radius: 4px * Theme.ui-scale;
                 accessible-role: text; accessible-label: root.chinese ? "播放状态" : "Playback status"; accessible-description: root.state-label;
-                phase := Text { text: root.state-label; color: root.state == 7 || root.missing ? Theme.danger : (root.state == 3 ? Theme.accent-hover : Theme.dim); font-size: Theme.font(10); horizontal-alignment: center; vertical-alignment: center; }
+                phase := Text { text: root.state-label; color: parent.phase-ink; font-size: Theme.font(10); horizontal-alignment: center; vertical-alignment: center; }
             }
-            Text { horizontal-stretch: 1; min-width: 0px; text: root.name == "" ? (root.chinese ? "未加载声音" : "No sound loaded") : root.name; overflow: elide; color: Theme.ink; font-size: Theme.font(11); vertical-alignment: center; }
-            Caption { text: root.info; font-size: Theme.font(10); }
+            Text { horizontal-stretch: 1; min-width: 0px; height: 25px * Theme.ui-scale; text: root.name == "" ? (root.chinese ? "未加载声音" : "No sound loaded") : root.name; overflow: elide; color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(11); vertical-alignment: center; accessible-role: text; accessible-label: root.chinese ? "当前试听文件" : "Audition filename"; }
+            feedback-slot := Rectangle {
+                width: scrub.show-feedback ? min(scrub.preferred-feedback-width, root.width * 0.39) : 0px;
+                height: 24px * Theme.ui-scale; y: (parent.height - self.height) / 2;
+                visible: scrub.show-feedback;
+            }
+            Caption { height: 25px * Theme.ui-scale; text: root.info; font-size: Theme.font(10); }
         }
     }
 }
@@ -1329,6 +1506,12 @@ component ClassicAuditionPanel inherits Rectangle {
 // shared control values survive a theme switch and the renderer stays external.
 // Studio compact dock, imported from PR185 without its default-theme overwrite.
 component WorkbenchAuditionPanel inherits Rectangle {
+    // The outer workbench scrolls the dock as one surface. Publish the actual
+    // layout minimum so its right-hand actions stay inside that scroll extent.
+    out property <length> content-min-width: dock-layout.min-width;
+    callback content-min-width-changed(length);
+    min-width: root.content-min-width;
+    changed content-min-width => { root.content-min-width-changed(root.content-min-width); }
     in property <bool> compact: false;
     in property <bool> narrow: false;
     in property <bool> spectral: true;
@@ -1408,6 +1591,9 @@ component WorkbenchAuditionPanel inherits Rectangle {
     in-out property <string> pitch-text: "0.00";
     in-out property <string> rate-text: "1.00";
     in-out property <bool> mono: false;
+    in-out property <bool> stereo-pair;
+    in property <int> monitor-source-channels;
+    in property <int> monitor-output-channels;
     in-out property <bool> repeat: false;
     callback play(); callback pause(); callback stop(); callback seek(float); callback seek-play(float);
     callback transform(string,string,bool,bool); callback volume(float);
@@ -1437,7 +1623,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
         root.anchor-tick = animation-tick();
         root.correction = continuous ? previous - root.position : 0;
     }
-    init => { root.sync-progress(false); }
+    init => { root.sync-progress(false); root.content-min-width-changed(root.content-min-width); }
     changed position => { root.sync-progress(true); }
     changed playing => { root.sync-progress(false); }
     changed smooth-progress => { root.sync-progress(false); }
@@ -1519,7 +1705,13 @@ component WorkbenchAuditionPanel inherits Rectangle {
     Image { x: 0px; y: 0px; width: parent.width; height: parent.height; source: Theme.player-backdrop; image-fit: fill; accessible-role: none; }
     Rectangle { x: 0px; y: 0px; height: 1px; background: Theme.player-border; }
     private property <float> font-factor: max(1, Theme.ui-font-px / 13.0);
-    GridLayout { padding-left: 12px * Theme.ui-scale; padding-right: 10px * Theme.ui-scale; padding-top: 6px * Theme.ui-scale; padding-bottom: 6px * Theme.ui-scale; spacing: 10px * Theme.ui-scale;
+    feedback-slot := Rectangle {
+        property <length> right-edge: wave-frame.absolute-position.x - root.absolute-position.x - 10px * Theme.ui-scale;
+        x: self.right-edge - self.width; y: parent.height - 28px * Theme.ui-scale;
+        width: min(scrub.preferred-feedback-width, max(0px, self.right-edge - 12px * Theme.ui-scale));
+        height: 24px * Theme.ui-scale;
+    }
+    dock-layout := GridLayout { padding-left: 12px * Theme.ui-scale; padding-right: 10px * Theme.ui-scale; padding-top: 6px * Theme.ui-scale; padding-bottom: 6px * Theme.ui-scale; spacing: 10px * Theme.ui-scale;
         VerticalLayout { row: 0; col: 0; width: 180px * Theme.ui-scale; alignment: center;
             HorizontalLayout { spacing: 8px * Theme.ui-scale; alignment: start;
                 PlayToggle {
@@ -1531,7 +1723,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                 }
                 Tool { width: 32px * Theme.ui-scale; height: 32px * Theme.ui-scale; y: (parent.height - self.height) / 2; subtle: true; icon: @image-url("icons/start.svg"); label: root.chinese ? "回到开头" : "Go to start"; hint: root.transport-hint; enabled: root.ready; clicked => { root.seek(0); } }
                 Tool { width: 32px * Theme.ui-scale; height: 32px * Theme.ui-scale; y: (parent.height - self.height) / 2; subtle: true; icon: @image-url("icons/stop.svg"); label: root.chinese ? "停止" : "Stop"; hint: root.transport-hint; enabled: root.ready; clicked => { root.stop(); } }
-                Tool { width: 32px * Theme.ui-scale; height: 32px * Theme.ui-scale; y: (parent.height - self.height) / 2; subtle: true; icon: @image-url("icons/repeat.svg"); label: root.chinese ? "循环整个声音" : "Repeat sound"; hint: root.repeat ? (root.chinese ? "已开启" : "On") : ""; active: root.repeat; clicked => { root.repeat = !root.repeat; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
+                Tool { width: 32px * Theme.ui-scale; height: 32px * Theme.ui-scale; y: (parent.height - self.height) / 2; subtle: true; icon: @image-url("icons/repeat.svg"); label: root.chinese ? "循环整个声音" : "Repeat sound"; hint: root.repeat ? (root.chinese ? "已开启" : "On") : ""; active: root.repeat; checkable: true; clicked => { root.repeat = !root.repeat; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
             }
         }
         VerticalLayout { row: 0; col: 1; width: (root.narrow ? 192px : 240px) * Theme.ui-scale * root.font-factor; alignment: center; spacing: 2px * Theme.ui-scale;
@@ -1540,7 +1732,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                 name-text := Text {
                     x: 0px; width: max(0px, parent.width - status-badge.width - (status-badge.badge != "" ? 8px * Theme.ui-scale : 0px)); height: parent.height;
                     text: root.name == "" ? (root.chinese ? "未加载声音" : "No sound loaded") : root.name;
-                    overflow: elide; color: Theme.ink; font-size: Theme.font(12); horizontal-alignment: left; vertical-alignment: center;
+                    overflow: elide; color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(12); horizontal-alignment: left; vertical-alignment: center;
                     states [
                     fresh when root.name-fresh: {
                         opacity: 0;
@@ -1573,7 +1765,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                     x: 0px; width: parent.width; height: parent.height; horizontal-alignment: left;
                     accessible-role: text; accessible-label: root.chinese ? "试听时间" : "Audition time";
                     text: (root.show-remaining ? "−" + Clock.format(max(0, root.duration - root.position)) : root.time) + "  /  " + root.end-time;
-                    color: time-touch.has-hover ? Theme.accent-hover : Theme.ink; font-family: "Consolas"; font-size: Theme.font(14); vertical-alignment: center;
+                    color: time-touch.has-hover ? Theme.text(4, 4, Theme.accent-hover) : Theme.text(4, 0, Theme.ink); font-family: Theme.font-family == "" ? "Consolas" : Theme.font-family; font-size: Theme.font(14); vertical-alignment: center;
                     animate color { duration: Theme.motion-fast; }
                 }
                 time-touch := TouchArea { mouse-cursor: pointer; clicked => { root.show-remaining = !root.show-remaining; } }
@@ -1582,7 +1774,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
         Rectangle { row: 0; col: 3; width: (root.narrow ? 398px : 440px) * Theme.ui-scale * root.font-factor; vertical-stretch: 1; min-height: max(64px * Theme.ui-scale, Theme.font(20) + 40px * Theme.ui-scale);
             transform-controls := HorizontalLayout { width: parent.width; height: max(32px * Theme.ui-scale, Theme.font(20) + 12px * Theme.ui-scale); y: max(0px, min((parent.height - self.height) / 2, parent.height - self.height - 24px * Theme.ui-scale)); spacing: 8px * Theme.ui-scale;
                 HorizontalLayout { spacing: 4px * Theme.ui-scale; horizontal-stretch: 0;
-                    Caption { text: root.chinese ? "音高" : "Pitch"; color: pitch-field.modified ? Theme.accent-hover : Theme.dim; animate color { duration: Theme.motion-base; } }
+                    Caption { text: root.chinese ? "音高" : "Pitch"; color: pitch-field.modified ? Theme.text(4, 4, Theme.accent-hover) : Theme.text(4, 1, Theme.dim); animate color { duration: Theme.motion-base; } }
                     pitch-field := NumberField {
                         width: 62px * Theme.ui-scale * max(1, Theme.ui-font-px / 13.0); enabled: root.ready; text <=> root.pitch-text;
                         minimum: -24; maximum: 24; default-value: 0; step: 1; fine-step: 0.1;
@@ -1592,7 +1784,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                     }
                 }
                 HorizontalLayout { spacing: 4px * Theme.ui-scale; horizontal-stretch: 0;
-                    Caption { text: root.chinese ? "速度" : "Rate"; color: rate-field.modified ? Theme.accent-hover : Theme.dim; animate color { duration: Theme.motion-base; } }
+                    Caption { text: root.chinese ? "速度" : "Rate"; color: rate-field.modified ? Theme.text(4, 4, Theme.accent-hover) : Theme.text(4, 1, Theme.dim); animate color { duration: Theme.motion-base; } }
                     rate-field := NumberField {
                         width: 57px * Theme.ui-scale * max(1, Theme.ui-font-px / 13.0); enabled: root.ready; text <=> root.rate-text;
                         minimum: 0.25; maximum: 4; default-value: 1; step: 0.05; fine-step: 0.01;
@@ -1604,7 +1796,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                 }
                 Tool {
                     width: 28px * Theme.ui-scale; height: 32px * Theme.ui-scale; subtle: true; icon-size: 18px * Theme.ui-scale;
-                    icon: @image-url("icons/volume.svg"); alt-icon: @image-url("icons/volume-mute.svg"); alt: root.muted; active: root.muted;
+                    icon: @image-url("icons/volume.svg"); alt-icon: @image-url("icons/volume-mute.svg"); alt: root.muted; active: root.muted; checkable: true;
                     label: root.muted ? (root.chinese ? "取消静音" : "Unmute") : (root.chinese ? "静音" : "Mute");
                     hint: root.volume-label;
                     clicked => { root.toggle-mute(); }
@@ -1625,7 +1817,12 @@ component WorkbenchAuditionPanel inherits Rectangle {
                 Caption { text: root.volume-label; font-size: Theme.font(9); }
                 Rectangle { horizontal-stretch: 1; }
                 Tool { width: 24px * Theme.ui-scale; height: 24px * Theme.ui-scale; subtle: true; icon-size: 16px * Theme.ui-scale; icon: @image-url("icons/reset.svg"); label: root.chinese ? "重置变调与速度" : "Reset Pitch / Rate"; enabled: pitch-field.modified || rate-field.modified; clicked => { root.pitch-text = "0.00"; root.rate-text = "1.00"; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
-                Tool { width: 44px * Theme.ui-scale * root.font-factor; height: 24px * Theme.ui-scale; subtle: true; symbol: root.chinese ? "单声道" : "Mono"; symbol-size: Theme.font(10); label: root.chinese ? "单声道监听" : "Mono monitoring"; hint: root.mono ? (root.chinese ? "已开启" : "On") : ""; active: root.mono; clicked => { root.mono = !root.mono; root.transform(root.pitch-text, root.rate-text, root.mono, root.repeat); } }
+                MonitorModeButton {
+                    height: 24px * Theme.ui-scale;
+                    chinese: root.chinese; mono: root.mono; stereo-pair: root.stereo-pair;
+                    source-channels: root.monitor-source-channels; output-channels: root.monitor-output-channels;
+                    select-mode(mono, pair) => { root.mono = mono; root.stereo-pair = pair; root.transform(root.pitch-text, root.rate-text, mono, root.repeat); }
+                }
                 Rectangle { width: 1px; height: 14px * Theme.ui-scale; y: (parent.height - self.height) / 2; background: Theme.border; }
                 Tool { width: 22px * Theme.ui-scale; height: 24px * Theme.ui-scale; subtle: true; symbol: "−"; symbol-size: Theme.font(14); label: root.chinese ? "缩小波形" : "Zoom out"; enabled: root.ready && root.zoom > 1; clicked => { root.zoom-change(0.5); } }
                 Tool { width: 22px * Theme.ui-scale; height: 24px * Theme.ui-scale; subtle: true; symbol: "+"; symbol-size: Theme.font(14); label: root.chinese ? "放大波形" : "Zoom in"; enabled: root.ready && root.zoom < 128; clicked => { root.zoom-change(2); } }
@@ -1637,7 +1834,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
         }
         VerticalLayout { row: 0; col: 2; horizontal-stretch: 1; min-width: 220px * Theme.ui-scale; spacing: 0px;
             wave-frame := Rectangle { horizontal-stretch: 1; vertical-stretch: 1; min-height: (root.zoom > 1 ? 44px : 54px) * Theme.ui-scale + 26px * Theme.ui-scale;
-                wave := Rectangle { x: 0px; y: 0px; width: parent.width; height: max(1px, parent.height - scrub.feedback-height); background: root.show-spectral && root.waveform-ready ? Theme.spectral-canvas : Theme.normal-canvas;
+                wave := Rectangle { x: 0px; y: 0px; width: parent.width; height: parent.height; background: root.show-spectral && root.waveform-ready ? Theme.spectral-canvas : Theme.normal-canvas;
                     border-color: wave-keys.has-focus ? Theme.accent : (root.show-spectral ? Theme.player-border : transparent); border-width: 1px; clip: true;
                     animate border-color { duration: Theme.motion-fast; }
                     accessible-role: groupbox; accessible-label: root.chinese ? "波形时间轴" : "Waveform timeline";
@@ -1645,7 +1842,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                     property <float> color-fraction: clamp((root.visual-position - root.view-start) / max(0.001, root.view-end - root.view-start), 0, 1);
                     property <bool> head-visible: root.ready && root.duration > 0 && root.visual-position >= root.shown-start && root.visual-position <= root.shown-end;
                     property <color> head-color: root.show-spectral ? #f4faf7 : Theme.apricot;
-                    property <bool> pointer-in: root.ready && (scrub.hovered || ruler-touch.has-hover || root.scrubbing);
+                    property <bool> pointer-in: (root.ready || root.waveform-ready) && (scrub.hovered || ruler-touch.has-hover || root.scrubbing);
                     property <length> pointer-x: root.scrubbing ? root.scrub-x : clamp(scrub.hovered ? scrub.pointer-x : ruler-touch.mouse-x, 0px, wave.width);
                     changed width => { root.resize(self.width / 1px, self.height / 1px); }
                     changed height => { root.resize(self.width / 1px, self.height / 1px); }
@@ -1727,22 +1924,10 @@ component WorkbenchAuditionPanel inherits Rectangle {
                         x: wave.played-fraction * (parent.width - 1px); width: 1px;
                         background: wave.head-color;
                     }
-                    // Pointer: a hairline (accent while scrubbing) and the time under it.
-                    if wave.pointer-in && root.selection-identity == "": Rectangle { x: wave.pointer-x; width: 1px; background: root.scrubbing ? Theme.accent : (root.show-spectral ? #ffffff80 : #ffffff40); }
-                    if wave.pointer-in && root.scrubbing && root.selection-identity == "": Path {
-                        x: wave.pointer-x - 6px * Theme.ui-scale; y: 0px; width: 12px * Theme.ui-scale; height: 8px * Theme.ui-scale;
-                        viewbox-width: 12; viewbox-height: 8; commands: "M 0.75 0.75 L 11.25 0.75 L 6 7.25 Z";
-                        fill: Theme.accent; stroke: Theme.accent; stroke-width: 1.5px;
-                    }
-                    if wave.pointer-in && !scrub.hovered: Rectangle {
-                        y: 10px * Theme.ui-scale; height: 18px * Theme.ui-scale; width: pointer-time.preferred-width + 12px * Theme.ui-scale;
-                        x: clamp(wave.pointer-x - self.width / 2, 2px, max(2px, wave.width - self.width - 2px));
-                        background: Theme.tooltip.with-alpha(0.9); border-width: 1px; border-color: root.scrubbing ? Theme.accent : Theme.strong-border; border-radius: 3px * Theme.ui-scale;
-                        pointer-time := Text {
-                            text: Clock.format(root.time-at(wave.pointer-x / max(1px, wave.width)));
-                            color: root.scrubbing ? Theme.accent-hover : Theme.ink; font-family: "Consolas"; font-size: Theme.font(10);
-                            horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
-                        }
+                    // Show the source time under the pointer until a selection gesture takes over.
+                    if wave.pointer-in && !scrub.gesture && root.shown-end > root.shown-start: WaveHoverGuide {
+                        width: parent.width; height: parent.height; pointer-x: wave.pointer-x;
+                        seconds: root.shown-start + self.pointer-x / max(1px,self.width) * (root.shown-end - root.shown-start);
                     }
                     // Keyboard (after Tab): Space plays/pauses, Left/Right nudge (Shift: larger),
                     // Home returns to the start, + / - / 0 zoom. A click does not take focus, so
@@ -1751,7 +1936,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                     // Empty, loading, error, missing and maintenance states explain themselves.
                     if root.phase == 0 || root.phase == 1: VerticalLayout { alignment: center; spacing: 6px * Theme.ui-scale;
                         Text {
-                            horizontal-alignment: center; font-size: Theme.font(11); color: root.show-spectral && root.waveform-ready ? #263238 : Theme.dim;
+                            horizontal-alignment: center; font-size: Theme.font(11); color: root.show-spectral && root.waveform-ready ? #263238 : Theme.text(4, 1, Theme.dim);
                             text: root.phase == 1
                             ? (root.ready ? (root.chinese ? "正在分析频谱峰值…" : "Analyzing spectral peaks…") : (root.chinese ? "正在加载声音…" : "Loading sound…"))
                             : (root.play-on-single-click ? (root.chinese ? "单击声音即可试听" : "Click a sound to audition") : (root.chinese ? "选择声音查看波形 · 双击试听" : "Select a sound to view its waveform · Double-click to audition"));
@@ -1778,6 +1963,8 @@ component WorkbenchAuditionPanel inherits Rectangle {
                         reject
                     }
                     scrub := WaveSelectionOverlay {
+                        feedback-offset: { x: feedback-slot.absolute-position.x - self.absolute-position.x, y: feedback-slot.absolute-position.y - self.absolute-position.y };
+                        feedback-width: feedback-slot.width;
                         width: parent.width; height: parent.height;
                         enabled: root.waveform-ready && root.selection-identity != "" && !root.busy;
                         seek-enabled: root.ready && !root.busy && !root.missing;
@@ -1789,7 +1976,6 @@ component WorkbenchAuditionPanel inherits Rectangle {
                         export-state: root.selection-export-state; native-cursor: root.selection-native-cursor;
                         shift-held: root.selection-shift-held; cancel-revision: root.selection-cancel-revision;
                         committed(start, end) => { root.selection-committed(start, end); }
-                        cleared => { root.selection-cleared(); }
                         drag-requested => { root.selection-drag-requested(); }
                         drag-ended => { root.selection-drag-ended(); }
                         cancel-requested => { root.selection-cancel-requested(); }
@@ -1802,7 +1988,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
                 // Keep recovery actions clickable above the plot without disabling
                 // an existing waveform selection gesture elsewhere on the plot.
                 if root.phase >= 3: Rectangle {
-                    x: 0px; y: 0px; width: wave.width; height: wave.height;
+                    x: 0px; y: 0px; width: wave.width; height: wave.height; z: 1; clip: true;
                     VerticalLayout { alignment: center;
                         HorizontalLayout { alignment: center;
                             Rectangle {
@@ -1818,12 +2004,12 @@ component WorkbenchAuditionPanel inherits Rectangle {
                                     }
                                     VerticalLayout { alignment: center; spacing: 2px * Theme.ui-scale;
                                         Text {
-                                            font-size: Theme.font(11); font-weight: 600; color: Theme.ink;
+                                            font-size: Theme.font(11); font-weight: 600; color: Theme.text(4, 0, Theme.ink);
                                             text: root.phase == 3 ? (root.chinese ? "无法加载此声音" : "Couldn't load this sound")
                                             : root.phase == 4 ? (root.chinese ? "文件缺失：原位置找不到此 WAV" : "File missing at its original location")
                                             : (root.chinese ? "音效库维护中，暂不可试听" : "Library maintenance in progress · Audition unavailable");
                                         }
-                                        if root.phase == 3 && root.error-text != "": Text { max-width: 420px * Theme.ui-scale; text: root.error-text; overflow: elide; font-size: Theme.font(10); color: Theme.dim; }
+                                        if root.phase == 3 && root.error-text != "": Text { max-width: 420px * Theme.ui-scale; text: root.error-text; overflow: elide; font-size: Theme.font(10); color: Theme.text(4, 9, Theme.dim); }
                                     }
                                     if root.phase == 3: VerticalLayout { alignment: center;
                                         Tool { width: 64px * Theme.ui-scale; height: 26px * Theme.ui-scale; symbol: root.chinese ? "重试" : "Retry"; symbol-size: Theme.font(11); label: root.chinese ? "重新加载并试听" : "Reload and audition"; primary: true; clicked => { root.retry(); } }
@@ -1837,14 +2023,18 @@ component WorkbenchAuditionPanel inherits Rectangle {
                     }
                 }
             }
-            ruler := Rectangle { height: 20px * Theme.ui-scale; accessible-role: groupbox; accessible-label: root.chinese ? "波形时间尺" : "Waveform time ruler";
+            ruler := Rectangle { height: max(20px * Theme.ui-scale, 9px * Theme.ui-scale + Theme.font(10)); accessible-role: groupbox; accessible-label: root.chinese ? "波形时间尺" : "Waveform time ruler";
+                // At most ten major intervals are supplied. Reserve enough space for
+                // edge labels to move inwards in the compact Studio transport.
+                property <int> label-stride: max(1, ceil(Theme.font(9) * (root.shown-end >= 3600 || root.shown-span < 1 ? 95 : 60) / max(1px, self.width)));
                 for tick in root.ruler-ticks: Rectangle {
-                    x: clamp(tick.fraction * (ruler.width - 1px), 0px, ruler.width - 1px); width: 1px;
-                    Rectangle { y: 0px; width: 1px; height: tick.major ? 9px * Theme.ui-scale : 4px * Theme.ui-scale; background: tick.major ? Theme.muted : Theme.muted.with-alpha(0.55); }
-                    // Labels sit right of their tick so the line never crosses a digit.
-                    if tick.label != "": Text {
-                        x: min(3px * Theme.ui-scale, ruler.width - parent.x - self.width); y: 7px * Theme.ui-scale; height: 13px * Theme.ui-scale;
-                        text: tick.label; color: Theme.dim; font-size: Theme.font(9);
+                    y: 0px; height: parent.height; x: clamp(tick.fraction * (ruler.width - 1px), 0px, ruler.width - 1px); width: 1px;
+                    Rectangle { y: 0px; width: 1px; height: (tick.major ? 5px : 3px) * Theme.ui-scale; background: tick.major ? Theme.muted : Theme.muted.with-alpha(0.55); }
+                    if tick.major && Math.mod(tick.label-index, ruler.label-stride) == 0: Text {
+                        width: min(self.preferred-width, ruler.width * ruler.label-stride / 15);
+                        x: clamp(parent.x - self.width / 2, 0px, ruler.width - self.width) - parent.x;
+                        y: 7px * Theme.ui-scale; height: parent.height - self.y; overflow: elide;
+                        text: tick.label; color: Theme.text(4, 1, Theme.dim); font-size: Theme.font(9);
                     }
                 }
                 ruler-touch := TouchArea { enabled: root.ready; mouse-cursor: pointer;
@@ -1855,7 +2045,7 @@ component WorkbenchAuditionPanel inherits Rectangle {
             HorizontalLayout { visible: root.zoom > 1; height: root.zoom > 1 ? 10px * Theme.ui-scale : 0px; spacing: 7px * Theme.ui-scale;
                 Text {
                     width: 42px * Theme.ui-scale; vertical-alignment: center; font-size: Theme.font(9);
-                    text: Math.round(root.zoom * 10) / 10 + "×"; color: root.zoom-pulse ? Theme.accent-hover : Theme.dim;
+                    text: Math.round(root.zoom * 10) / 10 + "×"; color: root.zoom-pulse ? Theme.text(4, 4, Theme.accent-hover) : Theme.text(4, 1, Theme.dim);
                     animate color { duration: Theme.motion-slow; easing: ease-out; }
                 }
                 Rectangle { horizontal-stretch: 1;
@@ -1873,6 +2063,9 @@ component WorkbenchAuditionPanel inherits Rectangle {
 export component AuditionPanel inherits Rectangle {
     // Inactive facades keep their shared bindings without creating input owners.
     in property <bool> active: true;
+    private property <length> presenter-min-width: 0px;
+    // An inactive facade must not reserve space in the other presentation.
+    min-width: root.active && Theme.modern-player ? root.presenter-min-width : 0px;
     in property <bool> compact: false;
     in property <bool> narrow: false;
     in property <image> waveform-mask;
@@ -1895,6 +2088,7 @@ export component AuditionPanel inherits Rectangle {
     callback selection-drag-ended();
     callback selection-cancel-requested();
     out property <bool> selection-gesture: root.presenter-selection-gesture;
+    // Scaled presentation space, not persisted application state.
     out property <MouseCursor> selection-cursor: root.presenter-selection-cursor;
     callback selection-pointer-feedback-changed();
     out property <int> selection-pointer-kind: root.presenter-pointer-kind;
@@ -1971,6 +2165,9 @@ export component AuditionPanel inherits Rectangle {
     in-out property <string> pitch-text: "0.00";
     in-out property <string> rate-text: "1.00";
     in-out property <bool> mono: false;
+    in-out property <bool> stereo-pair;
+    in property <int> monitor-source-channels;
+    in property <int> monitor-output-channels;
     in-out property <bool> repeat: false;
     callback play(); callback pause(); callback stop(); callback seek(float); callback seek-play(float);
     callback transform(string,string,bool,bool); callback volume(float);
@@ -1997,7 +2194,7 @@ export component AuditionPanel inherits Rectangle {
     changed modern-player => { root.presenter-volume-adjusting = false; root.presenter-selection-gesture = false; root.reset-pointer-feedback(); }
     changed active => { if !root.active { root.presenter-volume-adjusting = false; root.presenter-selection-gesture = false; root.reset-pointer-feedback(); } }
     height: Theme.modern-player ? (root.expanded ? 286px : 114px) * Theme.ui-scale
-        : (root.compact ? 216px : 248px) * Theme.ui-scale;
+        : (root.compact ? 176px : 204px) * Theme.ui-scale;
     if root.active && !Theme.modern-player: ClassicAuditionPanel {
         width: parent.width; height: parent.height;
         compact: root.compact;
@@ -2037,6 +2234,7 @@ export component AuditionPanel inherits Rectangle {
         name: root.name;
         info: root.info;
         output: root.output;
+        output-backend: root.output-backend; output-rate: root.output-rate; output-xruns: root.output-xruns;
         position: root.position;
         duration: root.duration;
         time: root.time;
@@ -2050,7 +2248,8 @@ export component AuditionPanel inherits Rectangle {
         volume-db <=> root.volume-db;
         pitch-text <=> root.pitch-text;
         rate-text <=> root.rate-text;
-        mono <=> root.mono;
+        mono <=> root.mono; stereo-pair <=> root.stereo-pair;
+        monitor-source-channels: root.monitor-source-channels; monitor-output-channels: root.monitor-output-channels;
         repeat <=> root.repeat;
         volume-focus-changed(adjusting) => { root.presenter-volume-adjusting = adjusting; }
         play => { root.play(); }
@@ -2069,6 +2268,7 @@ export component AuditionPanel inherits Rectangle {
     }
     if root.active && Theme.modern-player: WorkbenchAuditionPanel {
         width: parent.width; height: parent.height;
+        content-min-width-changed(value) => { root.presenter-min-width = value; }
         narrow: root.narrow; waveform-mask: root.waveform-mask;
         expanded <=> root.expanded;
         expanded-requested(value) => { root.expanded-requested(value); }
@@ -2132,7 +2332,8 @@ export component AuditionPanel inherits Rectangle {
         volume-db <=> root.volume-db;
         pitch-text <=> root.pitch-text;
         rate-text <=> root.rate-text;
-        mono <=> root.mono;
+        mono <=> root.mono; stereo-pair <=> root.stereo-pair;
+        monitor-source-channels: root.monitor-source-channels; monitor-output-channels: root.monitor-output-channels;
         repeat <=> root.repeat;
         volume-focus-changed(adjusting) => { root.presenter-volume-adjusting = adjusting; }
         premute-db <=> root.premute-db;
@@ -2187,7 +2388,7 @@ export component PeakSettings inherits FocusScope {
     Rectangle { width: 480px * Theme.ui-scale; height: 384px * Theme.ui-scale; x: (parent.width - self.width)/2; y: (parent.height - self.height)/2; background: Theme.panel; border-radius: 8px * Theme.ui-scale; border-width: 1px; border-color: Theme.strong-border;
         VerticalLayout { padding: 20px * Theme.ui-scale; spacing: 12px * Theme.ui-scale;
             HorizontalLayout { height: 30px * Theme.ui-scale;
-                Text { horizontal-stretch: 1; text: root.chinese ? "波形显示设置" : "Peak display settings"; color: Theme.ink; font-size: Theme.font(17); font-weight: 600; vertical-alignment: center; }
+                Text { horizontal-stretch: 1; text: root.chinese ? "波形显示设置" : "Peak display settings"; color: Theme.text(4, 0, Theme.ink); font-size: Theme.font(17); font-weight: 600; vertical-alignment: center; }
                 // A fixed focus proxy preserves the modal's forward/reverse wrap,
                 // while only the selected close control can receive keyboard input.
                 peaks-close := FocusScope {
@@ -2223,7 +2424,7 @@ export component PeakSettings inherits FocusScope {
             // REAPER-reference frequency anchors from audiolib-audio/src/spectral.rs.
             Rectangle { height: 92px * Theme.ui-scale; background: @linear-gradient(90deg, #fb00ff, #ff0018, #ffd300, #3dff00, #00ffac, #0064ff, #8600ff, #ff0094); border-radius: 3px * Theme.ui-scale;
                 Rectangle { x: 0px; y: 0px; background: @linear-gradient(180deg, #0e0e0eff, #0e0e0e00); height: 65px * Theme.ui-scale; }
-                for frequency[index] in ["14 Hz", "36 Hz", "93 Hz", "241 Hz", "628 Hz", "1632 Hz", "4241 Hz"]: Text { x: 4px * Theme.ui-scale + index * (parent.width - 8px * Theme.ui-scale) / 7; y: 69px * Theme.ui-scale; height: 20px * Theme.ui-scale; text: frequency; color: #101820; font-size: Theme.font(10); font-weight: 600; vertical-alignment: center; }
+                for frequency[index] in ["14 Hz", "36 Hz", "93 Hz", "241 Hz", "628 Hz", "1632 Hz", "4241 Hz"]: Text { x: 4px * Theme.ui-scale + index * (parent.width - 8px * Theme.ui-scale) / 7; y: 69px * Theme.ui-scale; height: 20px * Theme.ui-scale; text: frequency; color: Theme.text(4, 10, #101820); font-size: Theme.font(10); font-weight: 600; vertical-alignment: center; }
             }
             HorizontalLayout { height: 26px * Theme.ui-scale; spacing: 8px * Theme.ui-scale;
                 Caption { text: root.chinese ? "噪声阈值" : "Noise threshold"; width: 80px * Theme.ui-scale; }

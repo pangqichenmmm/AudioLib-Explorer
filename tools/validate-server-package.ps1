@@ -8,17 +8,41 @@ param(
     [Parameter(Mandatory)]
     [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')]
     [string]$Target,
-    [switch]$Asio
+    [switch]$Asio,
+    [ValidateNotNullOrEmpty()][string]$ReportPath,
+    [switch]$UseReleaseFixture
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'dependency-licenses.ps1')
 . (Join-Path $PSScriptRoot 'server-package-layout.ps1')
 . (Join-Path $PSScriptRoot 'console-utf8.ps1')
+$receiptLock = $null
 try {
 Set-StrictMode -Version Latest
 if ($PSVersionTable.PSVersion -lt [version]'7.3') { throw 'Server validation requires PowerShell 7.3 or newer.' }
 $taskRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+function Assert-Within([string]$Path, [string]$Parent) {
+    $full = [IO.Path]::GetFullPath($Path)
+    $boundary = [IO.Path]::GetFullPath($Parent).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if (!$full.StartsWith($boundary + [IO.Path]::DirectorySeparatorChar, $comparison)) { throw 'Server validation path escaped its owned boundary.' }
+}
+if ($ReportPath) {
+    $receiptRoot = Join-Path $taskRoot '.rust-validation'
+    $ReportPath = [IO.Path]::GetFullPath($ReportPath, $taskRoot)
+    Assert-Within $ReportPath $receiptRoot
+    if ([IO.Path]::GetFileName($ReportPath) -cne 'server-validation.json') {
+        throw 'The receipt file must be named server-validation.json.'
+    }
+    $null = Assert-LicensePath $ReportPath $receiptRoot
+    $lockPath = $ReportPath + '.lock'
+    $null = Assert-LicensePath $lockPath $receiptRoot
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ReportPath))
+    $receiptLock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    # A failed repeat of the acceptance stage must not leave its old success output.
+    $null = Assert-LicensePath $ReportPath $receiptRoot
+    [IO.File]::Delete($ReportPath)
+}
 $tagMatch = [regex]::Match($Tag, '^v(\d+\.\d+\.\d+)(?:-(?:rc|beta)\.(?:0|[1-9]\d*))?$')
 if (!$tagMatch.Success) { throw 'Tag must be vMAJOR.MINOR.PATCH, vMAJOR.MINOR.PATCH-rc.N or vMAJOR.MINOR.PATCH-beta.N.' }
 $version = $tagMatch.Groups[1].Value
@@ -43,11 +67,6 @@ switch ($Target) {
     }
 }
 
-function Assert-Within([string]$Path, [string]$Parent) {
-    $full = [IO.Path]::GetFullPath($Path)
-    $boundary = [IO.Path]::GetFullPath($Parent).TrimEnd([IO.Path]::DirectorySeparatorChar)
-    if (!$full.StartsWith($boundary + [IO.Path]::DirectorySeparatorChar, $comparison)) { throw 'Server validation path escaped its owned boundary.' }
-}
 function Assert-UnlinkedTree([string]$Path) {
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Linked server validation path is not supported.' }
@@ -95,8 +114,8 @@ function Read-Endpoint([string]$Path) {
 $latest = Join-Path $taskRoot 'dist/latest'
 $archiveName = "AudioLibServer-$Tag-$suffix.$extension"
 $archive = Join-Path $latest $archiveName
-$reportPath = Join-Path $latest "AudioLibServer-$Tag-$suffix-report.json"
-foreach ($path in @($archive, ($archive + '.sha256'), $reportPath)) {
+$packageReportPath = Join-Path $latest "AudioLibServer-$Tag-$suffix-report.json"
+foreach ($path in @($archive, ($archive + '.sha256'), $packageReportPath)) {
     Assert-Within $path $taskRoot
     Assert-UnlinkedTree $path
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Required server release artifact is missing.' }
@@ -104,7 +123,7 @@ foreach ($path in @($archive, ($archive + '.sha256'), $reportPath)) {
 $archiveHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
 $checksum = (Get-Content -LiteralPath ($archive + '.sha256') -Raw).TrimEnd("`r", "`n")
 if ($checksum -cne ($archiveHash + '  ' + $archiveName)) { throw 'Server archive checksum differs from its sidecar.' }
-$report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json -AsHashtable
+$report = Get-Content -LiteralPath $packageReportPath -Raw | ConvertFrom-Json -AsHashtable
 Assert-Keys $report @('success','version','tag','commit','target','binary_sha256','migrator_sha256','archive_sha256','checks','layout_revision','automatic_upgrade_compatible','manual_bootstrap_required','minimum_updater_version','old_updater_policy')
 Assert-ServerLayoutMetadata $report
 Assert-Keys $report.checks @('version', 'allowlist', 'unlinked_paths', 'privacy', 'archive_contents', 'executable_mode')
@@ -269,22 +288,30 @@ try {
     if ((Get-Content -LiteralPath (Join-Path $testRoot 'version.stdout') -Raw).Trim() -cne "audiolib-server $version") { throw 'Extracted server version differs from the tag.' }
 
     $database = Join-Path $testRoot 'library.db'
-    if ($IsWindows) {
-        $targetRoot = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $taskRoot) } else { Join-Path $taskRoot 'target' }
-        $benchmark = Join-Path $targetRoot "$Target/release/search-benchmark.exe"
-        if (!(Test-Path -LiteralPath $benchmark -PathType Leaf)) { throw 'Build the Windows release search-benchmark before server validation.' }
-        Assert-UnlinkedTree $benchmark
-        $seed = Start-OwnedProcess $benchmark @('--db', $database, '--records', '1', '--queries', '100') 'seed' $testRoot
+    $seedPrefix = @()
+    $seedDirectory = $testRoot
+    if ($IsWindows -or $UseReleaseFixture) {
+        . (Join-Path $PSScriptRoot 'build-cache.ps1')
+        $targetRoot = Get-AudioLibTargetDirectory $taskRoot
+        $benchmarkName = if ($IsWindows) { 'search-benchmark.exe' } else { 'search-benchmark' }
+        $seedCommand = Join-Path $targetRoot "$Target/release/$benchmarkName"
+        if (!(Test-Path -LiteralPath $seedCommand -PathType Leaf)) {
+            if ($IsWindows) { throw 'Build the Windows release search-benchmark before server validation.' }
+            throw 'Build the native release search-benchmark with -BuildValidationFixture before server validation.'
+        }
+        Assert-UnlinkedTree $seedCommand
     } else {
-        $cargo = (Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
-        $seed = Start-OwnedProcess $cargo @('run', '-p', 'audiolib-db', '--bin', 'search-benchmark', '--locked', '--target', $Target, '--', '--db', $database, '--records', '1', '--queries', '100') 'seed' $taskRoot
+        $seedCommand = (Get-Command cargo -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+        $seedPrefix = @('run', '-p', 'audiolib-db', '--bin', 'search-benchmark', '--locked', '--target', $Target, '--')
+        $seedDirectory = $taskRoot
     }
+    $seed = Start-OwnedProcess $seedCommand ($seedPrefix + @('--db', $database, '--records', '1', '--queries', '100')) 'seed' $seedDirectory
     Wait-OwnedProcess $seed 600000 'Synthetic server library generation failed or timed out.'
     if (!(Test-Path -LiteralPath $database -PathType Leaf)) { throw 'Synthetic server library was not created.' }
     # Generate a separate owned fixture; never copy a SQLite main file while
     # assuming that every committed WAL frame was checkpointed by process exit.
     $migrationDb=Join-Path $testRoot 'migration-package.db';Assert-Within $migrationDb $testRoot
-    $migrationSeed=if($IsWindows){Start-OwnedProcess $benchmark @('--db',$migrationDb,'--records','1','--queries','100') 'migration-seed' $testRoot}else{Start-OwnedProcess $cargo @('run','-p','audiolib-db','--bin','search-benchmark','--locked','--target',$Target,'--','--db',$migrationDb,'--records','1','--queries','100') 'migration-seed' $taskRoot}
+    $migrationSeed = Start-OwnedProcess $seedCommand ($seedPrefix + @('--db', $migrationDb, '--records', '1', '--queries', '100')) 'migration-seed' $seedDirectory
     Wait-OwnedProcess $migrationSeed 600000 'Owned migration library generation failed or timed out.'
     $beforeGuardHash=(Get-FileHash -LiteralPath $migrationDb -Algorithm SHA256).Hash
     $trace=Join-Path $testRoot 'must-not-exist.sql';$guard=Start-OwnedProcess $migrator @('status','--db',$migrationDb,'--sql-trace',$trace) 'migrator-production-guard' $testRoot
@@ -343,13 +370,13 @@ try {
         throw 'Extracted server snapshot format differs from the current schema 8 contract.'
     }
     # Safe public result only: neither endpoint responses nor process logs are exported.
-    [ordered]@{
+    $acceptanceResult = [ordered]@{
         success=$true; tag=$Tag; version=$version; target=$Target; commit=$commit
         archive_sha256=$archiveHash; binary_sha256=$report.binary_sha256;migrator_sha256=$report.migrator_sha256
         layout_revision=2;automatic_upgrade_compatible=$false;manual_bootstrap_required=$true;minimum_updater_version='0.9.0';old_updater_policy='refused'
         checks=@('archive checksum/report schema','new layout accepted and frozen old updater genuinely refused','public archive contents','extracted binaries/hash','production migrator excludes test-hooks','owned migrator status/start/status/rollback/status 8/9/8','isolated health API v1/schema 8/commit','schema 8 shared albums/plain Metadata format','synthetic library available')
         shutdown=$(if ($IsWindows) { 'owned test process termination; graceful drain not tested' } else { 'owned test process SIGTERM with bounded termination fallback' })
-    } | ConvertTo-Json -Depth 4
+    }
 } finally {
     $env:AUDIOLIB_UPDATE_DISABLE = $savedUpdateDisable
     if ($null -ne $http) { $http.Dispose() }
@@ -377,6 +404,24 @@ try {
         Remove-Item -LiteralPath $testRoot -Recurse -Force
     }
 }
+$acceptanceJson = $acceptanceResult | ConvertTo-Json -Depth 4
+if ($ReportPath) {
+    $temporaryReceipt = $ReportPath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $null = Assert-LicensePath $temporaryReceipt $receiptRoot
+    $stream = [IO.File]::Open($temporaryReceipt, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        try {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($acceptanceJson + [char]10)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        $null = Assert-LicensePath $ReportPath $receiptRoot
+        [IO.File]::Move($temporaryReceipt, $ReportPath)
+    } finally {
+        if ([IO.File]::Exists($temporaryReceipt)) { [IO.File]::Delete($temporaryReceipt) }
+    }
+}
+$acceptanceJson
 } finally {
+    if ($receiptLock) { $receiptLock.Dispose() }
     Restore-AudioLibConsoleEncoding
 }

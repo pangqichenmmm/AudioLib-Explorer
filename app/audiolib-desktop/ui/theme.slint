@@ -1,15 +1,40 @@
 // app/audiolib-desktop/ui/theme.slint
 import { Slider, CheckBox, LineEdit } from "std-widgets.slint";
 
-// Soft charcoal surfaces and restrained gray-teal actions keep spectral peaks readable.
+// Classic uses graphite surfaces, amber search and focus accents and separate playback and alert colors.
 export global Theme {
+    in-out property <string> font-family;
+    // Transparent slots inherit the matching General role, then the original theme color.
+    in-out property <[color]> text-colors;
+    public pure function text(module: int, state: int, fallback: color) -> color {
+        let index = module * 15 + state;
+        if state >= 0 && state < 15 && index >= 0 && index < Theme.text-colors.length && Theme.text-colors[index].alpha > 0 { return Theme.text-colors[index]; }
+        if state >= 0 && state < Theme.text-colors.length && Theme.text-colors[state].alpha > 0 { return Theme.text-colors[state]; }
+        return fallback;
+    }
+    out property <color> played-ink: Theme.dim.mix(Theme.accent, 0.76);
+    public pure function role-default(state: int) -> color {
+        if state == 1 { return Theme.dim; }
+        if state == 2 || state == 3 { return Theme.muted; }
+        if state == 4 || state == 14 { return Theme.accent-hover; }
+        if state == 5 || state == 6 { return Theme.accent; }
+        if state == 11 { return Theme.played-ink; }
+        if state == 7 { return Theme.mint; }
+        if state == 8 || state == 12 || state == 13 { return Theme.warning; }
+        if state == 9 { return Theme.danger; }
+        if state == 10 { return Theme.on-accent; }
+        return Theme.ink;
+    }
     // Workbench and player can be selected independently: Default v2 uses the
     // Studio workbench with the original beta player.
     in-out property <bool> modern-style: false;
     in-out property <bool> modern-player: false;
-    // Studio keeps its warm surface artwork; Default v2 blends it into graphite.
-    out property <float> workbench-backdrop-opacity: Theme.modern-player ? 1.0 : 0.22;
-    // GUI scale factor (PR1: stays 1.0; nothing reads or writes it from Rust yet).
+    // Studio keeps its artwork; the recommended palettes paint solid surfaces.
+    in-out property <bool> pure-black-workspace: false;
+    in-out property <bool> tinted-surfaces: false;
+    in-out property <bool> classic-accent-controls: false;
+    out property <float> workbench-backdrop-opacity: Theme.tinted-surfaces ? 0 : Theme.modern-player ? 1.0 : 0.22;
+    // GUI scale factor selected by the interface Appearance setting.
     // Literal lengths are written as `Npx * Theme.ui-scale`. 0px and 1px hairlines
     // (borders, separators, `/ 1px` unit conversions) stay unscaled.
     in-out property <float> ui-scale: 1.0;
@@ -35,36 +60,36 @@ export global Theme {
     out property <length> list-font-size: Theme.list-font(Theme.modern-style ? 14 : 12);
     // Palette tokens. The values here are the default theme; Rust (src/theme.rs) sets
     // them from the selected theme at startup and when the Theme setting changes.
-    in-out property <color> bg: #181b20;
-    in-out property <color> panel: #20242a;
-    in-out property <color> raised: #2a3037;
-    in-out property <color> hover: #353d45;
-    in-out property <color> border: #353d45;
-    in-out property <color> strong-border: #697581;
-    in-out property <color> ink: #d9dee3;
-    in-out property <color> dim: #aab2bd;
-    in-out property <color> muted: #95a0ac;
-    in-out property <color> accent: #8faea6;
-    in-out property <color> accent-hover: #a8c3bb;
+    in-out property <color> bg: #191a1b;
+    in-out property <color> panel: #252627;
+    in-out property <color> raised: #303132;
+    in-out property <color> hover: #3c3d3e;
+    in-out property <color> border: #393a3b;
+    in-out property <color> strong-border: #858582;
+    in-out property <color> ink: #f2f0eb;
+    in-out property <color> dim: #c4c2bc;
+    in-out property <color> muted: #a9a9a4;
+    in-out property <color> accent: #edb85d;
+    in-out property <color> accent-hover: #ffd28a;
     // Additional Studio accents; the classic defaults alias existing palette tones.
-    in-out property <color> mint: #8faea6;
-    in-out property <color> apricot: #c3b48e;
-    in-out property <color> coral: #cf9696;
-    in-out property <color> on-accent: #202b28;
-    in-out property <color> selected: #2b3a38;
-    in-out property <color> checked: #354744;
-    in-out property <color> alternate: #22282e;
-    in-out property <color> warning: #c3b48e;
+    in-out property <color> mint: #96d1ab;
+    in-out property <color> apricot: #e6c68d;
+    in-out property <color> coral: #ec9d90;
+    in-out property <color> on-accent: #251e12;
+    in-out property <color> selected: #414343;
+    in-out property <color> checked: #353737;
+    in-out property <color> alternate: #292a2b;
+    in-out property <color> warning: #ffce86;
     // Segmented switches (page tabs, panel toggles): a recessed track below `panel` and
     // a raised surface for the selected segment, so switches never read as buttons.
-    in-out property <color> trough: #15181c;
-    in-out property <color> segment: #3a434c;
+    in-out property <color> trough: #1a1b1c;
+    in-out property <color> segment: #454746;
     // Exclusion marks (excluded filter tags): restrained like `accent`, readable on `panel`.
-    in-out property <color> danger: #cf9696;
-    in-out property <color> danger-surface: #3a2a2d;
-    in-out property <color> player: #232a30;
-    in-out property <color> player-border: #465059;
-    in-out property <color> tooltip: #14171c;
+    in-out property <color> danger: #f3a49c;
+    in-out property <color> danger-surface: #432b29;
+    in-out property <color> player: #212223;
+    in-out property <color> player-border: #444544;
+    in-out property <color> tooltip: #18191a;
     in-out property <color> overlay: #000000a8;
     // Studio's PR #185 surface resources are inert for the default theme.
     // Keeping a default image value avoids painting any backdrop in classic views.
@@ -86,12 +111,16 @@ export global Theme {
     out property <image> player-backdrop: Theme.modern-player ? Theme.studio-player : Theme.empty-backdrop;
     out property <image> transport-backdrop: Theme.modern-player ? Theme.studio-transport : Theme.empty-backdrop;
     out property <image> tab-indicator: Theme.modern-style ? Theme.studio-tab-indicator : Theme.empty-backdrop;
+    out property <bool> accent-controls: Theme.modern-style || Theme.classic-accent-controls;
+    out property <color> primary-button: Theme.accent-controls ? Theme.accent : Theme.dim;
+    out property <color> primary-button-hover: Theme.accent-controls ? Theme.accent-hover : Theme.ink;
+    out property <color> navigation-ink: Theme.accent-controls ? Theme.accent : Theme.ink;
     out property <color> toolbar-surface: Theme.modern-player ? #28282a : Theme.bg;
     out property <color> rail-surface: Theme.modern-player ? #2a2b2e : Theme.panel;
-    out property <color> library-surface: Theme.modern-player ? #202224 : Theme.panel;
+    out property <color> library-surface: Theme.pure-black-workspace ? Theme.bg : (Theme.modern-player ? #202224 : Theme.panel);
     out property <color> inspector-surface: Theme.modern-player ? #202224 : Theme.panel;
     out property <color> player-surface: Theme.modern-player ? #202225 : Theme.player;
-    out property <color> table-surface: Theme.modern-player ? #1d1f21 : Theme.panel;
+    out property <color> table-surface: Theme.pure-black-workspace ? Theme.bg : (Theme.modern-player ? #1d1f21 : Theme.panel);
     out property <color> table-alternate: Theme.modern-player ? #1f2123 : Theme.alternate;
     out property <brush> control-surface: Theme.modern-player ? @linear-gradient(180deg, #2e3033 0%, #25272a 100%) : Theme.raised;
     out property <brush> control-hover-surface: Theme.modern-player ? @linear-gradient(180deg, #373a3d 0%, #2c3033 100%) : Theme.hover;
@@ -101,7 +130,12 @@ export global Theme {
     out property <brush> tab-surface: Theme.modern-player ? @linear-gradient(180deg, #343537 0%, #272a2c 100%) : Theme.panel;
     // Not themeable. Matches the pixel renderer. Frequency hues and noise-to-black are audio data.
     out property <color> spectral-canvas: #849094;
-    out property <color> normal-canvas: Theme.modern-player ? transparent : #1d2328;
+    out property <color> normal-canvas: Theme.modern-player ? transparent : (Theme.tinted-surfaces || !Theme.modern-style ? Theme.trough : #1d2328);
+    public pure function interactive-fill(active: bool, hovered: bool, pressed: bool, idle: color) -> color {
+        if pressed { return Theme.checked.mix(Theme.navigation-ink, 0.78); }
+        if active { return hovered ? Theme.selected.mix(Theme.navigation-ink, 0.87) : Theme.selected; }
+        return hovered ? Theme.hover : idle;
+    }
     // Motion. Transitions stay short and ease out; nothing bounces or travels far.
     // `motion` scales every duration below: 1 keeps the designed timing, 0 turns
     // transitions off (state changes then apply immediately).
@@ -132,6 +166,10 @@ export component ThemedSlider inherits Rectangle {
     min-height: 20px * Theme.ui-scale; min-width: 20px * Theme.ui-scale;
     horizontal-stretch: 1; vertical-stretch: 0;
     in property <color> surface: Theme.player;
+    // Fluent's standard Slider owns input with a fixed 20px thumb. Keep the
+    // painted thumb and its travel identical: a larger painted thumb would make
+    // its edges act as track clicks and jump the value before a drag begins.
+    private property <length> thumb-size: 20px;
     // Slint's native accessibility actions call SliderBase setters directly,
     // bypassing its pointer/key enabled checks. Guard before mutating bound state.
     function accessible-set-value(value: float) {
@@ -151,24 +189,25 @@ export component ThemedSlider inherits Rectangle {
     Rectangle { background: root.surface; }
     property <float> fraction: clamp((root.value - root.minimum) / max(0.001, root.maximum - root.minimum), 0, 1);
     Rectangle {
-        x: 10px * Theme.ui-scale; y: (parent.height - self.height) / 2;
-        width: parent.width - 20px * Theme.ui-scale; height: 4px * Theme.ui-scale; border-radius: 2px * Theme.ui-scale;
+        x: root.thumb-size / 2; y: (parent.height - self.height) / 2;
+        width: parent.width - root.thumb-size; height: 4px * Theme.ui-scale; border-radius: 2px * Theme.ui-scale;
         background: Theme.strong-border;
         opacity: root.enabled ? 0.65 : 0.3;
         Rectangle { x: 0px; y: 0px; height: parent.height; width: parent.width * root.fraction; background: Theme.accent; border-radius: 2px * Theme.ui-scale; }
     }
-    Rectangle {
-        x: (parent.width - 20px * Theme.ui-scale) * root.fraction; y: (parent.height - self.height) / 2;
-        width: 20px * Theme.ui-scale; height: 20px * Theme.ui-scale; border-radius: 10px * Theme.ui-scale;
+    thumb := Rectangle {
+        x: (parent.width - root.thumb-size) * root.fraction; y: (parent.height - self.height) / 2;
+        width: root.thumb-size; height: root.thumb-size; border-radius: root.thumb-size / 2;
         background: Theme.raised; border-width: 1px;
         border-color: root.has-focus ? Theme.accent : Theme.strong-border;
         opacity: root.enabled ? 1 : 0.45;
-        Rectangle { x: 4px * Theme.ui-scale; y: 4px * Theme.ui-scale; width: 12px * Theme.ui-scale; height: 12px * Theme.ui-scale; border-radius: 6px * Theme.ui-scale; background: Theme.accent; }
+        Rectangle { x: 4px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: Theme.accent; }
     }
     // Paint-only rectangles do not intercept the standard pointer/key/accessibility owner.
 }
 
 export component ThemedCheckBox inherits Rectangle {
+    in property <int> text-module: 0;
     in property <string> text <=> native.text;
     in property <bool> enabled <=> native.enabled;
     in-out property <bool> checked <=> native.checked;
@@ -176,30 +215,39 @@ export component ThemedCheckBox inherits Rectangle {
     callback toggled <=> native.toggled;
     forward-focus: native;
     in property <color> surface: Theme.panel;
-    HorizontalLayout { padding: 0px; native := CheckBox { } }
+    // The painted layout owns the scaled geometry. Fluent's native checkbox uses
+    // an unscaled 18px indicator and 12px gap, so using its implicit layout here
+    // would under-allocate both dimensions when the interface is enlarged.
+    native := CheckBox { width: parent.width; height: parent.height; }
     Rectangle { background: root.surface; }
-    if root.text != "": Text {
-        x: 30px * Theme.ui-scale; width: parent.width - self.x; height: parent.height;
-        text: root.text; color: Theme.ink; vertical-alignment: center;
-        opacity: root.enabled ? 1 : 0.45;
-    }
-    Rectangle {
-        x: 0px; width: 18px * Theme.ui-scale; height: 18px * Theme.ui-scale; y: (parent.height - self.height) / 2;
-        border-radius: 3px * Theme.ui-scale; border-width: 1px;
-        background: root.checked ? Theme.accent : Theme.panel;
-        border-color: root.has-focus ? Theme.ink : (root.checked ? Theme.accent : Theme.strong-border);
-        opacity: root.enabled ? 1 : 0.45;
-        // Use explicit vector geometry: a font-dependent glyph may be absent
-        // from the selected UI font and leave checked items as blank squares.
-        if root.checked: Image {
-            source: @image-url("icons/check.svg"); colorize: Theme.on-accent;
-            x: 3px * Theme.ui-scale; y: 3px * Theme.ui-scale; width: 12px * Theme.ui-scale; height: 12px * Theme.ui-scale;
-            image-fit: contain; accessible-role: none;
+    HorizontalLayout {
+        padding: 0px; spacing: 12px * Theme.ui-scale;
+        Rectangle {
+            width: 18px * Theme.ui-scale; min-height: self.width;
+            Rectangle {
+                width: parent.width; height: self.width; y: (parent.height - self.height) / 2;
+                border-radius: 3px * Theme.ui-scale; border-width: 1px;
+                background: root.checked ? Theme.accent : Theme.panel;
+                border-color: root.has-focus ? Theme.ink : (root.checked ? Theme.accent : Theme.strong-border);
+                opacity: root.enabled ? 1 : 0.45;
+                // Use explicit vector geometry: a font-dependent glyph may be absent
+                // from the selected UI font and leave checked items as blank squares.
+                if root.checked: Image {
+                    source: @image-url("icons/check.svg"); colorize: Theme.on-accent;
+                    x: 3px * Theme.ui-scale; y: 3px * Theme.ui-scale; width: 12px * Theme.ui-scale; height: 12px * Theme.ui-scale;
+                    image-fit: contain; accessible-role: none;
+                }
+            }
+        }
+        if root.text != "": Text {
+            text: root.text; color: Theme.text(root.text-module, root.enabled ? 0 : 3, Theme.ink); vertical-alignment: center;
+            opacity: root.enabled ? 1 : 0.45;
         }
     }
 }
 
 export component ThemedLineEdit inherits Rectangle {
+    in property <int> text-module: 0;
     in property <string> input-label;
     in property <bool> enabled <=> native.enabled;
     in property <string> placeholder-text <=> native.placeholder-text;

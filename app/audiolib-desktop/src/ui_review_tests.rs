@@ -1,9 +1,12 @@
 // app/audiolib-desktop/src/ui_review_tests.rs
 //! Interaction regressions for the client review; all data belongs to the test backend.
 use crate::ui_tests::{click_label, send_keys};
-use crate::{AppWindow, FolderRow, SourceRow};
+use crate::{AppWindow, AudioRow, FolderRow, SourceRow};
 use i_slint_backend_testing::ElementHandle;
-use slint::{ComponentHandle, Model, ModelRc, VecModel, platform::Key};
+use slint::{
+    ComponentHandle, Model, ModelRc, VecModel,
+    platform::{Key, WindowEvent},
+};
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
 fn window() -> AppWindow {
@@ -13,6 +16,138 @@ fn window() -> AppWindow {
     ui.set_query("background query".into());
     ui.show().unwrap();
     ui
+}
+
+#[test]
+fn result_playback_shortcuts_fire_on_first_press_without_key_repeat() {
+    i_slint_backend_testing::init_no_event_loop();
+    for theme in audiolib_core::config::THEME_IDS {
+        for chinese in [false, true] {
+            let ui = window();
+            crate::theme::apply_theme(&ui, theme);
+            ui.set_chinese(chinese);
+            ui.set_rows(ModelRc::new(VecModel::from(vec![AudioRow {
+                id: "1".into(),
+                name: "Keyboard audition fixture.wav".into(),
+                ..Default::default()
+            }])));
+            ui.set_selected_row(0);
+            ui.set_audio_ready(true);
+            ui.set_audition_play_on_single_click(true);
+            let activations = Rc::new(RefCell::new(Vec::new()));
+            let observed = activations.clone();
+            ui.on_play_requested(move || observed.borrow_mut().push("play"));
+            let observed = activations.clone();
+            ui.on_audition_requested(move |_| observed.borrow_mut().push("audition"));
+            click_label(&ui, "Keyboard audition fixture.wav");
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+            for (key, action) in [
+                (slint::SharedString::from(" "), "play"),
+                (Key::Return.into(), "audition"),
+            ] {
+                let before = activations.borrow().len();
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                assert_eq!(
+                    activations.borrow().len(),
+                    before + 1,
+                    "{theme}: immediate {action}"
+                );
+                assert_eq!(activations.borrow().last(), Some(&action));
+                for _ in 0..4 {
+                    ui.window()
+                        .dispatch_event(WindowEvent::KeyPressRepeated { text: key.clone() });
+                    // A duplicate non-repeat key-down must also remain one gesture.
+                    ui.window()
+                        .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                }
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: "q".into() });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                assert_eq!(
+                    activations.borrow().len(),
+                    before + 1,
+                    "{theme}: held {action}"
+                );
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.clone() });
+                assert_eq!(
+                    activations.borrow().len(),
+                    before + 1,
+                    "release adds no second action"
+                );
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                assert_eq!(activations.borrow().len(), before + 2);
+
+                // A lost release while focus belongs elsewhere cannot leave the
+                // next fresh shortcut stuck or turn an OS repeat into a press.
+                click_label(
+                    &ui,
+                    if chinese {
+                        "搜索关键词"
+                    } else {
+                        "Search keywords"
+                    },
+                );
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+                click_label(&ui, "Keyboard audition fixture.wav");
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressRepeated { text: key.clone() });
+                assert_eq!(activations.borrow().len(), before + 2);
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.clone() });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                assert_eq!(
+                    activations.borrow().len(),
+                    before + 3,
+                    "{theme}: focus recovery"
+                );
+
+                ui.set_library_busy(true);
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.clone() });
+                ui.set_library_busy(false);
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+                click_label(&ui, "Keyboard audition fixture.wav");
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(1));
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressRepeated { text: key.clone() });
+                assert_eq!(activations.borrow().len(), before + 3);
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key.clone() });
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+                assert_eq!(
+                    activations.borrow().len(),
+                    before + 4,
+                    "{theme}: disabled recovery"
+                );
+                ui.window()
+                    .dispatch_event(WindowEvent::KeyReleased { text: key });
+            }
+            let steps = Rc::new(RefCell::new(0));
+            let observed = steps.clone();
+            ui.on_selection_step_requested(move |_| *observed.borrow_mut() += 1);
+            ui.window().dispatch_event(WindowEvent::KeyPressed {
+                text: Key::DownArrow.into(),
+            });
+            for _ in 0..3 {
+                ui.window().dispatch_event(WindowEvent::KeyPressRepeated {
+                    text: Key::DownArrow.into(),
+                });
+            }
+            ui.window().dispatch_event(WindowEvent::KeyReleased {
+                text: Key::DownArrow.into(),
+            });
+            assert_eq!(*steps.borrow(), 4, "navigation keeps native key repeat");
+            ui.hide().unwrap();
+        }
+    }
 }
 
 #[test]
@@ -246,6 +381,122 @@ fn global_settings_apply_and_close_waits_for_each_independent_save() {
     assert!(!ui.get_settings_visible());
     assert!(!ui.get_settings_close_pending());
     ui.hide().unwrap();
+}
+
+#[test]
+fn global_settings_footer_applies_only_current_page_and_blocks_busy_saves() {
+    use i_slint_backend_testing::ElementHandle;
+
+    i_slint_backend_testing::init_no_event_loop();
+    for chinese in [false, true] {
+        let ui = window();
+        ui.set_chinese(chinese);
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let observed = actions.clone();
+        ui.on_output_apply_requested(move || observed.borrow_mut().push("audio"));
+        let observed = actions.clone();
+        ui.on_shared_sync_save_requested(move || observed.borrow_mut().push("sync"));
+        ui.invoke_open_global_settings(0);
+        ui.set_output_dirty(true);
+        ui.set_shared_sync_dirty(true);
+        let apply = ElementHandle::find_by_element_id(&ui, "AppWindow::settings-footer-apply")
+            .next()
+            .expect("settings footer apply action");
+        assert_eq!(apply.accessible_enabled(), Some(true));
+        apply.invoke_accessible_default_action();
+        assert_eq!(&*actions.borrow(), &["audio"]);
+        assert!(ui.get_settings_visible());
+        assert!(ui.get_shared_sync_dirty(), "another page keeps its draft");
+
+        for busy in 0..3 {
+            ui.set_output_applying(busy == 0);
+            ui.set_shared_sync_busy(busy == 1);
+            ui.set_devices_loading(busy == 2);
+            assert_eq!(apply.accessible_enabled(), Some(false));
+            apply.invoke_accessible_default_action();
+            assert_eq!(&*actions.borrow(), &["audio"]);
+        }
+        ui.set_devices_loading(false);
+        ui.set_output_dirty(false);
+        assert_eq!(apply.accessible_enabled(), Some(false));
+        apply.invoke_accessible_default_action();
+        assert_eq!(&*actions.borrow(), &["audio"]);
+
+        ui.set_output_dirty(true);
+        ui.invoke_open_global_settings(3);
+        assert_eq!(apply.accessible_enabled(), Some(true));
+        apply.invoke_accessible_default_action();
+        assert_eq!(&*actions.borrow(), &["audio", "sync"]);
+        assert!(ui.get_output_dirty(), "sync apply retains the audio draft");
+        assert!(ui.get_settings_visible());
+        ui.set_shared_sync_busy(true);
+        assert_eq!(apply.accessible_enabled(), Some(false));
+        apply.invoke_accessible_default_action();
+        assert_eq!(&*actions.borrow(), &["audio", "sync"]);
+        ui.set_shared_sync_busy(false);
+        ui.set_shared_sync_dirty(false);
+        assert_eq!(apply.accessible_enabled(), Some(false));
+
+        // Immediate-preference pages cannot submit an unrelated pending form.
+        ui.set_shared_sync_dirty(true);
+        for page in [1, 2, 4] {
+            ui.invoke_open_global_settings(page);
+            assert_eq!(apply.accessible_enabled(), Some(false));
+            apply.invoke_accessible_default_action();
+            assert_eq!(&*actions.borrow(), &["audio", "sync"]);
+        }
+        ui.invoke_open_global_settings(0);
+        ui.invoke_request_close_settings();
+        assert_eq!(apply.accessible_enabled(), Some(false));
+        apply.invoke_accessible_default_action();
+        assert_eq!(&*actions.borrow(), &["audio", "sync"]);
+        assert!(ui.get_settings_visible());
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn global_settings_title_close_preserves_pending_drafts_and_busy_operations() {
+    i_slint_backend_testing::init_no_event_loop();
+    for chinese in [false, true] {
+        let ui = window();
+        ui.set_chinese(chinese);
+        ui.invoke_open_global_settings(1);
+        let close = if chinese {
+            "关闭全局设置"
+        } else {
+            "Close global settings"
+        };
+        click_label(&ui, close);
+        assert!(!ui.get_settings_visible());
+
+        ui.invoke_open_global_settings(0);
+        ui.set_output_dirty(true);
+        ui.set_buffer_frames("pending draft".into());
+        ui.set_output_applying(true);
+        click_label(&ui, close);
+        assert!(ui.get_settings_visible());
+        assert!(ui.get_output_dirty());
+        ui.set_output_applying(false);
+        click_label(&ui, close);
+        assert!(ui.get_settings_visible());
+        assert!(ui.get_output_dirty());
+        click_label(&ui, if chinese { "返回" } else { "Keep open" });
+        assert_eq!(ui.get_buffer_frames(), "pending draft");
+        assert!(ui.get_output_dirty());
+        click_label(&ui, close);
+        click_label(
+            &ui,
+            if chinese {
+                "放弃并关闭"
+            } else {
+                "Discard and close"
+            },
+        );
+        assert!(!ui.get_settings_visible());
+        assert!(!ui.get_output_dirty());
+        ui.hide().unwrap();
+    }
 }
 
 #[test]

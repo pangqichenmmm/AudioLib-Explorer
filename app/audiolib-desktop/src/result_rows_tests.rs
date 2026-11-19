@@ -18,7 +18,8 @@ fn row_position(ui: &AppWindow, name: &str) -> slint::LogicalPosition {
         .find(|item| item.accessible_role() == Some(AccessibleRole::ListItem))
         .unwrap_or_else(|| panic!("Missing row: {name}"));
     let origin = item.absolute_position();
-    slint::LogicalPosition::new(origin.x + 8.0, origin.y + item.size().height / 2.0)
+    // The leftmost state column owns the favorite button; target the row body.
+    slint::LogicalPosition::new(origin.x + 96.0, origin.y + item.size().height / 2.0)
 }
 
 fn click(ui: &AppWindow, position: slint::LogicalPosition) {

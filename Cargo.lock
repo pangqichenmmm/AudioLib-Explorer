@@ -479,8 +479,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "audiolib-ai"
+version = "1.0.8"
+dependencies = [
+ "audiolib-core",
+ "audiolib-windows",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
 name = "audiolib-audio"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "audioadapter-buffers",
  "audiolib-core",
@@ -501,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-cli"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "audiolib-audio",
@@ -518,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-core"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "schemars",
  "semver",
@@ -532,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-db"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "audiolib-audio",
  "audiolib-core",
@@ -561,9 +575,10 @@ dependencies = [
 
 [[package]]
 name = "audiolib-desktop"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "anyhow",
+ "audiolib-ai",
  "audiolib-audio",
  "audiolib-core",
  "audiolib-db",
@@ -572,12 +587,14 @@ dependencies = [
  "audiolib-update",
  "audiolib-windows",
  "chrono",
+ "fontdb",
  "i-slint-backend-testing",
  "image",
  "rusqlite",
  "serde_json",
  "slint",
  "slint-build",
+ "sys-locale",
  "tempfile",
  "tracing",
  "tracing-appender",
@@ -587,7 +604,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-ipc"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "audiolib-core",
  "serde_json",
@@ -597,8 +614,9 @@ dependencies = [
 
 [[package]]
 name = "audiolib-remote"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
+ "audiolib-ai",
  "audiolib-core",
  "audiolib-db",
  "audiolib-windows",
@@ -619,9 +637,10 @@ dependencies = [
 
 [[package]]
 name = "audiolib-server"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "anyhow",
+ "audiolib-ai",
  "audiolib-audio",
  "audiolib-core",
  "audiolib-db",
@@ -656,7 +675,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-update"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "anyhow",
  "flate2",
@@ -673,10 +692,11 @@ dependencies = [
 
 [[package]]
 name = "audiolib-windows"
-version = "0.9.5"
+version = "1.0.8"
 dependencies = [
  "asio-sys",
  "audiolib-core",
+ "audiolib-db",
  "cc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

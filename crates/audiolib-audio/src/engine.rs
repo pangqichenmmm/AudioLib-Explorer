@@ -1,5 +1,5 @@
 // crates/audiolib-audio/src/engine.rs
-use crate::audition::{AuditionDecoder, AuditionSettings};
+use crate::audition::{AuditionDecoder, AuditionSettings, MonitorOutput};
 use crate::decoder::Decoder;
 use audiolib_core::{AudioFrameRange, Error, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -21,6 +21,21 @@ use std::{
 static ASIO_ACCESS: Mutex<()> = Mutex::new(());
 static ACTIVE_ASIO_STREAMS: AtomicUsize = AtomicUsize::new(0);
 static ASIO_DEVICE_CACHE: Mutex<Option<Vec<AudioDevice>>> = Mutex::new(None);
+
+/// Bounded device period supported by both explicit settings and default streams.
+const MAX_OUTPUT_BUFFER_FRAMES: u32 = 65_536;
+
+// Reserve two largest supported callbacks without making ordinary streams decode
+// that much before starting. The worker's per-stream prefill target stays smaller.
+fn output_ring_capacity(sample_rate: u32) -> usize {
+    2 * (sample_rate as usize / 4).max(MAX_OUTPUT_BUFFER_FRAMES as usize * 2)
+}
+
+fn output_prefill_frames(sample_rate: u32, callback_frames: u32) -> usize {
+    (sample_rate as usize / 8)
+        .max(callback_frames as usize)
+        .max(1)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,13 +77,65 @@ impl Default for PlaybackConfig {
         }
     }
 }
+fn suitable_output_channels(
+    device: &cpal::Device,
+    default: &cpal::SupportedStreamConfig,
+    rate: u32,
+) -> u16 {
+    device
+        .supported_output_configs()
+        .ok()
+        .and_then(|configs| {
+            configs
+                .filter(|c| {
+                    c.sample_format() == default.sample_format()
+                        && c.min_sample_rate() <= rate
+                        && c.max_sample_rate() >= rate
+                })
+                .map(|c| c.channels())
+                .max()
+        })
+        .unwrap_or(default.channels())
+}
 impl PlaybackConfig {
+    /// Discover the selected route off the UI/audio callback. Unknown devices cannot enable Multi.
+    pub fn monitor_output_channels(&self) -> u16 {
+        if self.backend == AudioBackend::Asio {
+            return list_devices(self.backend)
+                .ok()
+                .and_then(|devices| {
+                    devices
+                        .into_iter()
+                        .find(|d| self.device_id.as_ref().is_none_or(|id| d.id == *id))
+                })
+                .map_or(0, |d| d.max_output_channels);
+        }
+        let Ok(host) = host(self.backend) else {
+            return 0;
+        };
+        let device = match &self.device_id {
+            Some(id) => host
+                .output_devices()
+                .ok()
+                .and_then(|mut devices| devices.find(|d| identity(d).as_ref().ok() == Some(id))),
+            None => host.default_output_device(),
+        };
+        // WASAPI can accept virtual surround input and downmix it to stereo.
+        // The endpoint mix format describes the actual outputs available to the listener.
+        device
+            .and_then(|d| d.default_output_config().ok())
+            .map_or(0, |config| config.channels())
+    }
+
     fn validate(&self) -> Result<()> {
         self.audition.validate()?;
         if !self.volume.is_finite() || !(0.0..=1.0).contains(&self.volume) {
             return Err(Error::Validation("Volume must be 0..=1".into()));
         }
-        if self.buffer_frames > 65536 || self.output_pair > 127 || self.source_pair > 127 {
+        if self.buffer_frames > MAX_OUTPUT_BUFFER_FRAMES
+            || self.output_pair > 127
+            || self.source_pair > 127
+        {
             return Err(Error::Validation(
                 "Invalid output buffer or channel pair".into(),
             ));
@@ -116,6 +183,9 @@ pub struct PlaybackStatus {
     pub sample_rate: u32,
     pub device_sample_rate: u32,
     pub channels: u16,
+    /// Channel count of the selected output layout, zero until the device is known.
+    #[serde(default)]
+    pub output_channels: u16,
     pub volume: f32,
     pub underruns: u64,
     pub error: Option<String>,
@@ -348,11 +418,36 @@ pub struct CommandCompletion {
 }
 
 impl CommandCompletion {
-    /// Wait for this command's result on a worker thread, never the GUI thread.
+    /// Wait briefly for this command's exact result, retaining the receiver when
+    /// it is still pending (`Ok(None)`). Worker-thread owners can retry a pending
+    /// wait while checking their cancellation/source-generation state between
+    /// slices; neither timing out nor dropping this observer cancels the command.
+    ///
+    /// `Ok(Some(status))` is a confirmed success. A command execution failure,
+    /// including [`Error::Cancelled`], is returned unchanged. A disconnected
+    /// acknowledgment channel is a terminal observation error. Call only from a
+    /// worker thread, and retry only `Ok(None)`; a terminal result is consumed once.
+    pub fn wait_slice(&self, timeout: Duration) -> Result<Option<PlaybackStatus>> {
+        match self.acknowledgment.recv_timeout(timeout) {
+            Ok(result) => result.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Audio(
+                "Audio acknowledgment channel disconnected before a result".into(),
+            )),
+        }
+    }
+
+    /// Wait within one observation budget on a worker thread, never the GUI thread.
+    /// Exhausting the budget only means the acknowledgment is still pending: the
+    /// queued command may still complete. This consumes the observer; GUI workers
+    /// that need a definitive result with cancellation should retry [`Self::wait_slice`].
     pub fn wait(self, timeout: Duration) -> Result<PlaybackStatus> {
-        self.acknowledgment
-            .recv_timeout(timeout)
-            .map_err(|error| Error::Audio(format!("Audio acknowledgment: {error}")))?
+        self.wait_slice(timeout)?.ok_or_else(|| {
+            Error::Audio(format!(
+                "Audio acknowledgment is still pending after {} ms; the queued command may still complete",
+                timeout.as_millis()
+            ))
+        })
     }
 
     /// Wait for a definitive result before disposing transactional source resources.
@@ -360,9 +455,9 @@ impl CommandCompletion {
     /// the owner, and disconnection still returns an error. A timeout cannot prove
     /// whether a queued source replacement committed, so it cannot safely roll back.
     pub fn wait_until_completed(self) -> Result<PlaybackStatus> {
-        self.acknowledgment
-            .recv()
-            .map_err(|error| Error::Audio(format!("Audio acknowledgment: {error}")))?
+        self.acknowledgment.recv().map_err(|_| {
+            Error::Audio("Audio acknowledgment channel disconnected before a result".into())
+        })?
     }
 }
 
@@ -484,13 +579,19 @@ impl Drop for AudioEngine {
 // The PCM ring has one producer (control worker) and one consumer (output callback).
 // Atomic payload slots make a seek flush safe even if a driver invokes a late callback.
 struct Ring {
+    output: MonitorOutput,
     slots: Box<[AtomicU32]>,
     read: AtomicUsize,
     write: AtomicUsize,
 }
 impl Ring {
+    #[cfg(test)]
     fn new(capacity: usize) -> Self {
+        Self::with_output(capacity, MonitorOutput::STEREO)
+    }
+    fn with_output(capacity: usize, output: MonitorOutput) -> Self {
         Self {
+            output,
             slots: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
             read: AtomicUsize::new(0),
             write: AtomicUsize::new(0),
@@ -522,6 +623,22 @@ impl Ring {
             .store(write.wrapping_add(count), Ordering::Release);
         count
     }
+    /// Consume an interleaved frame with one acquire/release pair for all lanes.
+    fn pop_frame(&self, dst: &mut [f32]) -> bool {
+        let read = self.read.load(Ordering::Relaxed);
+        if self.write.load(Ordering::Acquire).wrapping_sub(read) < dst.len() {
+            return false;
+        }
+        for (i, sample) in dst.iter_mut().enumerate() {
+            *sample = f32::from_bits(
+                self.slots[read.wrapping_add(i) % self.capacity()].load(Ordering::Relaxed),
+            );
+        }
+        self.read
+            .store(read.wrapping_add(dst.len()), Ordering::Release);
+        true
+    }
+    #[cfg(test)]
     fn pop(&self) -> Option<f32> {
         let read = self.read.load(Ordering::Relaxed);
         if read == self.write.load(Ordering::Acquire) {
@@ -626,19 +743,19 @@ struct SeekEnvelope {
     level: u32,
     /// Envelope length in output frames, fixed for the stream's device rate.
     frames: u32,
-    /// Last real stereo PCM frame, before the volume and seek envelopes. Retained
+    /// Last real PCM frame, before the volume and seek envelopes. Retained
     /// as fallback only during a fade, never across source changes or ordinary silence.
-    last_pcm: [f32; 2],
+    last_pcm: Box<[f32]>,
 }
 
 impl SeekEnvelope {
-    fn new(frames: u32) -> Self {
+    fn new(frames: u32, lanes: usize) -> Self {
         let frames = frames.max(2);
         Self {
             revision: 0,
             level: frames - 1,
             frames,
-            last_pcm: [0.0; 2],
+            last_pcm: vec![0.0; lanes].into_boxed_slice(),
         }
     }
 }
@@ -646,7 +763,7 @@ impl SeekEnvelope {
 #[cfg(test)]
 impl Default for SeekEnvelope {
     fn default() -> Self {
-        Self::new(SEEK_FADE_MIN_FRAMES)
+        Self::new(SEEK_FADE_MIN_FRAMES, 2)
     }
 }
 /// Audio a network source must hold in memory before playback starts or resumes after a
@@ -681,6 +798,8 @@ struct Output {
     realtime: Arc<Realtime>,
     decoder: AuditionDecoder,
     sample_rate: u32,
+    /// PCM frames prepared before the next device callback, bounded by the ring.
+    prefill_frames: usize,
     /// Output gain to restore after buffering.
     volume: f32,
     buffering: Buffering,
@@ -716,7 +835,9 @@ impl Output {
     /// Output frames for `seconds`, never less than one fill block ([`Self::lookahead`]),
     /// so a started or resumed output can always fill.
     fn frames_for(&self, seconds: f64) -> u64 {
-        ((seconds * f64::from(self.sample_rate)).ceil() as u64).max(self.lookahead())
+        ((seconds * f64::from(self.sample_rate)).ceil() as u64)
+            .max(self.lookahead())
+            .max(self.prefill_frames as u64)
     }
     /// What must be in memory before the next decoder block: covers one decode call
     /// (2048 source frames, or a resampler block) at any rate.
@@ -727,12 +848,14 @@ impl Output {
     /// have the next block in memory yet (it never waits for the network).
     fn fill(&mut self) -> Result<bool> {
         let lookahead = self.lookahead();
-        while self.realtime.ring.len() < self.realtime.ring.capacity() / 2 && !self.eof {
+        while self.realtime.ring.len() < self.prefill_frames * self.realtime.ring.output.lanes()
+            && !self.eof
+        {
             if self.pending_offset >= self.pending.len() {
                 if !self.decoder.is_buffered(lookahead) {
                     return Ok(true);
                 }
-                let source = self.decoder.next()?;
+                let source = self.decoder.next_output()?;
                 if source.is_empty() {
                     self.eof = true;
                     self.realtime.source_finished.store(true, Ordering::Release);
@@ -742,10 +865,10 @@ impl Output {
                 self.pending = source;
                 self.pending_offset = 0;
             }
-            self.pending_offset += self
-                .realtime
-                .ring
-                .push_aligned(&self.pending[self.pending_offset..], 2);
+            self.pending_offset += self.realtime.ring.push_aligned(
+                &self.pending[self.pending_offset..],
+                self.realtime.ring.output.lanes(),
+            );
             if self.pending_last && self.pending_offset == self.pending.len() {
                 self.eof = true;
                 self.realtime.source_finished.store(true, Ordering::Release);
@@ -759,10 +882,14 @@ impl Output {
     /// Start (or resume) the output: at once when the source has the prebuffer in memory,
     /// otherwise silent until it has ([`Buffering::Waiting`]).
     fn start_running(&mut self) -> Result<()> {
+        self.fill()?;
         if self.realtime.transition.fade_out.load(Ordering::Acquire) {
             self.realtime.arm_fade_in();
         }
-        if self.eof || self.decoder.is_buffered(self.frames_for(PREBUFFER_SECONDS)) {
+        if self.eof
+            || (self.realtime.ring.len() >= self.prefill_frames * self.realtime.ring.output.lanes()
+                && self.decoder.is_buffered(self.frames_for(PREBUFFER_SECONDS)))
+        {
             self.realtime
                 .gain
                 .store(self.volume.to_bits(), Ordering::Relaxed);
@@ -781,7 +908,13 @@ impl Output {
     /// memory, ramp the gain down and pause (no glitch, no noise); resume with a ramp once
     /// [`REBUFFER_SECONDS`] are buffered. Files are never starved, so this is a no-op.
     fn regulate(&mut self, starved: bool) -> Result<()> {
-        let low = (self.sample_rate as usize / 16).max(64) * 2;
+        let ordinary_low =
+            (self.sample_rate as usize / 16).max(64) * self.realtime.ring.output.lanes();
+        let low = if self.prefill_frames > self.sample_rate as usize / 8 {
+            ordinary_low.max(self.prefill_frames * self.realtime.ring.output.lanes())
+        } else {
+            ordinary_low
+        };
         match self.buffering {
             Buffering::Off => {
                 if starved && !self.eof && self.realtime.ring.len() < low {
@@ -806,6 +939,12 @@ impl Output {
             Buffering::Waiting(frames) => {
                 if self.eof || self.decoder.is_buffered(frames) {
                     self.fill()?;
+                    if !self.eof
+                        && self.realtime.ring.len()
+                            < self.prefill_frames * self.realtime.ring.output.lanes()
+                    {
+                        return Ok(());
+                    }
                     self.realtime
                         .gain
                         .store(self.volume.to_bits(), Ordering::Relaxed);
@@ -912,12 +1051,6 @@ impl Output {
             // Opening a WAV (including its headers on a NAS) can block longer than
             // the old PCM ring lasts. Never open it before the callback fades out.
             let decoder = open_decoder()?;
-            let source_channels = usize::from(decoder.info.metadata.channels);
-            if usize::from(source_pair) * 2 >= source_channels {
-                return Err(Error::Audio(
-                    "Source channel pair is outside the loaded WAV channels".into(),
-                ));
-            }
             self.decoder = prepare_audition_decoder(
                 decoder,
                 self.sample_rate,
@@ -925,6 +1058,7 @@ impl Output {
                 source_pair,
                 audition,
                 playback_range,
+                self.realtime.ring.output,
             )?;
             self.realtime.ring.clear_suspended();
             self.realtime.consumed.store(0, Ordering::Relaxed);
@@ -1049,16 +1183,25 @@ impl RenderCallback {
     /// Callback state for a device stream; all buffers are allocated here, never
     /// in [`RenderCallback::render`].
     fn new(realtime: Arc<Realtime>, channels: usize, pair: usize, sample_rate: u32) -> Self {
+        let lanes = realtime.ring.output.lanes();
         Self {
             realtime,
             channels,
             pair,
             ramp_step: 1.0 / (sample_rate as f32 * 0.005).max(1.0),
             gain: 0.0,
-            envelope: SeekEnvelope::new(seek_fade_frames(sample_rate)),
+            envelope: SeekEnvelope::new(seek_fade_frames(sample_rate), lanes),
         }
     }
     fn render<T: cpal::SizedSample + cpal::FromSample<f32>>(&mut self, output: &mut [T]) {
+        if output.len() / self.channels > MAX_OUTPUT_BUFFER_FRAMES as usize {
+            // A host that exceeds its reported/supported period cannot consume
+            // beyond our bounded reservoir. Fail on the worker, never allocate
+            // or wait for producer work on the realtime thread.
+            output.fill(T::from_sample(0.0));
+            self.realtime.failed.store(true, Ordering::Release);
+            return;
+        }
         self.realtime.active.store(true, Ordering::SeqCst);
         // This application callback only reads/writes atomics and a preallocated ring.
         // There are no locks, allocations, file operations, Python calls, or logging.
@@ -1071,7 +1214,7 @@ impl RenderCallback {
         if revision != self.envelope.revision {
             self.envelope.revision = revision;
             self.envelope.level = 0;
-            self.envelope.last_pcm = [0.0; 2];
+            self.envelope.last_pcm.fill(0.0);
         }
         let fade_out = self.realtime.transition.fade_out.load(Ordering::Acquire);
         let target = f32::from_bits(self.realtime.gain.load(Ordering::Relaxed));
@@ -1083,43 +1226,33 @@ impl RenderCallback {
             self.gain += (target - self.gain).clamp(-self.ramp_step, self.ramp_step);
             let muted = fade_out && self.envelope.level == 0;
             faded_out |= muted;
-            let complete = running && !muted && self.realtime.ring.len() >= 2;
+            let complete =
+                running && !muted && self.realtime.ring.pop_frame(&mut self.envelope.last_pcm);
             let gain = self.gain * seek_envelope_gain(self.envelope.level, self.envelope.frames);
-            let pcm = if complete {
+            if complete {
                 consumed += 1;
-                let pcm = [
-                    self.realtime.ring.pop().unwrap_or(0.0),
-                    self.realtime.ring.pop().unwrap_or(0.0),
-                ];
-                self.envelope.last_pcm = pcm;
-                pcm
-            } else if running && fade_out && !muted {
-                // A short EOF/network tail can run dry before the fade finishes.
-                // Decay the last real frame instead of jumping straight to zero;
-                // synthesized output never advances the source playback cursor.
-                self.envelope.last_pcm
-            } else {
-                if running && !fade_out {
-                    underrun = true;
-                }
-                self.envelope.last_pcm = [0.0; 2];
-                [0.0; 2]
-            };
-            let [left, right] = pcm.map(|sample| sample * gain);
-            silent &= left == 0.0 && right == 0.0;
+            } else if !(running && fade_out && !muted) {
+                underrun |= running && !fade_out;
+                self.envelope.last_pcm.fill(0.0);
+            }
             if fade_out {
                 self.envelope.level = self.envelope.level.saturating_sub(1);
             } else if complete {
                 self.envelope.level = (self.envelope.level + 1).min(self.envelope.frames - 1);
             }
+            let offset = if self.envelope.last_pcm.len() == 2 {
+                self.pair * 2
+            } else {
+                0
+            };
             for (channel, sample) in frame.iter_mut().enumerate() {
-                let value = if channel == self.pair * 2 {
-                    left
-                } else if channel == self.pair * 2 + 1 {
-                    right
-                } else {
-                    0.0
-                };
+                let value = channel
+                    .checked_sub(offset)
+                    .and_then(|i| self.envelope.last_pcm.get(i))
+                    .copied()
+                    .unwrap_or(0.0)
+                    * gain;
+                silent &= value == 0.0;
                 *sample = T::from_sample(value.clamp(-1.0, 1.0));
             }
         }
@@ -1169,24 +1302,18 @@ fn prepare_audition_decoder(
     pair: u16,
     settings: AuditionSettings,
     range: Option<AudioFrameRange>,
+    output: MonitorOutput,
 ) -> Result<AuditionDecoder> {
     let rate = decoder.info.metadata.sample_rate;
-    if let Some(range) = range {
+    let bounds = if let Some(range) = range {
         let mapped = range.map_inward(rate, decoder.info.metadata.frames)?;
-        let start_frame = ((position * f64::from(rate)).round() as u64)
+        let start = ((position * f64::from(rate)).round() as u64)
             .clamp(mapped.start_frame, mapped.end_frame);
-        AuditionDecoder::new_bounded(
-            decoder,
-            output_rate,
-            start_frame,
-            mapped.end_frame,
-            pair,
-            settings,
-        )
+        start..mapped.end_frame
     } else {
-        let start_frame = (position * f64::from(rate)) as u64;
-        AuditionDecoder::new(decoder, output_rate, start_frame, pair, settings)
-    }
+        (position * f64::from(rate)) as u64..decoder.info.metadata.frames
+    };
+    AuditionDecoder::routed(decoder, output_rate, bounds, pair, settings, output)
 }
 
 struct Worker {
@@ -1467,6 +1594,7 @@ impl Worker {
         self.needs_recovery = false;
         self.update(|status| {
             status.state = PlaybackState::Paused;
+            status.output_channels = 0;
             status.error = Some(format!(
                 "ASIO could not recover ({error}). WASAPI device default with resampling is selected; press Play to resume."
             ));
@@ -1540,13 +1668,12 @@ impl Worker {
         let mut config = default.config();
         config.sample_rate = rate;
         if self.config.backend == AudioBackend::Asio {
-            config.channels = device
-                .supported_output_configs()
-                .map_err(audio_error)?
-                .map(|supported| supported.channels())
-                .max()
-                .unwrap_or(config.channels);
+            config.channels = suitable_output_channels(&device, &default, rate);
         }
+        let monitor = MonitorOutput {
+            channels: config.channels,
+            pair: self.config.output_pair,
+        };
         if usize::from(self.config.output_pair) * 2 >= usize::from(config.channels)
             || (config.channels > 1
                 && usize::from(self.config.output_pair) * 2 + 1 >= usize::from(config.channels))
@@ -1575,12 +1702,6 @@ impl Worker {
             }
             config.buffer_size = cpal::BufferSize::Fixed(self.config.buffer_frames);
         }
-        let source_channels = usize::from(decoder.info.metadata.channels);
-        if usize::from(self.config.source_pair) * 2 >= source_channels {
-            return Err(Error::Audio(
-                "Source channel pair is outside the loaded WAV channels".into(),
-            ));
-        }
         let decoder = prepare_audition_decoder(
             decoder,
             rate,
@@ -1588,9 +1709,10 @@ impl Worker {
             self.config.source_pair,
             self.config.audition,
             status.playback_range,
+            monitor,
         )?;
         let realtime = Arc::new(Realtime {
-            ring: Ring::new(2 * (rate as usize / 4).max(8192)),
+            ring: Ring::with_output(output_ring_capacity(rate) / 2 * monitor.lanes(), monitor),
             running: AtomicBool::new(false),
             gain: AtomicU32::new(self.config.volume.to_bits()),
             consumed: AtomicU64::new(0),
@@ -1633,8 +1755,25 @@ impl Worker {
             )),
         }?;
         let actual_buffer_frames = stream.buffer_size().unwrap_or(self.config.buffer_frames);
+        if actual_buffer_frames > MAX_OUTPUT_BUFFER_FRAMES {
+            return Err(Error::Audio(format!(
+                "Output buffer {actual_buffer_frames} exceeds the supported maximum {MAX_OUTPUT_BUFFER_FRAMES} frames"
+            )));
+        }
+        // A stream may leave its default period unspecified. Use its bounded
+        // advertised maximum then, or the supported limit if the host has none.
+        let callback_frames = if actual_buffer_frames > 0 {
+            actual_buffer_frames
+        } else {
+            match default.buffer_size() {
+                cpal::SupportedBufferSize::Range { max, .. } => {
+                    (*max).clamp(1, MAX_OUTPUT_BUFFER_FRAMES)
+                }
+                cpal::SupportedBufferSize::Unknown => MAX_OUTPUT_BUFFER_FRAMES,
+            }
+        };
         realtime.callback_latency_nanos.fetch_max(
-            (f64::from(actual_buffer_frames) / f64::from(rate) * 1_000_000_000.0).ceil() as u64,
+            (f64::from(callback_frames) / f64::from(rate) * 1_000_000_000.0).ceil() as u64,
             Ordering::Relaxed,
         );
         let device_id = identity(&device)?;
@@ -1681,6 +1820,7 @@ impl Worker {
             realtime,
             decoder,
             sample_rate: rate,
+            prefill_frames: output_prefill_frames(rate, callback_frames),
             volume: self.config.volume,
             buffering: Buffering::Off,
             pending: Vec::new(),
@@ -1690,7 +1830,7 @@ impl Worker {
             start_position: status.position,
             drain_deadline: None,
         };
-        let started = output.fill().and_then(|_| output.start_running());
+        let started = output.start_running();
         if let Err(error) = started {
             drop(device_iterator);
             drop(driver_guard.take());
@@ -1703,6 +1843,7 @@ impl Worker {
         self.update_transport(|status| {
             status.position = position;
             status.device_sample_rate = rate;
+            status.output_channels = config.channels;
             status.state = PlaybackState::Playing;
             status.error = None;
             status.active_backend = Some(self.config.backend);
@@ -1721,8 +1862,13 @@ impl Worker {
                 self.suspend_output()?;
                 self.needs_recovery = false;
                 let previous = self.snapshot();
+                if previous.file_path.as_ref() != Some(&path) {
+                    self.config.audition.stereo_pair = false;
+                    self.config.audition.mono = false;
+                }
                 self.update(|status| {
                     *status = PlaybackStatus {
+                        output_channels: previous.output_channels,
                         generation,
                         transport_revision: previous.transport_revision,
                         state: PlaybackState::Loading,
@@ -1758,7 +1904,12 @@ impl Worker {
                 } else {
                     self.close_output();
                 }
-                let prepared = self.snapshot();
+                let mut prepared = self.snapshot();
+                if prepared.output_channels == 0
+                    || (self.output.is_none() && self.config.device_id.is_none())
+                {
+                    prepared.output_channels = self.config.monitor_output_channels();
+                }
                 self.update_transport(|status| {
                     *status = PlaybackStatus {
                         generation,
@@ -1767,6 +1918,7 @@ impl Worker {
                         duration: metadata.duration,
                         sample_rate: metadata.sample_rate,
                         channels: metadata.channels,
+                        output_channels: prepared.output_channels,
                         volume: self.config.volume,
                         audition: self.config.audition,
                         active_backend: prepared.active_backend,
@@ -1992,8 +2144,12 @@ impl Worker {
             AudioCommand::SetAudition(settings) => {
                 settings.validate()?;
                 let old = self.config.audition;
-                let position = if (settings.pitch_semitones, settings.rate, settings.mono)
-                    != (old.pitch_semitones, old.rate, old.mono)
+                let position = if (
+                    settings.pitch_semitones,
+                    settings.rate,
+                    settings.mono,
+                    settings.stereo_pair,
+                ) != (old.pitch_semitones, old.rate, old.mono, old.stereo_pair)
                 {
                     let status = self.snapshot();
                     let position = self
@@ -2036,7 +2192,21 @@ impl Worker {
                 let position = self.output.as_ref().map(|output| output.position());
                 self.close_output();
                 self.config = config;
+                let previous_channels = self.snapshot().output_channels;
+                let mut channels = previous_channels;
+                if previous.backend != self.config.backend
+                    || previous.device_id != self.config.device_id
+                    || previous.rate_policy != self.config.rate_policy
+                {
+                    let status = self.snapshot();
+                    channels = if status.file_path.is_some() {
+                        self.config.monitor_output_channels()
+                    } else {
+                        0
+                    };
+                }
                 self.update(|status| {
+                    status.output_channels = channels;
                     status.volume = self.config.volume;
                     status.audition = self.config.audition;
                 });
@@ -2045,6 +2215,8 @@ impl Worker {
                     self.config = previous;
                     self.update(|status| {
                         status.volume = self.config.volume;
+                        status.output_channels = previous_channels;
+                        status.audition = self.config.audition;
                         if let Some(position) = position {
                             status.position = position.min(status.duration);
                         }
@@ -2096,6 +2268,7 @@ impl Worker {
                 let previous_config = self.config.clone();
                 self.close_output();
                 self.config = config;
+                let channels = self.config.monitor_output_channels();
                 self.needs_recovery = false;
                 // Do not publish Loading/Ready: this is still the same logical
                 // record/session and a paused audition must remain paused.
@@ -2103,6 +2276,7 @@ impl Worker {
                     status.file_path = Some(path);
                     status.sample_rate = metadata.sample_rate;
                     status.channels = metadata.channels;
+                    status.output_channels = channels;
                     status.duration = metadata.duration;
                     status.position = position.min(metadata.duration);
                     status.volume = self.config.volume;
@@ -2251,6 +2425,10 @@ mod seek_tests;
 mod transport_tests;
 
 #[cfg(test)]
+#[path = "buffer_tests.rs"]
+mod buffer_tests;
+
+#[cfg(test)]
 #[path = "playback_range_tests.rs"]
 mod playback_range_tests;
 
@@ -2338,6 +2516,108 @@ mod tests {
         ));
     }
 
+    fn delayed_command_completion(
+        outcome: Result<PlaybackStatus>,
+    ) -> (CommandCompletion, mpsc::Sender<()>, JoinHandle<()>) {
+        let (sender, acknowledgment) = mpsc::sync_channel(1);
+        let (release, pending) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            pending.recv().unwrap();
+            sender.send(outcome).unwrap();
+        });
+        (CommandCompletion { acknowledgment }, release, worker)
+    }
+
+    #[test]
+    fn command_completion_pending_slices_preserve_a_late_success() {
+        let (completion, release, worker) = delayed_command_completion(Ok(PlaybackStatus {
+            generation: 42,
+            transport_revision: 7,
+            state: PlaybackState::Ready,
+            ..Default::default()
+        }));
+        for _ in 0..3 {
+            assert!(
+                completion
+                    .wait_slice(Duration::from_millis(1))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        release.send(()).unwrap();
+        let confirmed = completion
+            .wait_slice(Duration::from_secs(2))
+            .unwrap()
+            .expect("the original receiver survives every pending slice");
+        assert_eq!(confirmed.generation, 42);
+        assert_eq!(confirmed.transport_revision, 7);
+        assert_eq!(confirmed.state, PlaybackState::Ready);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn command_completion_pending_slices_preserve_execution_errors_and_cancellation() {
+        for error in [
+            Error::Validation("owned invalid command".into()),
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "owned denied source",
+            )),
+            Error::Cancelled,
+        ] {
+            let kind = std::mem::discriminant(&error);
+            let message = error.to_string();
+            let (completion, release, worker) = delayed_command_completion(Err(error));
+            assert!(
+                completion
+                    .wait_slice(Duration::from_millis(1))
+                    .unwrap()
+                    .is_none()
+            );
+            release.send(()).unwrap();
+            let actual = completion.wait_slice(Duration::from_secs(2)).unwrap_err();
+            assert_eq!(std::mem::discriminant(&actual), kind);
+            assert_eq!(actual.to_string(), message);
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn command_completion_disconnect_is_terminal_not_pending() {
+        let (sender, acknowledgment) = mpsc::sync_channel(1);
+        let completion = CommandCompletion { acknowledgment };
+        assert!(completion.wait_slice(Duration::ZERO).unwrap().is_none());
+        drop(sender);
+        assert!(matches!(
+            completion.wait_slice(Duration::from_secs(2)),
+            Err(Error::Audio(message)) if message.contains("disconnected")
+        ));
+    }
+
+    #[test]
+    fn bounded_command_completion_wait_does_not_cancel_a_late_command() {
+        let (sender, acknowledgment) = mpsc::sync_channel(1);
+        let completion = CommandCompletion { acknowledgment };
+        let (release, pending) = mpsc::channel();
+        let executed = Arc::new(AtomicBool::new(false));
+        let completed = executed.clone();
+        let worker = std::thread::spawn(move || {
+            pending.recv().unwrap();
+            completed.store(true, Ordering::Release);
+            // A bounded observer has gone away, independently of execution.
+            assert!(sender.send(Ok(PlaybackStatus::default())).is_err());
+        });
+        assert!(matches!(
+            completion.wait(Duration::ZERO),
+            Err(Error::Audio(message))
+                if message.contains("still pending") && message.contains("may still complete")
+        ));
+        assert!(!executed.load(Ordering::Acquire));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(executed.load(Ordering::Acquire));
+    }
+
     pub(super) fn worker(status: PlaybackStatus) -> Worker {
         Worker::new(
             PlaybackConfig::default(),
@@ -2374,6 +2654,7 @@ mod tests {
             )
             .unwrap(),
             sample_rate: 1000,
+            prefill_frames: 4,
             volume: 0.8,
             buffering: Buffering::Off,
             pending: Vec::new(),
@@ -2893,6 +3174,7 @@ mod tests {
                 rate: 0.5,
                 pitch_semitones: 3.0,
                 mono: true,
+                stereo_pair: false,
                 loop_enabled: true,
             };
             let mut worker = worker(PlaybackStatus {
@@ -3641,6 +3923,70 @@ mod tests {
         assert_eq!(monitor_pair(&[0.1, 0.2], 0), (0.1, 0.2));
         assert_eq!(monitor_pair(&[0.1, 0.2, 0.3, 0.4], 1), (0.3, 0.4));
     }
+    #[test]
+    fn new_source_resets_monitor_override_but_reload_keeps_the_listeners_choice() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first.wav");
+        let second = temp.path().join("second.wav");
+        for file in [&first, &second] {
+            crate::tests::write_wav(file, 48000, 6, 16, 1, &[0; 120], false, false);
+        }
+        let mut worker = worker(PlaybackStatus {
+            output_channels: 8,
+            ..Default::default()
+        });
+        worker.config.device_id = Some("fixture".into());
+        worker.config.audition.mono = true;
+        worker.command(AudioCommand::Load(first.clone())).unwrap();
+        assert!(!worker.snapshot().audition.mono);
+        let selected_pair = AuditionSettings {
+            stereo_pair: true,
+            pitch_semitones: 3.0,
+            ..Default::default()
+        };
+        worker
+            .command(AudioCommand::SetAudition(selected_pair))
+            .unwrap();
+        worker.command(AudioCommand::Load(first)).unwrap();
+        assert_eq!(worker.snapshot().audition, selected_pair);
+        worker.command(AudioCommand::Load(second)).unwrap();
+        let automatic = worker.snapshot().audition;
+        assert!(!automatic.mono && !automatic.stereo_pair);
+        assert_eq!(automatic.pitch_semitones, 3.0);
+    }
+
+    #[test]
+    fn multi_callback_fades_and_counts_complete_discrete_frames() {
+        let mut realtime = stream_error_realtime();
+        realtime.ring = Ring::with_output(
+            24,
+            MonitorOutput {
+                channels: 6,
+                pair: 0,
+            },
+        );
+        realtime.consumed.store(0, Ordering::Relaxed);
+        realtime.running.store(true, Ordering::Release);
+        realtime.gain.store(1.0_f32.to_bits(), Ordering::Relaxed);
+        let realtime = Arc::new(realtime);
+        let frame = [0.1_f32, -0.2, 0.3, -0.4, 0.5, -0.6];
+        realtime.ring.push_aligned(&frame.repeat(3), 6);
+        let mut render = RenderCallback::new(realtime.clone(), 6, 0, 48000);
+        render.gain = 1.0;
+        let mut pcm = [0.0_f32; 6];
+        render.render(&mut pcm);
+        assert_eq!(pcm, frame);
+        realtime.transition.fade_out.store(true, Ordering::Release);
+        for _ in 0..4 {
+            render.render(&mut pcm);
+        }
+        assert_eq!(realtime.consumed.load(Ordering::Relaxed), 3);
+        assert!(pcm[0] > 0.0 && pcm[0] < frame[0]);
+        for i in 1..6 {
+            assert!((pcm[i] / frame[i] - pcm[0] / frame[0]).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn stereo_ring_routes_to_hardware_pair_and_preserves_frame_alignment() {
         let realtime = Arc::new(Realtime {

@@ -476,6 +476,19 @@ async fn vendor_csv_biff8_xlsx_http_lifecycle_preserves_snapshot_annotations_and
         assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error_code"],
+            "LIBRARY_CHANGED"
+        );
+        let (status, body) = http(
+            &url,
+            "GET",
+            &format!("{VENDOR_IMPORT_API}/"),
+            None,
+            &[],
+            &[],
+        );
+        assert_eq!(status, 409, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error_code"],
             "LIBRARY_ID_REQUIRED"
         );
         let mut batches = Vec::new();

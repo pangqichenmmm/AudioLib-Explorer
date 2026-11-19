@@ -8,12 +8,58 @@ use audiolib_core::search_workspace::{
 };
 use std::collections::BTreeMap;
 
+fn paging_policy_key(preferences: &AudioTablePreferences) -> String {
+    if preferences.pagination_enabled {
+        format!(
+            "page:{}",
+            preferences
+                .page_size
+                .clamp(1, audiolib_core::config::MAX_SEARCH_PAGE_SIZE)
+        )
+    } else {
+        "continuous:200".into()
+    }
+}
+
+fn reset_paging_view(view: &mut SearchTaskView, preferences: &AudioTablePreferences) {
+    view.offset = 0;
+    view.list_scroll_y = 0.0;
+    view.list_scroll_x = 0.0;
+    view.list_top_row = 0;
+    view.list_row_offset = 0.0;
+    view.result_paging_policy = Some(paging_policy_key(preferences));
+}
+
+fn reconcile_paging_view(view: &mut SearchTaskView, preferences: &AudioTablePreferences) -> bool {
+    let expected = paging_policy_key(preferences);
+    let saved = view
+        .result_paging_policy
+        .as_deref()
+        .unwrap_or("continuous:200");
+    if saved == expected {
+        false
+    } else {
+        reset_paging_view(view, preferences);
+        true
+    }
+}
+
+// All retains its saved preference while an unavailable directory index admits
+// Main. Other scope changes are not interchangeable cache identities.
+fn task_scope_matches_execution(requested: SearchScope, executed: SearchScope) -> bool {
+    requested == executed || (requested == SearchScope::All && executed == SearchScope::Main)
+}
+
 #[cfg(test)]
 #[path = "search_task_tests.rs"]
 mod tests;
 
 #[path = "search_task_presentation.rs"]
 mod presentation;
+
+#[path = "search_task_history.rs"]
+mod history;
+use history::SearchHistory;
 
 #[path = "search_task_album_bindings.rs"]
 mod album_bindings;
@@ -23,6 +69,9 @@ use album_bindings::{album_filter_unavailable, reconcile_workspace_albums, resol
 struct TaskCache {
     provider: Weak<SqliteProvider>,
     revision: u64,
+    /// The admitted scope which produced these rows, including All -> Main fallback.
+    /// This is runtime cache identity, never a persisted task preference.
+    executed_scope: SearchScope,
     tree: TreeState,
     records: Vec<AudioFile>,
     /// Raw positions and continuations belonging to exactly these visible records.
@@ -41,6 +90,8 @@ pub(super) struct TaskWorkspaceState {
     pub(super) workspace: SearchWorkspace,
     target: Option<SearchWorkspaceTarget>,
     caches: HashMap<String, TaskCache>,
+    histories: HashMap<String, SearchHistory>,
+    pub(super) pending_history: Option<bool>,
     page_revision: Option<u64>,
     folders_revision: Option<u64>,
     page_complete: bool,
@@ -63,6 +114,8 @@ impl Default for TaskWorkspaceState {
             workspace: SearchWorkspace::for_scope(""),
             target: None,
             caches: HashMap::new(),
+            histories: HashMap::new(),
+            pending_history: None,
             page_revision: None,
             folders_revision: None,
             page_complete: false,
@@ -181,6 +234,168 @@ fn same_search_definition(left: &SearchTaskDefinition, right: &SearchTaskDefinit
 }
 
 impl Controller {
+    /// Only successfully published searches enter this task's session history.
+    pub(super) fn commit_search_history(&self, ui: &AppWindow) {
+        {
+            let mut state = self.task_workspace.lock().unwrap();
+            let Some(coalesce) = state.pending_history.take() else {
+                return;
+            };
+            let Some(task) = state
+                .workspace
+                .session
+                .tasks
+                .iter()
+                .find(|task| Some(&task.id) == state.workspace.session.active_task_id.as_ref())
+                .cloned()
+            else {
+                return;
+            };
+            state
+                .histories
+                .entry(task.id.clone())
+                .or_insert_with(|| SearchHistory::new(&task))
+                .record(&task, coalesce);
+        }
+        self.publish_search_tasks(ui);
+    }
+
+    fn navigate_search_history(self: &Arc<Self>, delta: i32) {
+        if !self.available() || !matches!(delta, -1 | 1) {
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        if ui.get_background_blocked()
+            || ui.get_search_workspace_loading()
+            || ui.get_task_restoring()
+        {
+            return;
+        }
+        if let Err(error) = self.enqueue_current_metadata(&ui) {
+            ui.set_status(error.into());
+            return;
+        }
+        self.capture_search_task(&ui);
+        let id =
+            {
+                let mut state = self.task_workspace.lock().unwrap();
+                let Some(id) = state.workspace.session.active_task_id.clone() else {
+                    return;
+                };
+                let definition = state
+                    .workspace
+                    .session
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == id)
+                    .map(|task| task.definition.clone());
+                let Some(history) = state.histories.get_mut(&id) else {
+                    return;
+                };
+                // A pending or failed new query has no history entry yet. Back
+                // returns to the last successful query before stepping further.
+                let unrecorded = history.current().zip(definition.as_ref()).is_some_and(
+                    |(entry, definition)| !same_search_definition(&entry.definition, definition),
+                );
+                let entry = if delta < 0 && unrecorded {
+                    history.finish_typing();
+                    history.current().cloned()
+                } else {
+                    history.step(delta)
+                };
+                let Some(entry) = entry else {
+                    return;
+                };
+                let Some(task) = state
+                    .workspace
+                    .session
+                    .tasks
+                    .iter_mut()
+                    .find(|task| task.id == id)
+                else {
+                    return;
+                };
+                task.definition = entry.definition;
+                task.view = entry.view;
+                state.caches.remove(&id);
+                state.pending_history = None;
+                id
+            };
+        // Use the ordinary identity checks, cancellation and generation barriers.
+        // Restoring a selection does not load or start the shared audio engine.
+        self.restore_search_task(&id);
+    }
+
+    /// Change only the global browsing policy. Definitions, Metadata drafts,
+    /// checked/selected record identities and the audition source remain owned
+    /// by their existing task/provider; only range state becomes invalid.
+    pub(super) fn apply_paging_policy(self: &Arc<Self>, ui: &AppWindow, enabled: bool, size: i32) {
+        let previous = self.audio_table.lock().unwrap().clone();
+        let blocked = {
+            let state = self.task_workspace.lock().unwrap();
+            state.loading || state.restoring || state.restore_failed || state.protected
+        };
+        if !self.available()
+            || self.search_v2_ux.lock().unwrap().declined
+            || (ui.get_background_blocked() && !ui.get_settings_visible())
+            || ui.get_paging_policy_settings_blocked()
+            || ui.get_task_restoring()
+            || blocked
+        {
+            ui.set_pagination_enabled(previous.pagination_enabled);
+            ui.set_result_page_size(previous.page_size as i32);
+            return;
+        }
+        let mut next = previous.clone();
+        next.pagination_enabled = enabled;
+        next.page_size = size.clamp(1, audiolib_core::config::MAX_SEARCH_PAGE_SIZE as i32) as u32;
+        ui.set_pagination_enabled(next.pagination_enabled);
+        ui.set_result_page_size(next.page_size as i32);
+        if next.pagination_enabled == previous.pagination_enabled
+            && next.page_size == previous.page_size
+        {
+            return;
+        }
+        let changed = paging_policy_key(&previous) != paging_policy_key(&next);
+        if changed {
+            self.persist_search_task(ui);
+        }
+        *self.audio_table.lock().unwrap() = next.clone();
+        if changed {
+            {
+                let mut state = self.task_workspace.lock().unwrap();
+                for task in &mut state.workspace.session.tasks {
+                    reset_paging_view(&mut task.view, &next);
+                }
+                state.caches.clear();
+                state.page_revision = None;
+                state.folders_revision = None;
+                state.page_complete = false;
+                state.pending_view = None;
+                state.deferred_search = None;
+                state.epoch += 1;
+            }
+            self.result_pages.lock().unwrap().clear();
+            self.window_coverage.lock().unwrap().take();
+            {
+                let mut request = self.request.lock().unwrap();
+                request.offset = 0;
+                request.limit = self.result_page_size();
+                request.cursor = None;
+                request.page = None;
+            }
+            ui.invoke_reset_result_list_scroll();
+            ui.set_can_previous(false);
+            ui.set_can_next(false);
+            ui.set_page_label("1".into());
+            // Facets did not change, but the ordinary query path cancels and
+            // generations out every queued/in-flight range publication.
+            self.request_navigation_search(ui, true, true);
+        }
+        *self.single_click_play_pending.lock().unwrap() = true;
+        self.single_click_play_wake.notify_one();
+    }
+
     pub(super) fn begin_task_search(&self, reset: bool) {
         let mut state = self.task_workspace.lock().unwrap();
         state.restore_failed = false;
@@ -282,6 +497,8 @@ impl Controller {
         ui.on_search_task_selected(move |id| c.switch_search_task(&id));
         let c = self.clone();
         ui.on_search_task_closed(move |id| c.close_search_task(&id));
+        let c = self.clone();
+        ui.on_search_history_requested(move |delta| c.navigate_search_history(delta));
         let c = self.clone();
         ui.on_search_task_favorite_toggled(move |id| c.toggle_search_task_favorite(&id));
         let c = self.clone();
@@ -480,6 +697,8 @@ impl Controller {
             state.loading = true;
             state.deferred_search = None;
             state.caches.clear();
+            state.histories.clear();
+            state.pending_history = None;
             state.page_revision = None;
             state.folders_revision = None;
             state.page_complete = false;
@@ -673,6 +892,7 @@ impl Controller {
         let row_height = ui.get_task_result_row_height().max(1.0);
         let scroll_y = ui.get_task_result_scroll_y();
         let view = SearchTaskView {
+            result_paging_policy: Some(paging_policy_key(&self.audio_table.lock().unwrap())),
             offset: request.offset,
             raw_inputs: raw,
             expanded_folders: {
@@ -768,18 +988,46 @@ impl Controller {
             task.definition = definition;
             task.view = view;
         }
+        if let Some(task) = state
+            .workspace
+            .session
+            .tasks
+            .iter()
+            .find(|task| task.id == id)
+            .cloned()
+            .filter(task_inputs_valid)
+        {
+            // Navigation controls can already describe the next search while
+            // the request still describes the displayed results.
+            state
+                .histories
+                .entry(id.clone())
+                .or_insert_with(|| SearchHistory::new(&task))
+                .capture(&task);
+        } else if let Some(previous) = previous.as_ref().filter(|task| task_inputs_valid(task)) {
+            // The first capture may contain a new draft. Seed from the prior
+            // valid task without replacing an existing history entry's view.
+            state
+                .histories
+                .entry(id.clone())
+                .or_insert_with(|| SearchHistory::new(previous));
+        }
         if let Some(revision) = state.page_revision.filter(|revision| {
             state.page_complete
                 && state.folders_revision == Some(*revision)
                 && !ui.get_searching()
                 && displayed_range
-                && search_scope_from_index(ui.get_search_scope_index()) == request.scope
+                && task_scope_matches_execution(
+                    search_scope_from_index(ui.get_search_scope_index()),
+                    request.scope,
+                )
         }) {
             state.caches.insert(
                 id,
                 TaskCache {
                     provider: Arc::downgrade(&self.provider()),
                     revision,
+                    executed_scope: request.scope,
                     tree,
                     records,
                     window_coverage,
@@ -797,12 +1045,32 @@ impl Controller {
 
     pub(super) fn persist_search_task(&self, ui: &AppWindow) {
         self.capture_search_task(ui);
+        self.invalidate_ai_suggestions_for_conditions(ui);
         self.publish_search_tasks(ui);
         self.queue_workspace_save();
     }
 
     pub(super) fn publish_search_tasks(&self, ui: &AppWindow) {
         let state = self.task_workspace.lock().unwrap();
+        let history = state
+            .workspace
+            .session
+            .active_task_id
+            .as_ref()
+            .and_then(|id| state.histories.get(id));
+        let unrecorded =
+            history
+                .and_then(SearchHistory::current)
+                .zip(
+                    state.workspace.session.tasks.iter().find(|task| {
+                        Some(&task.id) == state.workspace.session.active_task_id.as_ref()
+                    }),
+                )
+                .is_some_and(|(entry, task)| {
+                    !same_search_definition(&entry.definition, &task.definition)
+                });
+        ui.set_search_history_can_back(unrecorded || history.is_some_and(SearchHistory::can_back));
+        ui.set_search_history_can_forward(history.is_some_and(SearchHistory::can_forward));
         let chinese = self.chinese.load(Ordering::Acquire);
         let rows = state
             .workspace
@@ -821,13 +1089,7 @@ impl Controller {
                 crate::SearchTaskRow {
                     id: task.id.as_str().into(),
                     name: display.name.into(),
-                    keywords: ModelRc::new(VecModel::from(
-                        display
-                            .keywords
-                            .into_iter()
-                            .map(slint::SharedString::from)
-                            .collect::<Vec<_>>(),
-                    )),
+                    keywords: display.keywords.join(" · ").into(),
                     folder: display.folder.into(),
                     summary: display.summary.into(),
                     searched: display.searched,
@@ -923,13 +1185,29 @@ impl Controller {
     }
 
     pub(super) fn switch_search_task(self: &Arc<Self>, id: &str) {
+        let was_ai_batch = if let Some(ui) = self.ui.upgrade() {
+            let was_ai_batch = ui.get_ai_batch_searching();
+            self.cancel_ai_task_batch(&ui);
+            was_ai_batch
+        } else {
+            false
+        };
+        self.switch_search_task_impl(id, was_ai_batch);
+    }
+
+    /// Automatic batches share normal restore/capture without cancelling their own queue.
+    pub(super) fn switch_ai_batch_task(self: &Arc<Self>, id: &str) {
+        self.switch_search_task_impl(id, false);
+    }
+
+    fn switch_search_task_impl(self: &Arc<Self>, id: &str, cancel_ai_restore: bool) {
         if !self.available() {
             return;
         }
         let Some(ui) = self.ui.upgrade() else { return };
         {
             let state = self.task_workspace.lock().unwrap();
-            if state.loading
+            if (state.loading && !(cancel_ai_restore && state.restoring))
                 || state.workspace.session.active_task_id.as_deref() == Some(id)
                 || !state
                     .workspace
@@ -953,6 +1231,176 @@ impl Controller {
             .session
             .active_task_id = Some(id.to_owned());
         self.restore_search_task(id);
+    }
+
+    /// Create an AI query task with the displayed task's library scope and filters.
+    pub(super) fn open_ai_query(self: &Arc<Self>, ui: &AppWindow, query: &str) {
+        let _ = self.open_ai_queries(ui, &[query.to_owned()]);
+    }
+
+    /// Create a bounded batch from one captured scope, then activate the first.
+    /// Return the new IDs so AI batching can prime their ordinary result caches.
+    pub(super) fn open_ai_queries(
+        self: &Arc<Self>,
+        ui: &AppWindow,
+        queries: &[String],
+    ) -> Vec<String> {
+        if queries.is_empty()
+            || queries.len() > super::ai_search::MAX_AI_RECOMMENDATIONS
+            || queries
+                .iter()
+                .any(|q| audiolib_core::ai_search::validate_ai_query(q).is_err())
+        {
+            return Vec::new();
+        }
+        if !self.available() || !self.workspace_mutations_allowed(ui) {
+            return Vec::new();
+        }
+        if self.task_workspace.lock().unwrap().loading {
+            return Vec::new();
+        }
+        if let Err(error) = self.enqueue_current_metadata(ui) {
+            ui.set_status(error.into());
+            return Vec::new();
+        }
+        self.capture_search_task(ui);
+        let mut state = self.task_workspace.lock().unwrap();
+        if state.workspace.session.tasks.len() + queries.len()
+            > self.max_search_tasks.load(Ordering::Acquire) as usize
+        {
+            let message = self.localized(
+                "剩余任务名额不足，请先关闭部分任务；未创建新任务",
+                "Not enough task slots; close some tasks first. No new tasks were created",
+            );
+            ui.set_status(message.clone());
+            ui.set_ai_status(message);
+            return Vec::new();
+        }
+        let Some(current) = state
+            .workspace
+            .session
+            .tasks
+            .iter()
+            .find(|t| Some(&t.id) == state.workspace.session.active_task_id.as_ref())
+        else {
+            return Vec::new();
+        };
+        let current_definition = current.definition.clone();
+        let id = unique_id();
+        let mut ids = Vec::with_capacity(queries.len());
+        for (index, query) in queries.iter().enumerate() {
+            let task_id = if index == 0 { id.clone() } else { unique_id() };
+            ids.push(task_id.clone());
+            let mut definition = current_definition.clone();
+            definition.query = query.clone();
+            state.workspace.session.tasks.push(SearchTask {
+                id: task_id,
+                title: query.chars().take(60).collect(),
+                title_is_custom: true,
+                definition,
+                view: SearchTaskView::default(),
+                saved_search_id: None,
+            });
+        }
+        state.workspace.session.active_task_id = Some(id.clone());
+        drop(state);
+        self.restore_search_task(&id);
+        ids
+    }
+
+    /// Query-only batch readiness; no provider I/O is performed on the event loop.
+    /// None means navigation, identity validation or workspace protection stopped it.
+    pub(super) fn ai_task_batch_ready(&self, id: &str) -> Option<bool> {
+        let state = self.task_workspace.lock().unwrap();
+        if state.protected
+            || state.restore_failed
+            || state.workspace.session.active_task_id.as_deref() != Some(id)
+            || !state
+                .workspace
+                .session
+                .tasks
+                .iter()
+                .any(|task| task.id == id)
+            || (!state.loading
+                && !state.restoring
+                && (state.unavailable_folder.is_some() || state.unavailable_album.is_some()))
+        {
+            return None;
+        }
+        Some(
+            !state.loading
+                && !state.restoring
+                && state.page_complete
+                && state.page_revision.is_some()
+                && state.page_revision == state.folders_revision
+                && state
+                    .caches
+                    .get(id)
+                    .is_some_and(|cache| Some(cache.revision) == state.page_revision),
+        )
+    }
+
+    /// Inspect a published task cache without issuing another provider query.
+    pub(super) fn ai_task_batch_has_results(&self, id: &str) -> Option<bool> {
+        self.task_workspace
+            .lock()
+            .unwrap()
+            .caches
+            .get(id)
+            .map(|cache| !cache.records.is_empty())
+    }
+
+    /// Capture valid editor conditions, then reuse their admitted provider request.
+    /// Unavailable identities and unsubmitted invalid drafts cannot seed AI probes.
+    pub(super) fn ai_search_probe_request(&self, ui: &AppWindow) -> Option<SearchRequest> {
+        self.capture_search_task(ui);
+        self.ai_condition_request(false)
+    }
+
+    /// Validate the captured condition editors while ignoring a query-only draft.
+    pub(super) fn ai_captured_condition_request(&self) -> Option<SearchRequest> {
+        self.ai_condition_request(true)
+    }
+
+    fn ai_condition_request(&self, ignore_query_draft: bool) -> Option<SearchRequest> {
+        {
+            let state = self.task_workspace.lock().unwrap();
+            if state.loading
+                || state.restoring
+                || state.restore_failed
+                || state.unavailable_folder.is_some()
+                || state.unavailable_album.is_some()
+            {
+                return None;
+            }
+        }
+        let request = self.request.lock().unwrap().clone();
+        let state = self.task_workspace.lock().unwrap();
+        let mut task = state
+            .workspace
+            .session
+            .tasks
+            .iter()
+            .find(|task| Some(&task.id) == state.workspace.session.active_task_id.as_ref())
+            .cloned()?;
+        if ignore_query_draft {
+            task.view
+                .raw_inputs
+                .insert("query".into(), task.definition.query.clone());
+        }
+        if !task_inputs_valid(&task) {
+            return None;
+        }
+        let expected = task.definition.to_request(request.limit, request.offset);
+        (request.query == expected.query
+            && (request.scope == expected.scope
+                || (expected.scope == SearchScope::All && request.scope == SearchScope::Main))
+            && request.folder_id == expected.folder_id
+            && request.include_subfolders == expected.include_subfolders
+            && request.filters == expected.filters
+            && request.order_by == expected.order_by
+            && request.descending == expected.descending)
+            .then_some(request)
     }
 
     pub(super) fn close_search_task(self: &Arc<Self>, id: &str) {
@@ -984,6 +1432,7 @@ impl Controller {
         let active = state.workspace.session.active_task_id.as_deref() == Some(id);
         state.workspace.session.tasks.remove(index);
         state.caches.remove(id);
+        state.histories.remove(id);
         if state.workspace.session.tasks.is_empty() {
             state.workspace.session.tasks.push(fresh_task(
                 SortOrder::Relevance,
@@ -1221,8 +1670,20 @@ impl Controller {
         ui: &AppWindow,
         id: &str,
     ) -> Option<(SearchTask, Option<TaskCache>, u64)> {
+        let preferences = self.audio_table.lock().unwrap().clone();
         let (task, cache, epoch) = {
             let mut state = self.task_workspace.lock().unwrap();
+            // Reconcile every cold task before restoring any of its positions.
+            // A settings save and workspace save need not finish together.
+            let mut reset_ids = Vec::new();
+            for task in &mut state.workspace.session.tasks {
+                if reconcile_paging_view(&mut task.view, &preferences) {
+                    reset_ids.push(task.id.clone());
+                }
+            }
+            for id in reset_ids {
+                state.caches.remove(&id);
+            }
             let task = state
                 .workspace
                 .session
@@ -1230,6 +1691,12 @@ impl Controller {
                 .iter()
                 .find(|task| task.id == id)
                 .cloned()?;
+            state
+                .histories
+                .entry(task.id.clone())
+                .or_insert_with(|| SearchHistory::new(&task))
+                .finish_typing();
+            state.pending_history = None;
             state.workspace.session.active_task_id = Some(task.id.clone());
             state.epoch += 1;
             state.page_revision = None;
@@ -1257,6 +1724,7 @@ impl Controller {
         {
             let mut remembered = self.latest_selection.lock().unwrap();
             self.selection_generation.fetch_add(1, Ordering::AcqRel);
+            self.clear_remote_audition_status();
             *remembered = None;
             *self.selection_job.lock().unwrap() = None;
             *self.selection_audio_job.lock().unwrap() = None;
@@ -1272,8 +1740,18 @@ impl Controller {
         self.window_coverage.lock().unwrap().take();
         *self.request.lock().unwrap() = task.definition.to_request(
             cache.as_ref().map_or_else(
-                || task_result_window_limit(&task.view, task_viewport_rows(ui)),
-                |cache| cache.limit.clamp(PAGE_SIZE, PAGE_SIZE * 3),
+                || {
+                    task_result_window_limit_with_policy(
+                        &task.view,
+                        task_viewport_rows(ui),
+                        &preferences,
+                    )
+                },
+                |cache| {
+                    cache
+                        .limit
+                        .clamp(self.result_page_size(), self.result_window_limit())
+                },
             ),
             task.view.offset,
         );
@@ -1287,8 +1765,9 @@ impl Controller {
         ui.set_task_restoring(true);
         ui.set_search_workspace_loading(true);
         ui.set_searching(false);
+        ui.set_folder_counts_pending(false);
         apply_task_controls(ui, &task);
-        self.records.lock().unwrap().clear();
+        self.replace_result_records(Vec::new());
         *self.selected.lock().unwrap() = None;
         ui.set_rows(ModelRc::new(VecModel::<AudioRow>::default()));
         ui.set_selected_id("".into());
@@ -1300,7 +1779,11 @@ impl Controller {
         ui.set_can_previous(false);
         ui.set_can_next(false);
         ui.set_result_summary("".into());
-        ui.set_page_label((task.view.offset / PAGE_SIZE + 1).to_string().into());
+        ui.set_page_label(
+            (task.view.offset / self.result_page_size() + 1)
+                .to_string()
+                .into(),
+        );
         ui.set_folders(ModelRc::new(VecModel::<FolderRow>::default()));
         ui.set_crumbs(ModelRc::new(VecModel::<CrumbRow>::default()));
         self.publish_search_tasks(ui);
@@ -1397,16 +1880,33 @@ impl Controller {
         folders: Vec<Folder>,
     ) {
         let album_missing = album_filter_unavailable(&task.definition);
+        let preferences = self.audio_table.lock().unwrap().clone();
         self.result_pages.lock().unwrap().clear();
         self.window_coverage.lock().unwrap().take();
         apply_task_controls(ui, &task);
-        *self.request.lock().unwrap() = task.definition.to_request(
+        let mut request = task.definition.to_request(
             cache.as_ref().map_or_else(
-                || task_result_window_limit(&task.view, task_viewport_rows(ui)),
-                |cache| cache.limit.clamp(PAGE_SIZE, PAGE_SIZE * 3),
+                || {
+                    task_result_window_limit_with_policy(
+                        &task.view,
+                        task_viewport_rows(ui),
+                        &preferences,
+                    )
+                },
+                |cache| {
+                    cache
+                        .limit
+                        .clamp(self.result_page_size(), self.result_window_limit())
+                },
             ),
             task.view.offset,
         );
+        if let Some(cache) = &cache {
+            // resolve_task validated this execution scope on its background worker.
+            // Do not reinterpret fallback Main rows as the saved All preference.
+            request.scope = cache.executed_scope;
+        }
+        *self.request.lock().unwrap() = request;
         let stats = self.tree.lock().unwrap().stats.clone();
         *self.tree.lock().unwrap() = cache.as_ref().map_or_else(
             || TreeState {
@@ -1474,7 +1974,7 @@ impl Controller {
                 row
             })
             .collect();
-        *self.records.lock().unwrap() = records;
+        self.replace_result_records(records);
         publish_audio_rows(ui, self.decorate_list_waveforms(rows));
         ui.set_selected_row(selected_row.map_or(-1, |index| index as i32));
         ui.set_checked_count(checked.len() as i32);
@@ -1523,6 +2023,18 @@ impl Controller {
             state.page_complete = cache.is_some();
             state.unavailable_folder = task.definition.folder.clone().filter(|_| folder_missing);
             state.unavailable_album = task.definition.filters.album_id.filter(|_| album_missing);
+            let previous = state
+                .workspace
+                .session
+                .tasks
+                .iter()
+                .find(|stored| stored.id == task.id)
+                .map(|stored| stored.definition.clone());
+            if let Some(previous) = previous
+                && let Some(history) = state.histories.get_mut(&task.id)
+            {
+                history.reconcile_current(&previous, &task);
+            }
             if let Some(stored) = state
                 .workspace
                 .session
@@ -1759,13 +2271,27 @@ fn task_viewport_rows(ui: &AppWindow) -> usize {
 }
 
 /// Include the saved top row's full screen when no result cache survives.
-/// Persisted positions cannot expand the result window beyond 600 rows.
-fn task_result_window_limit(view: &SearchTaskView, visible_rows: usize) -> usize {
+/// Continuous positions stay within 600 rows; explicit pages use their fixed size.
+fn task_result_window_limit_with_policy(
+    view: &SearchTaskView,
+    visible_rows: usize,
+    preferences: &AudioTablePreferences,
+) -> usize {
+    if preferences.pagination_enabled {
+        return preferences
+            .page_size
+            .clamp(1, audiolib_core::config::MAX_SEARCH_PAGE_SIZE) as usize;
+    }
     view.list_top_row
         .saturating_add(visible_rows.max(1))
         .div_ceil(PAGE_SIZE)
         .clamp(1, 3)
         * PAGE_SIZE
+}
+
+#[cfg(test)]
+fn task_result_window_limit(view: &SearchTaskView, visible_rows: usize) -> usize {
+    task_result_window_limit_with_policy(view, visible_rows, &AudioTablePreferences::default())
 }
 
 fn task_inputs_valid(task: &SearchTask) -> bool {
@@ -2046,6 +2572,29 @@ fn resolve_task(
         .map(|reference| resolve_audio(reference).map(|file| file.as_ref().map(audio_ref)))
         .transpose()?
         .flatten();
+    let expected_scope = if cache.is_some() {
+        match task.definition.scope {
+            SearchScope::All | SearchScope::Path => {
+                let ready = provider
+                    .path_search_ready()
+                    .map_err(|error| error.to_string())?;
+                match task.definition.scope {
+                    SearchScope::All => Some(if ready {
+                        SearchScope::All
+                    } else {
+                        SearchScope::Main
+                    }),
+                    SearchScope::Path if ready => Some(SearchScope::Path),
+                    // A cold restore owns unavailable-path handling and any probe.
+                    // Never reuse previously indexed path rows while it is absent.
+                    _ => None,
+                }
+            }
+            scope => Some(scope),
+        }
+    } else {
+        None
+    };
     let revision = provider
         .search_revision()
         .map_err(|error| error.to_string())?;
@@ -2054,10 +2603,11 @@ fn resolve_task(
             && !album_missing
             && cache.provider.ptr_eq(&Arc::downgrade(provider))
             && Some(cache.revision) == revision
+            && Some(cache.executed_scope) == expected_scope
             && cache.window_coverage.as_ref().is_some_and(|coverage| {
                 coverage.revision == Some(cache.revision)
                     && coverage.positions.len() == cache.records.len()
-                    && coverage.positions.len() <= PAGE_SIZE * 3
+                    && coverage.positions.len() <= MAX_RESULT_WINDOW_ROWS
                     && coverage.before_raw == task.view.offset
             })
     });

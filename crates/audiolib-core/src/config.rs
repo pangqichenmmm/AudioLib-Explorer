@@ -255,7 +255,12 @@ pub struct AppPaths {
     pub audio_terms: Option<PathBuf>,
 }
 
-/// Audio result table widths in logical pixels and the library-wide search sort.
+/// Default visible result chunk size, preserving the existing desktop behavior.
+pub const DEFAULT_SEARCH_PAGE_SIZE: u32 = 200;
+/// Largest configurable visible page; providers still receive bounded queries.
+pub const MAX_SEARCH_PAGE_SIZE: u32 = 1000;
+
+/// Audio result table widths, browsing policy and the library-wide search sort.
 /// Missing preferences retain the default layout, while all widths stay within safe bounds.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -279,6 +284,13 @@ pub struct AudioTablePreferences {
     pub order_by: SortOrder,
     /// Reverse the selected ordering when true.
     pub descending: bool,
+    /// Use explicit pages instead of automatic continuous-range prefetching.
+    /// Missing legacy settings retain continuous browsing.
+    #[serde(deserialize_with = "deserialize_pagination_enabled")]
+    pub pagination_enabled: bool,
+    /// Visible rows per page/chunk, independently of the provider query limit.
+    #[serde(deserialize_with = "deserialize_search_page_size")]
+    pub page_size: u32,
 }
 
 impl Default for AudioTablePreferences {
@@ -291,6 +303,8 @@ impl Default for AudioTablePreferences {
             tags_width: 160.0,
             order_by: SortOrder::Relevance,
             descending: false,
+            pagination_enabled: false,
+            page_size: DEFAULT_SEARCH_PAGE_SIZE,
         }
     }
 }
@@ -316,8 +330,31 @@ impl AudioTablePreferences {
             tags_width: normalize_table_width(self.tags_width, 80.0, defaults.tags_width),
             order_by: self.order_by,
             descending: self.descending,
+            pagination_enabled: self.pagination_enabled,
+            page_size: self.page_size.clamp(1, MAX_SEARCH_PAGE_SIZE),
         }
     }
+}
+
+fn deserialize_pagination_enabled<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_bool()
+        .unwrap_or(false))
+}
+
+fn deserialize_search_page_size<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<u32, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(if let Some(size) = value.as_i64() {
+        size.clamp(1, i64::from(MAX_SEARCH_PAGE_SIZE)) as u32
+    } else if value.as_u64().is_some() {
+        MAX_SEARCH_PAGE_SIZE
+    } else {
+        DEFAULT_SEARCH_PAGE_SIZE
+    })
 }
 
 fn normalize_table_width(width: f32, minimum: f32, default: f32) -> f32 {
@@ -435,6 +472,7 @@ fn deserialize_peak_variance<'de, D: serde::Deserializer<'de>>(
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
     pub paths: AppPaths,
+    /// `system` (default), `en` or `cn`; resolved by the desktop at startup.
     pub language: String,
     pub playback: serde_json::Value,
     /// Start preview playback when an audio list item is selected by a single click.
@@ -442,6 +480,9 @@ pub struct AppConfig {
     /// explicitly saved value, including `false`, is kept as-is.
     #[serde(default = "default_true")]
     pub audition_play_on_single_click: bool,
+    /// Stop an active audition when another application becomes foreground.
+    #[serde(default)]
+    pub stop_playback_on_focus_loss: bool,
     /// Client-local playback event limit per library; zero disables new records.
     /// History lives under the user data root, independently of libraries and caches.
     #[serde(default = "default_play_history_limit")]
@@ -449,6 +490,9 @@ pub struct AppConfig {
     /// Show embedded album artwork in local and server mode. Images stay outside libraries.
     #[serde(default = "default_true")]
     pub show_album_artwork: bool,
+    /// Opt-in local cover cache warmup on launch. Existing settings stay off.
+    #[serde(default)]
+    pub pregenerate_album_artwork: bool,
     /// Optional user-selected directory for durable Waveform WAV slices.
     /// `None` selects the platform Documents/AudioLib Explorer/Exports directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +517,12 @@ pub struct AppConfig {
     /// Appearance theme identifier from [`THEME_IDS`]; unknown values use [`DEFAULT_THEME`].
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// System font, module text colors and saved appearance presets.
+    #[serde(
+        default,
+        deserialize_with = "crate::appearance::deserialize_appearance"
+    )]
+    pub appearance: crate::appearance::AppearancePreferences,
     /// Interface text size in pixels before the interface scale, clamped to
     /// [`FONT_SIZE_MIN`]..=[`FONT_SIZE_MAX`]; [`DEFAULT_FONT_SIZE`] keeps the design sizes.
     #[serde(default = "default_font_size")]
@@ -515,16 +565,20 @@ pub struct DataSourceFallback {
 struct SavedPreferences {
     #[serde(default)]
     active_database: Option<PathBuf>,
-    #[serde(default = "english")]
+    #[serde(default = "system_language")]
     language: String,
     #[serde(default = "default_playback")]
     playback: serde_json::Value,
     #[serde(default = "default_true")]
     audition_play_on_single_click: bool,
+    #[serde(default)]
+    stop_playback_on_focus_loss: bool,
     #[serde(default = "default_play_history_limit")]
     play_history_limit: u32,
     #[serde(default = "default_true")]
     show_album_artwork: bool,
+    #[serde(default)]
+    pregenerate_album_artwork: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     slice_export_directory: Option<PathBuf>,
     #[serde(default)]
@@ -540,6 +594,11 @@ struct SavedPreferences {
     ui_scale_percent: u32,
     #[serde(default = "default_theme", deserialize_with = "lenient_theme")]
     theme: String,
+    #[serde(
+        default,
+        deserialize_with = "crate::appearance::deserialize_appearance"
+    )]
+    appearance: crate::appearance::AppearancePreferences,
     #[serde(default = "default_font_size", deserialize_with = "lenient_font_size")]
     ui_font_size: u32,
     #[serde(default = "default_font_size", deserialize_with = "lenient_font_size")]
@@ -610,12 +669,14 @@ pub fn normalize_ui_scale_percent(percent: u32) -> u32 {
     }
 }
 
-/// Identifier of the built-in default theme (the original palette).
+/// Identifier of the built-in default theme.
 pub const DEFAULT_THEME: &str = "default";
 /// Identifier of the opt-in Studio theme, with the redesigned audition controls.
 pub const STUDIO_THEME: &str = "studio";
 /// Identifier of the Studio workbench with the original default audition controls.
 pub const DEFAULT_V2_THEME: &str = "default-v2";
+/// Identifier of the Classic workbench and player with the v1.0.3 default palette.
+pub const JADE_CLASSIC_THEME: &str = "jade-classic";
 
 /// Library workbench presentation selected independently of audition controls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -649,8 +710,8 @@ pub struct BuiltinTheme {
     pub player_style: PlayerStyle,
 }
 
-/// Single registry of shipped themes, with the original default first.
-pub const BUILTIN_THEMES: [BuiltinTheme; 3] = [
+/// Single registry of shipped themes, with the default first.
+pub const BUILTIN_THEMES: [BuiltinTheme; 7] = [
     BuiltinTheme {
         id: DEFAULT_THEME,
         name: "Default",
@@ -667,9 +728,37 @@ pub const BUILTIN_THEMES: [BuiltinTheme; 3] = [
     },
     BuiltinTheme {
         id: DEFAULT_V2_THEME,
-        name: "Default v2",
-        name_cn: "默认 v2",
+        name: "Graphite",
+        name_cn: "石墨",
         workbench_style: WorkbenchStyle::Studio,
+        player_style: PlayerStyle::Classic,
+    },
+    BuiltinTheme {
+        id: "obsidian",
+        name: "Obsidian",
+        name_cn: "护眼黑曜",
+        workbench_style: WorkbenchStyle::Studio,
+        player_style: PlayerStyle::Classic,
+    },
+    BuiltinTheme {
+        id: "ocean",
+        name: "Ocean",
+        name_cn: "深海蓝",
+        workbench_style: WorkbenchStyle::Studio,
+        player_style: PlayerStyle::Classic,
+    },
+    BuiltinTheme {
+        id: "amber",
+        name: "Warm amber",
+        name_cn: "暖砂琥珀",
+        workbench_style: WorkbenchStyle::Studio,
+        player_style: PlayerStyle::Classic,
+    },
+    BuiltinTheme {
+        id: JADE_CLASSIC_THEME,
+        name: "Jade Classic",
+        name_cn: "青碧经典",
+        workbench_style: WorkbenchStyle::Classic,
         player_style: PlayerStyle::Classic,
     },
 ];
@@ -685,9 +774,11 @@ pub const THEME_IDS: [&str; BUILTIN_THEMES.len()] = {
     ids
 };
 
-/// Keep a known theme identifier; anything else uses the default theme.
+/// Keep a known theme, migrate retired Forest preferences, or use the default.
 pub fn normalize_theme(theme: &str) -> String {
-    if THEME_IDS.contains(&theme) {
+    if theme == "forest" {
+        "obsidian".to_owned()
+    } else if THEME_IDS.contains(&theme) {
         theme.to_owned()
     } else {
         DEFAULT_THEME.to_owned()
@@ -746,8 +837,8 @@ fn lenient_font_size<'de, D: serde::Deserializer<'de>>(
 fn default_true() -> bool {
     true
 }
-fn english() -> String {
-    "en".into()
+fn system_language() -> String {
+    "system".into()
 }
 fn default_playback() -> serde_json::Value {
     serde_json::json!({"backend":"wasapi","device_id":null,"buffer_frames":0,
@@ -849,17 +940,20 @@ impl AppConfig {
                     .map(|path| path.join("resources/audio_terms.txt"))
                     .find(|path| path.is_file()),
             },
-            language: english(),
+            language: system_language(),
             playback: default_playback(),
             audition_play_on_single_click: true,
+            stop_playback_on_focus_loss: false,
             play_history_limit: PLAY_HISTORY_LIMIT_PER_LIBRARY,
             show_album_artwork: true,
+            pregenerate_album_artwork: false,
             slice_export_directory: None,
             pregenerate_list_waveforms: true,
             hold_list_waveform_batches_after_audition: false,
             max_search_tasks: DEFAULT_MAX_SEARCH_TASKS,
             ui_scale_percent: 0,
             theme: default_theme(),
+            appearance: Default::default(),
             ui_font_size: DEFAULT_FONT_SIZE,
             list_font_size: DEFAULT_FONT_SIZE,
             search_scope: default_search_scope(),
@@ -913,8 +1007,10 @@ impl AppConfig {
             config.language = saved.language;
             config.playback = saved.playback;
             config.audition_play_on_single_click = saved.audition_play_on_single_click;
+            config.stop_playback_on_focus_loss = saved.stop_playback_on_focus_loss;
             config.play_history_limit = saved.play_history_limit;
             config.show_album_artwork = saved.show_album_artwork;
+            config.pregenerate_album_artwork = saved.pregenerate_album_artwork;
             config.slice_export_directory = saved.slice_export_directory;
             config.pregenerate_list_waveforms = saved.pregenerate_list_waveforms;
             config.hold_list_waveform_batches_after_audition =
@@ -922,6 +1018,7 @@ impl AppConfig {
             config.max_search_tasks = normalize_max_search_tasks(saved.max_search_tasks);
             config.ui_scale_percent = normalize_ui_scale_percent(saved.ui_scale_percent);
             config.theme = normalize_theme(&saved.theme);
+            config.appearance = saved.appearance.normalized();
             config.ui_font_size = clamp_font_size(i64::from(saved.ui_font_size));
             config.list_font_size = clamp_font_size(i64::from(saved.list_font_size));
             config.search_scope = normalize_search_scope(&saved.search_scope);
@@ -952,8 +1049,8 @@ impl AppConfig {
             }
         }
         config.reconcile_local_libraries()?;
-        if config.language != "cn" && config.language != "en" {
-            config.language = english();
+        if !["cn", "en", "system"].contains(&config.language.as_str()) {
+            config.language = system_language();
         }
         for directory in [&root, &config.paths.cache, &config.paths.logs] {
             std::fs::create_dir_all(directory)?;
@@ -972,8 +1069,10 @@ impl AppConfig {
             language: self.language.clone(),
             playback: self.playback.clone(),
             audition_play_on_single_click: self.audition_play_on_single_click,
+            stop_playback_on_focus_loss: self.stop_playback_on_focus_loss,
             play_history_limit: self.play_history_limit,
             show_album_artwork: self.show_album_artwork,
+            pregenerate_album_artwork: self.pregenerate_album_artwork,
             slice_export_directory: self.slice_export_directory.clone(),
             pregenerate_list_waveforms: self.pregenerate_list_waveforms,
             hold_list_waveform_batches_after_audition: self
@@ -981,6 +1080,7 @@ impl AppConfig {
             max_search_tasks: normalize_max_search_tasks(self.max_search_tasks),
             ui_scale_percent: normalize_ui_scale_percent(self.ui_scale_percent),
             theme: normalize_theme(&self.theme),
+            appearance: self.appearance.clone().normalized(),
             ui_font_size: clamp_font_size(i64::from(self.ui_font_size)),
             list_font_size: clamp_font_size(i64::from(self.list_font_size)),
             search_scope: normalize_search_scope(&self.search_scope),
@@ -1534,11 +1634,14 @@ mod tests {
         .unwrap();
         let mut config = AppConfig::load_with_roots(root.clone(), &[]).unwrap();
         assert!(config.show_album_artwork);
+        assert!(!config.pregenerate_album_artwork);
         for enabled in [false, true] {
             config.show_album_artwork = enabled;
+            config.pregenerate_album_artwork = enabled;
             config.save().unwrap();
             let loaded = AppConfig::load_with_roots(root.clone(), &[]).unwrap();
             assert_eq!(loaded.show_album_artwork, enabled);
+            assert_eq!(loaded.pregenerate_album_artwork, enabled);
             assert_eq!(loaded.language, "cn");
             assert_eq!(loaded.playback["volume"], serde_json::json!(0.35));
             assert_eq!(loaded.data_root(), root);
@@ -1636,6 +1739,7 @@ mod tests {
         config.language = "cn".into();
         config.playback = serde_json::json!({"volume":0.35,"device_id":"custom-device"});
         config.audition_play_on_single_click = true;
+        config.stop_playback_on_focus_loss = true;
         config.pregenerate_list_waveforms = true;
         config.hold_list_waveform_batches_after_audition = true;
         config.allowed_scan_roots = vec![directory.path().join("sounds")];
@@ -1648,6 +1752,8 @@ mod tests {
             tags_width: 245.0,
             order_by: SortOrder::Modified,
             descending: true,
+            pagination_enabled: true,
+            page_size: 432,
         };
         config.save().unwrap();
         let loaded = AppConfig::load_with_roots(root, &[]).unwrap();
@@ -1659,6 +1765,7 @@ mod tests {
             loaded.audition_play_on_single_click,
             config.audition_play_on_single_click
         );
+        assert!(loaded.stop_playback_on_focus_loss);
         assert!(loaded.pregenerate_list_waveforms);
         assert!(loaded.hold_list_waveform_batches_after_audition);
         assert_eq!(loaded.allowed_scan_roots, config.allowed_scan_roots);
@@ -1757,11 +1864,15 @@ mod tests {
             y: Some(24),
             maximized: true,
             sidebar_width: Some(250.0),
+            sidebar_visible: Some(false),
             inspector_width: Some(380.0),
             inspector_visible: Some(false),
             filters_visible: Some(true),
             folders_section_expanded: Some(false),
             libraries_section_expanded: Some(true),
+            album_show_cover: Some(true),
+            album_show_name: Some(false),
+            album_show_count: Some(false),
             folders_section_ratio: Some(0.7),
         };
         config.save().unwrap();
@@ -1833,6 +1944,88 @@ mod tests {
     }
 
     #[test]
+    fn retired_forest_theme_migrates_settings_and_presets_to_obsidian() {
+        let root = tempfile::tempdir().unwrap();
+        let config = AppConfig::load_with_roots(root.path().to_owned(), &[]).unwrap();
+        config.save().unwrap();
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config.paths.settings).unwrap()).unwrap();
+        raw["theme"] = serde_json::json!("forest");
+        raw["language"] = serde_json::json!("cn");
+        raw["appearance"] = serde_json::json!({
+            "font_family": "Microsoft YaHei UI",
+            "text_colors": {"results.missing": "#D49A9A"},
+            "presets": [{"name": "My theme", "theme": "forest", "ui_font_size": 17}]
+        });
+        std::fs::write(&config.paths.settings, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let loaded = AppConfig::load_with_roots(root.path().to_owned(), &[]).unwrap();
+        assert_eq!(loaded.theme, "obsidian");
+        assert_eq!(loaded.appearance.presets[0].theme, "obsidian");
+        assert_eq!(loaded.appearance.presets[0].name, "My theme");
+        assert_eq!(loaded.appearance.presets[0].ui_font_size, 17);
+        assert_eq!(loaded.appearance.font_family, "Microsoft YaHei UI");
+        assert_eq!(loaded.appearance.text_colors["results.missing"], "#D49A9A");
+        assert_eq!(loaded.language, "cn");
+        assert!(!THEME_IDS.contains(&"forest"));
+        loaded.save().unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&loaded.paths.settings).unwrap()).unwrap();
+        assert_eq!(saved["theme"], "obsidian");
+        assert_eq!(saved["appearance"]["presets"][0]["theme"], "obsidian");
+    }
+
+    #[test]
+    fn appearance_preferences_round_trip_and_recover_independently() {
+        use crate::appearance::{AppearancePreferences, AppearancePreset};
+        let root = tempfile::tempdir().unwrap();
+        let mut config = AppConfig::load_in(root.path().to_owned()).unwrap();
+        config.language = "system".into();
+        config.playback = serde_json::json!({"volume": 0.37});
+        config.appearance.font_family = "Microsoft YaHei UI".into();
+        config
+            .appearance
+            .text_colors
+            .insert("results.missing".into(), "#AABBCC".into());
+        config.appearance.presets.push(AppearancePreset {
+            name: "My studio".into(),
+            theme: STUDIO_THEME.into(),
+            font_family: config.appearance.font_family.clone(),
+            text_colors: config.appearance.text_colors.clone(),
+            ..Default::default()
+        });
+        config.save().unwrap();
+        let loaded = AppConfig::load_in(root.path().to_owned()).unwrap();
+        assert_eq!(loaded.appearance, config.appearance);
+        assert_eq!(loaded.language, "system");
+        for bad in [
+            serde_json::json!(false),
+            serde_json::json!({"font_family": 7, "text_colors":{"results.normal": false, "player.warning":"#bbccdd"}, "presets":[null]}),
+        ] {
+            let mut raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&config.paths.settings).unwrap()).unwrap();
+            raw["appearance"] = bad;
+            std::fs::write(&config.paths.settings, serde_json::to_vec(&raw).unwrap()).unwrap();
+            let loaded = AppConfig::load_in(root.path().to_owned()).unwrap();
+            assert_eq!(loaded.language, "system");
+            assert_eq!(loaded.playback["volume"], 0.37);
+            assert!(loaded.appearance.font_family.is_empty());
+            assert!(loaded.appearance.presets.is_empty());
+            if let Some(color) = loaded.appearance.text_colors.get("player.warning") {
+                assert_eq!(color, "#BBCCDD");
+            }
+        }
+        config.appearance = AppearancePreferences::default();
+        config.save().unwrap();
+        assert_eq!(
+            AppConfig::load_in(root.path().to_owned())
+                .unwrap()
+                .appearance,
+            config.appearance
+        );
+    }
+
+    #[test]
     fn theme_and_font_sizes_default_round_trip_and_clamp() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("userdata");
@@ -1840,6 +2033,7 @@ mod tests {
         assert_eq!(config.theme, DEFAULT_THEME);
         assert_eq!(config.ui_font_size, 13);
         assert_eq!(config.list_font_size, 13);
+        assert_eq!(config.language, "system");
         // Settings written before these fields existed load with the defaults.
         config.save().unwrap();
         let mut raw: serde_json::Value =
@@ -1945,6 +2139,7 @@ mod tests {
                 tags_width: 160.0,
                 order_by: SortOrder::Modified,
                 descending: true,
+                ..Default::default()
             }
         );
         assert_eq!(config.language, "cn");
@@ -2000,6 +2195,61 @@ mod tests {
     }
 
     #[test]
+    fn result_paging_defaults_and_malformed_values_preserve_other_preferences() {
+        let root = tempfile::tempdir().unwrap();
+        for (value, enabled, size) in [
+            (serde_json::json!({}), false, 200),
+            (
+                serde_json::json!({"pagination_enabled":true,"page_size":1}),
+                true,
+                1,
+            ),
+            (
+                serde_json::json!({"pagination_enabled":true,"page_size":1000}),
+                true,
+                1000,
+            ),
+            (
+                serde_json::json!({"pagination_enabled":"yes","page_size":"many"}),
+                false,
+                200,
+            ),
+            (
+                serde_json::json!({"pagination_enabled":null,"page_size":null}),
+                false,
+                200,
+            ),
+            (
+                serde_json::json!({"pagination_enabled":false,"page_size":-10}),
+                false,
+                1,
+            ),
+            (
+                serde_json::json!({"pagination_enabled":true,"page_size":u64::MAX}),
+                true,
+                1000,
+            ),
+        ] {
+            std::fs::write(
+                root.path().join("settings.json"),
+                serde_json::to_vec(&serde_json::json!({
+                    "language":"cn", "playback":{"volume":0.35}, "audio_table":value
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let config = AppConfig::load_with_roots(root.path().to_owned(), &[]).unwrap();
+            assert_eq!(config.audio_table.pagination_enabled, enabled);
+            assert_eq!(config.audio_table.page_size, size);
+            assert_eq!(config.language, "cn");
+            assert_eq!(config.playback["volume"], serde_json::json!(0.35));
+            config.save().unwrap();
+            let loaded = AppConfig::load_with_roots(root.path().to_owned(), &[]).unwrap();
+            assert_eq!(loaded.audio_table, config.audio_table);
+        }
+    }
+
+    #[test]
     fn explicitly_saved_single_click_disabled_is_respected() {
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2009,6 +2259,7 @@ mod tests {
         .unwrap();
         let config = AppConfig::load_with_roots(directory.path().to_owned(), &[]).unwrap();
         assert!(!config.audition_play_on_single_click);
+        assert!(!config.stop_playback_on_focus_loss);
     }
 
     #[test]

@@ -40,6 +40,9 @@ pub struct WindowLayoutPreferences {
     pub maximized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<f32>,
+    /// Whether the library sidebar is visible; absent keeps the design default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_visible: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inspector_width: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -52,6 +55,13 @@ pub struct WindowLayoutPreferences {
     /// Whether the library/album section is expanded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub libraries_section_expanded: Option<bool>,
+    /// Visible fields in each library sidebar row; absent keeps the original view.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_show_cover: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_show_name: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub album_show_count: Option<bool>,
     /// Folder list share while both sections are expanded, independent of UI scale.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folders_section_ratio: Option<f32>,
@@ -92,11 +102,15 @@ impl WindowLayoutPreferences {
             y: coordinate("y"),
             maximized: flag("maximized").unwrap_or(false),
             sidebar_width: number("sidebar_width").map(|value| value as f32),
+            sidebar_visible: flag("sidebar_visible"),
             inspector_width: number("inspector_width").map(|value| value as f32),
             inspector_visible: flag("inspector_visible"),
             filters_visible: flag("filters_visible"),
             folders_section_expanded: flag("folders_section_expanded"),
             libraries_section_expanded: flag("libraries_section_expanded"),
+            album_show_cover: flag("album_show_cover"),
+            album_show_name: flag("album_show_name"),
+            album_show_count: flag("album_show_count"),
             folders_section_ratio: number("folders_section_ratio").map(|value| value as f32),
         }
         .normalized()
@@ -122,6 +136,14 @@ impl WindowLayoutPreferences {
             (Some(x), Some(y)) => (Some(x), Some(y)),
             _ => (None, None),
         };
+        let album_show_cover = if self.album_show_cover == Some(false)
+            && self.album_show_name == Some(false)
+            && self.album_show_count == Some(false)
+        {
+            Some(true)
+        } else {
+            self.album_show_cover
+        };
         Self {
             width: edge(self.width, WINDOW_MIN_WIDTH),
             height: edge(self.height, WINDOW_MIN_HEIGHT),
@@ -129,11 +151,15 @@ impl WindowLayoutPreferences {
             y,
             maximized: self.maximized,
             sidebar_width: pane(self.sidebar_width, SIDEBAR_WIDTH_RANGE),
+            sidebar_visible: self.sidebar_visible,
             inspector_width: pane(self.inspector_width, INSPECTOR_WIDTH_RANGE),
             inspector_visible: self.inspector_visible,
             filters_visible: self.filters_visible,
             folders_section_expanded: self.folders_section_expanded,
             libraries_section_expanded: self.libraries_section_expanded,
+            album_show_cover,
+            album_show_name: self.album_show_name,
+            album_show_count: self.album_show_count,
             folders_section_ratio: pane(self.folders_section_ratio, FOLDERS_SECTION_RATIO_RANGE),
         }
     }
@@ -256,11 +282,15 @@ mod tests {
             y: Some(40),
             maximized: true,
             sidebar_width: Some(240.0),
+            sidebar_visible: Some(false),
             inspector_width: Some(360.0),
             inspector_visible: Some(false),
             filters_visible: Some(true),
             folders_section_expanded: Some(false),
             libraries_section_expanded: Some(true),
+            album_show_cover: Some(true),
+            album_show_name: Some(false),
+            album_show_count: Some(false),
             folders_section_ratio: Some(0.7),
         };
         let text = serde_json::to_string(&layout).unwrap();
@@ -274,6 +304,74 @@ mod tests {
         assert_eq!(value, json!({"maximized": false}));
         let parsed: WindowLayoutPreferences = serde_json::from_value(value).unwrap();
         assert_eq!(parsed, WindowLayoutPreferences::default());
+    }
+
+    #[test]
+    fn library_display_fields_restore_without_leaving_an_empty_row() {
+        let cover_only = WindowLayoutPreferences::from_value(&json!({
+            "album_show_cover": true,
+            "album_show_name": false,
+            "album_show_count": false
+        }));
+        assert_eq!(cover_only.album_show_cover, Some(true));
+        assert_eq!(cover_only.album_show_name, Some(false));
+        assert_eq!(cover_only.album_show_count, Some(false));
+        let saved = serde_json::to_value(&cover_only).unwrap();
+        assert_eq!(WindowLayoutPreferences::from_value(&saved), cover_only);
+
+        let empty = WindowLayoutPreferences::from_value(&json!({
+            "album_show_cover": false,
+            "album_show_name": false,
+            "album_show_count": false
+        }));
+        assert_eq!(empty.album_show_cover, Some(true));
+    }
+
+    #[test]
+    fn library_sidebar_visibility_is_optional_and_independent_from_its_width() {
+        let older = WindowLayoutPreferences::from_value(&json!({
+            "sidebar_width": 260,
+            "inspector_visible": false
+        }));
+        assert_eq!(older.sidebar_visible, None);
+        assert_eq!(older.sidebar_width, Some(260.0));
+        assert_eq!(older.inspector_visible, Some(false));
+
+        for visible in [false, true] {
+            let layout = WindowLayoutPreferences::from_value(&json!({
+                "sidebar_width": 260,
+                "sidebar_visible": visible,
+                "inspector_visible": false
+            }));
+            assert_eq!(layout.sidebar_visible, Some(visible));
+            assert_eq!(layout.sidebar_width, Some(260.0));
+            assert_eq!(layout.inspector_visible, Some(false));
+            let saved = serde_json::to_value(&layout).unwrap();
+            assert_eq!(saved["sidebar_visible"], json!(visible));
+            let restored: WindowLayoutPreferences = serde_json::from_value(saved).unwrap();
+            assert_eq!(restored, layout);
+        }
+    }
+
+    #[test]
+    fn malformed_library_sidebar_visibility_keeps_other_layout_preferences() {
+        for invalid in [json!(null), json!(0), json!("false"), json!([false])] {
+            let layout = WindowLayoutPreferences::from_value(&json!({
+                "width": 1280,
+                "height": 800,
+                "sidebar_width": 275,
+                "sidebar_visible": invalid,
+                "inspector_visible": false,
+                "folders_section_expanded": false,
+                "folders_section_ratio": 0.7
+            }));
+            assert_eq!(layout.sidebar_visible, None);
+            assert_eq!((layout.width, layout.height), (Some(1280.0), Some(800.0)));
+            assert_eq!(layout.sidebar_width, Some(275.0));
+            assert_eq!(layout.inspector_visible, Some(false));
+            assert_eq!(layout.folders_section_expanded, Some(false));
+            assert_eq!(layout.folders_section_ratio, Some(0.7));
+        }
     }
 
     #[test]

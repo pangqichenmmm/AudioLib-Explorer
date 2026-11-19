@@ -4,12 +4,15 @@ AudioLib Explorer is a Rust + Slint Windows desktop application with SQLite FTS5
 
 ## Current implementation
 
+当前 1.0.8 的 AI 智能搜索、可编辑 Skill 与设置使用见 [Rust AI Search](Rust_AI_Search.md)，正式发布、验收与安装记录见 [1.0.8 发布记录](Rust_Release_1.0.8.md)；历史 1.0.0 的五标签指南保留在 [v1.0.0](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/v1.0.0/doc/Rust_AI_Search.md)。研究、Agent skill、补全词表及概念设计见 [AI Keyword Search](AI_Keyword_Search_Design.md)。
+
 | Document | Purpose |
 |----------|---------|
 | [README](../README.md) | Build, launch, user-data layout and release operations |
+| [AI search](Rust_AI_Search.md) | v1.0.3 editable AI skills, provider settings, OpenAI compatibility, Magpie, server relay and verification boundaries; historical v1.0.0 remains documented at its tag |
 | [Repository guidance](../AGENTS.md) | Engineering invariants and required checks |
 | [Rust Architecture](Rust_Architecture.md) | Owned contracts, data services, migration, playback and platform boundaries |
-| [Appearance themes](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/beta/doc/Rust_Themes.md) | Stable default and Studio player presentations, settings and theme extension |
+| [Appearance themes](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/v1.0.3/doc/Rust_Themes.md) | Stable default and Studio player presentations, settings and theme extension |
 | [Search Tasks](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Search_Tasks.md) | Independent search tabs, personal task favorites and session recovery |
 | [Application icon](Rust_App_Icon.md) | Windows high DPI icon, macOS Retina assets and regeneration |
 | [WAV Metadata](Rust_Wav_Metadata.md) | Embedded BWF/INFO/iXML/XMP/ID3 extraction, search, rescan upgrades and private-format limits |
@@ -34,6 +37,16 @@ AudioLib Explorer is a Rust + Slint Windows desktop application with SQLite FTS5
 | [Scan and Search Performance](Rust_Scan_Search_Performance.md) | Bounded Metadata workers, batch writes and measured scan/search latency |
 | [Large-library GUI Search](Rust_GUI_Search_Performance.md) | Query cancellation, directory facet reuse, virtualized tree models and GUI benchmark |
 | [Release Notes](Rust_Release_Notes.md) | Candidate changes and published client/server release history |
+| [1.0.8 release record](Rust_Release_1.0.8.md) | Search and library layout, Mac prewarming, AMD64 cache, Docker upload timings and fixed installation |
+| [1.0.7 release record](Rust_Release_1.0.7.md) | Library covers, Waveform, MULTI monitoring, parallel Docker draft uploads and fixed installation |
+| [1.0.6 release record](Rust_Release_1.0.6.md) | Published payload identity, Jade Classic and Waveform updates, native cache measurements and fixed installation |
+| [1.0.5 release record](Rust_Release_1.0.5.md) | Published f3fd17d payloads, WAV and player updates, native caches, staged uploads, fourteen verified assets and fixed installation |
+| [1.0.4 release record](Rust_Release_1.0.4.md) | Published 1a80e75 payloads, Classic and OpenAI Official, beta/native evidence, fourteen verified assets and fixed installation |
+| [1.0.3 release record](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Release_1.0.3.md) | Final 130a644 payloads, appearance and editable AI skills, beta/native evidence, fourteen release assets, fixed-install synchronization and platform limits |
+| [1.0.2 release record](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Release_1.0.2.md) | Published 702366c payloads, fourteen verified assets, scoped review fixes, beta/native evidence, million-record measurements, fixed installation and platform limits |
+| [1.0.1 release record](Rust_Release_1.0.1.md) | Published 21a0e1c payloads, fourteen verified online assets, source/failure identities, beta coverage, fixed installation and actual platform limits |
+| [1.0.0 release record](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Release_1.0.0.md) | Published 1fc6f825 payloads, fourteen verified assets, beta/native evidence, fixed installation and actual platform limits |
+| [0.9.6 release record](Rust_Release_0.9.6.md) | Published 4606291 payloads, fourteen verified online assets, source-evidence reuse, fixed installation and actual platform limits |
 | [0.9.5 release record](Rust_Release_0.9.5.md) | Published 7d payloads and hashes, fourteen online assets, fixed-install synchronization, original versus new checks and actual platform limits |
 | [0.9.4 release record](Rust_Release_0.9.4.md) | Published f6 payloads and checksums, af1 upgrade boundaries, actual remote verification and fixed-install synchronization |
 | [0.9.3 release record](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/beta/doc/Rust_Release_0.9.3.md) | Published assets, checksums, validation identities and platform coverage |
@@ -91,9 +104,9 @@ Rust unit and integration tests live with the Cargo workspace packages. Select t
 | [Spectral UI validation](../tools/validate-spectral-ui.ps1) | Waveform and UI snapshots with isolated data |
 | [Portable validation](../tools/validate-portable.ps1) | Packaged executable identity, startup and license materials |
 | [Rust search benchmark](../crates/audiolib-db/src/bin/search-benchmark.rs) | Actual-service P50/P95/P99 measurements on 1M+ records |
-| [Local checks](../tools/check-local.ps1) | Format and selected package Clippy/tests once; -Package scopes checks, -Asio / -NoDefaultFeatures match the shipped configuration |
+| [Local checks](../tools/check-local.ps1) | Explicit -Package / -Workspace scope; target/filter selection; -Stage Tests / Clippy for individual stages (default All); -Asio / -NoDefaultFeatures match the shipped configuration |
 | [Build cache maintenance](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Build_Cache.md) | Owned Cargo caches only; preview, budget/age, build leases and post-delivery cleanup |
-| [Release pipeline](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Release_Pipeline.md) | Native plans, early notice checks, parallel payload coordination, verified recovery and release efficiency review |
+| [Release pipeline](Rust_Release_Pipeline.md) | Native plans; windows-local for directory-only local acceptance; early notice checks, verified recovery and release efficiency review |
 | [Windows release compatibility entry](../tools/ci-release.ps1) | Manual tagged Windows build/package entry, replacing separate build/package calls; runtime report remains `not-run` |
 | [Published release verifier](../.github/workflows/release.yml) | Optional manual, read-only release identity, exact asset-set and SHA256 checks |
 

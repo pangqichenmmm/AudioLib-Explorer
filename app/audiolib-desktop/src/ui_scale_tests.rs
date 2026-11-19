@@ -125,7 +125,9 @@ fn table_column_widths_scale_proportionally_with_ui_scale() {
     init_software_backend();
     let total_at = |scale: f32| {
         let ui = AppWindow::new().unwrap();
-        ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
+        // Keep the same workbench breakpoint while varying the UI scale.
+        ui.window()
+            .set_size(slint::LogicalSize::new(1440.0 * scale, 900.0 * scale));
         ui.global::<crate::Theme>().set_ui_scale(scale);
         ui.set_table_name_width(300.0);
         ui.set_table_tags_width(140.0);
@@ -160,6 +162,187 @@ fn save_snapshot(ui: &AppWindow, file: &str) {
             image::ColorType::Rgba8,
         )
         .unwrap();
+    }
+}
+
+#[test]
+fn ai_skill_settings_render_in_both_languages_and_compact_windows() {
+    init_software_backend();
+    for chinese in [false, true] {
+        for (width, height, scale) in [
+            (1080.0, 700.0, 1.0),
+            (1440.0, 900.0, 1.0),
+            (1440.0, 900.0, 1.5),
+            (1440.0, 900.0, 2.0),
+            (1080.0, 700.0, 2.0),
+        ] {
+            let ui = AppWindow::new().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(width, height));
+            ui.global::<crate::Theme>().set_ui_scale(scale);
+            ui.set_chinese(chinese);
+            ui.set_ai_visible(true);
+            ui.set_ai_collapsed(false);
+            ui.set_ai_settings(true);
+            ui.set_ai_settings_page(1);
+            ui.set_ai_skills(ModelRc::new(VecModel::from(vec![
+                "Built-in / legacy preset".into(),
+                "机械音效 / Mechanical sounds".into(),
+            ])));
+            ui.set_ai_skill_index(1);
+            ui.set_ai_skill_id("owned-fixture".into());
+            ui.set_ai_skill_name("机械音效 / Mechanical sounds".into());
+            ui.set_ai_active_skill_name("机械音效 / Mechanical sounds".into());
+            ui.set_ai_skill_body(audiolib_ai::customization::BUILTIN_SKILL.into());
+            ui.set_ai_skill_prompt(audiolib_ai::config::DEFAULT_PROMPT.into());
+            ui.set_ai_skill_techniques(audiolib_ai::customization::BUILTIN_TECHNIQUES.into());
+            ui.set_ai_skill_validation("4500 / 16000 characters".into());
+            let action = std::rc::Rc::new(std::cell::Cell::new(-1));
+            let observed = action.clone();
+            ui.on_ai_action(move |kind, _| observed.set(kind));
+            ui.show().unwrap();
+            save_snapshot(
+                &ui,
+                &format!(
+                    "ai-skills-{}-{width}-x{scale}.png",
+                    if chinese { "cn" } else { "en" }
+                ),
+            );
+            let save = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &ui,
+                if chinese {
+                    "保存并启用"
+                } else {
+                    "Save and activate"
+                },
+            )
+            .next()
+            .unwrap();
+            save.mock_single_click(slint::platform::PointerEventButton::Left);
+            assert_eq!(action.get(), 33);
+            let folder = i_slint_backend_testing::ElementHandle::find_by_accessible_label(
+                &ui,
+                "Open AI skill folder",
+            )
+            .next()
+            .unwrap();
+            folder.mock_single_click(slint::platform::PointerEventButton::Left);
+            assert_eq!(action.get(), 43);
+            ui.set_ai_settings_page(2);
+            save_snapshot(
+                &ui,
+                &format!(
+                    "ai-behavior-{}-{width}-x{scale}.png",
+                    if chinese { "cn" } else { "en" }
+                ),
+            );
+            ui.hide().unwrap();
+        }
+    }
+}
+
+#[test]
+fn openai_official_form_is_readable_in_both_languages_and_scales() {
+    use i_slint_backend_testing::ElementHandle;
+    use slint::platform::WindowEvent;
+
+    init_software_backend();
+    for chinese in [false, true] {
+        for scale in [1.0, 2.0] {
+            let ui = AppWindow::new().unwrap();
+            ui.window().set_size(slint::LogicalSize::new(1080.0, 700.0));
+            crate::theme::apply_theme(&ui, "default-v2");
+            ui.global::<crate::Theme>().set_ui_scale(scale);
+            ui.set_chinese(chinese);
+            ui.set_ai_visible(true);
+            ui.set_ai_collapsed(false);
+            ui.set_ai_settings(true);
+            ui.set_ai_settings_page(0);
+            ui.set_ai_providers(ModelRc::new(VecModel::from(vec![
+                if chinese {
+                    "本地词表（离线）"
+                } else {
+                    "Local reference (offline)"
+                }
+                .into(),
+                if chinese { "未保存" } else { "Unsaved" }.into(),
+            ])));
+            ui.set_ai_provider_index(1);
+            ui.set_ai_auto_name("OpenAI Official 1".into());
+            ui.set_ai_dirty(true);
+            ui.set_ai_protocol(8);
+            ui.set_ai_endpoint(
+                audiolib_ai::config::Protocol::OpenAiOfficial
+                    .default_url()
+                    .into(),
+            );
+            let action = std::rc::Rc::new(std::cell::Cell::new(-1));
+            let observed = action.clone();
+            ui.on_ai_action(move |kind, _| observed.set(kind));
+            ui.show().unwrap();
+            let language = if chinese { "cn" } else { "en" };
+            ui.window().take_snapshot().unwrap();
+            let selector = ElementHandle::find_by_accessible_label(
+                &ui,
+                if chinese {
+                    "AI 供应商类型"
+                } else {
+                    "AI provider type"
+                },
+            )
+            .next()
+            .unwrap();
+            assert_eq!(
+                selector.accessible_value().as_deref(),
+                Some(if chinese {
+                    "OpenAI 官方"
+                } else {
+                    "OpenAI Official"
+                })
+            );
+            // At 200% the fixed footer leaves this field below the fold. Wheel
+            // over the neutral heading above the selector, not the ComboBox.
+            let origin = selector.absolute_position();
+            let position = slint::LogicalPosition::new(origin.x + 8.0, origin.y - 12.0 * scale);
+            let mut endpoint = ElementHandle::find_by_accessible_label(&ui, "AI Base URL").next();
+            for _ in 0..12 {
+                if endpoint.is_some() {
+                    break;
+                }
+                ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                    position,
+                    delta_x: 0.0,
+                    delta_y: -48.0 * scale,
+                });
+                i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(20));
+                ui.window().take_snapshot().unwrap();
+                endpoint = ElementHandle::find_by_accessible_label(&ui, "AI Base URL").next();
+            }
+            let endpoint =
+                endpoint.expect("official endpoint reachable by bounded content scrolling");
+            assert_eq!(
+                ui.get_ai_protocol(),
+                8,
+                "scrolling must not change provider"
+            );
+            assert_eq!(endpoint.accessible_enabled(), Some(false));
+            save_snapshot(
+                &ui,
+                &format!("openai-official-{language}-x{scale}-1080x700.png"),
+            );
+            let save = ElementHandle::find_by_accessible_label(
+                &ui,
+                if chinese {
+                    "保存配置"
+                } else {
+                    "Save profile"
+                },
+            )
+            .next()
+            .unwrap();
+            save.mock_single_click(slint::platform::PointerEventButton::Left);
+            assert_eq!(action.get(), 8);
+            ui.hide().unwrap();
+        }
     }
 }
 
@@ -277,13 +460,11 @@ fn search_and_library_actions_remain_reachable_with_long_source_labels() {
                         let libraries = Rc::new(RefCell::new(Vec::new()));
                         let observed = libraries.clone();
                         ui.on_library_action(move |action| observed.borrow_mut().push(action));
-                        let search_label =
-                            match (ui.global::<crate::Theme>().get_modern_style(), chinese) {
-                                (false, false) => "Search",
-                                (false, true) => "搜索",
-                                (true, false) => "Run search",
-                                (true, true) => "执行搜索",
-                            };
+                        let search_label = if chinese {
+                            "执行搜索"
+                        } else {
+                            "Run search"
+                        };
                         ElementHandle::find_by_accessible_label(&ui, search_label)
                             .find(|element| {
                                 element.accessible_role() == Some(AccessibleRole::Button)
@@ -430,13 +611,101 @@ fn settings_pages_at_2_0_in_1080x700_scroll_to_their_last_controls() {
                 top >= 0.0 && panel_bottom <= 700.0,
                 "panel {top}..{panel_bottom}"
             );
+            let fixed_positions = [
+                ui.get_settings_title_top(),
+                ui.get_settings_navigation_top(),
+                ui.get_settings_content_top(),
+                ui.get_settings_content_bottom(),
+                ui.get_settings_footer_top(),
+                ui.get_settings_last_bottom(),
+            ];
+            assert!(fixed_positions[0] >= top);
+            assert!(fixed_positions[2] > fixed_positions[0]);
+            assert!(fixed_positions[3] > fixed_positions[2]);
+            assert!(
+                ui.get_settings_navigation_bottom() <= ui.get_settings_content_bottom(),
+                "{name}: category navigation must fit above the footer"
+            );
+            assert!(fixed_positions[4] >= fixed_positions[3]);
+            assert!(fixed_positions[5] <= panel_bottom);
+            let initial_page_bottom = ui.get_settings_page_bottom();
             ui.invoke_scroll_main_to_end();
             save_snapshot(&ui, &format!("{name}-{language}-x2-1080x700-scrollmax.png"));
+            let scrolled_positions = [
+                ui.get_settings_title_top(),
+                ui.get_settings_navigation_top(),
+                ui.get_settings_content_top(),
+                ui.get_settings_content_bottom(),
+                ui.get_settings_footer_top(),
+                ui.get_settings_last_bottom(),
+            ];
+            assert_eq!(
+                fixed_positions, scrolled_positions,
+                "{name}: scrolling must keep the title, navigation and footer fixed"
+            );
+            let page_bottom = ui.get_settings_page_bottom();
+            assert!(
+                page_bottom <= ui.get_settings_content_bottom() + 1.0,
+                "{name}: page bottom {page_bottom} must fit the content viewport"
+            );
+            if initial_page_bottom > ui.get_settings_content_bottom() + 1.0 {
+                assert!(
+                    page_bottom < initial_page_bottom,
+                    "{name}: overflowing settings content must actually scroll"
+                );
+            }
             let last = ui.get_settings_last_bottom();
             assert!(
                 last <= panel_bottom && last > top,
                 "{name}: last {last}, panel {top}..{panel_bottom}"
             );
+            if page == 0 || page == 3 {
+                use i_slint_backend_testing::ElementHandle;
+                use slint::platform::{PointerEventButton, WindowEvent};
+
+                let applied = std::rc::Rc::new(std::cell::Cell::new(0));
+                let observed = applied.clone();
+                ui.on_output_apply_requested(move || observed.set(observed.get() + 1));
+                let observed = applied.clone();
+                ui.on_shared_sync_save_requested(move || observed.set(observed.get() + 1));
+                ui.set_output_dirty(page == 0);
+                ui.set_shared_sync_dirty(page == 3);
+                let apply =
+                    ElementHandle::find_by_element_id(&ui, "AppWindow::settings-footer-apply")
+                        .next()
+                        .expect("fixed footer apply action");
+                let origin = apply.absolute_position();
+                let size = apply.size();
+                let position = slint::LogicalPosition::new(
+                    origin.x + size.width / 2.0,
+                    origin.y + size.height / 2.0,
+                );
+                ui.window()
+                    .dispatch_event(WindowEvent::PointerMoved { position });
+                ui.window().dispatch_event(WindowEvent::PointerPressed {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                ui.window().dispatch_event(WindowEvent::PointerReleased {
+                    position,
+                    button: PointerEventButton::Left,
+                });
+                assert_eq!(applied.get(), 1, "{name}: scrolled footer stays clickable");
+                assert!(ui.get_settings_visible());
+                ui.set_output_dirty(false);
+                ui.set_shared_sync_dirty(false);
+            }
+            // The title close action remains physically clickable after the
+            // settings content reaches its end at the highest supported scale.
+            crate::ui_tests::click_label(
+                &ui,
+                if chinese {
+                    "关闭全局设置"
+                } else {
+                    "Close global settings"
+                },
+            );
+            assert!(!ui.get_settings_visible());
             ui.hide().unwrap();
         }
     }
@@ -731,7 +1000,9 @@ fn theme_switch_does_not_replay_expired_or_classic_input_rejections() {
 fn view_theme_menu_keyboard_selection_applies_the_requested_style() {
     use crate::theme::{apply_theme, theme_id, theme_index};
     use crate::ui_tests::{open_menu, send_keys};
-    use audiolib_core::config::{DEFAULT_THEME, DEFAULT_V2_THEME, STUDIO_THEME};
+    use audiolib_core::config::{
+        DEFAULT_THEME, DEFAULT_V2_THEME, JADE_CLASSIC_THEME, STUDIO_THEME,
+    };
     use slint::platform::Key;
     use std::{cell::Cell, rc::Rc};
 
@@ -740,6 +1011,9 @@ fn view_theme_menu_keyboard_selection_applies_the_requested_style() {
         let ui = AppWindow::new().unwrap();
         ui.window().set_size(slint::LogicalSize::new(1440.0, 900.0));
         ui.set_chinese(chinese);
+        ui.set_rows(synthetic_rows());
+        ui.set_folders(synthetic_folders());
+        ui.set_selected_row(0);
         apply_theme(&ui, DEFAULT_THEME);
         let requests = Rc::new(Cell::new(0));
         ui.on_theme_requested({
@@ -752,9 +1026,14 @@ fn view_theme_menu_keyboard_selection_applies_the_requested_style() {
         });
         ui.show().unwrap();
         let language = if chinese { "cn" } else { "en" };
-        for (step, id) in [STUDIO_THEME, DEFAULT_V2_THEME, DEFAULT_THEME]
-            .into_iter()
-            .enumerate()
+        for (step, id) in [
+            STUDIO_THEME,
+            DEFAULT_V2_THEME,
+            JADE_CLASSIC_THEME,
+            DEFAULT_THEME,
+        ]
+        .into_iter()
+        .enumerate()
         {
             open_menu(&ui, if chinese { "视图" } else { "View" });
             // Theme is the first View command; Right enters its registered choices.
@@ -766,14 +1045,17 @@ fn view_theme_menu_keyboard_selection_applies_the_requested_style() {
             send_keys(&ui, &[Key::Return.into()]);
             assert_eq!(requests.get(), step + 1);
             assert_eq!(ui.get_theme_index(), theme_index(id));
+            let theme = ui.global::<crate::Theme>();
             assert_eq!(
-                ui.global::<crate::Theme>().get_modern_style(),
-                id != DEFAULT_THEME
+                theme.get_modern_style(),
+                matches!(id, STUDIO_THEME | DEFAULT_V2_THEME)
             );
-            assert_eq!(
-                ui.global::<crate::Theme>().get_modern_player(),
-                id == STUDIO_THEME
-            );
+            assert_eq!(theme.get_modern_player(), id == STUDIO_THEME);
+            if id == JADE_CLASSIC_THEME {
+                assert_eq!(theme.get_primary_button().as_argb_encoded(), 0xff8f_aea6);
+                assert_eq!(theme.get_navigation_ink(), theme.get_primary_button());
+                assert_eq!(theme.get_selected().as_argb_encoded(), 0xff2b_3a38);
+            }
             assert!(
                 !ui.get_settings_visible(),
                 "theme switching needs no dialog"

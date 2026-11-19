@@ -44,7 +44,9 @@ $taskRun=Join-Path $taskRoot '.rust-validation/release-pipeline/test'
 $taskRunner=Join-Path $PSScriptRoot 'release-pipeline.ps1'
 $taskPwsh=Join-Path $PSHOME ('pwsh'+$(if($IsWindows){'.exe'}else{''}))
 function Invoke-Pipeline([string]$Action='Run',[int]$ExpectedExit=0,[string[]]$ExtraArguments=@()) {
-    $taskOutput=& $taskPwsh -NoProfile -File $taskRunner -Root $taskRoot -PlanFile $taskPlanPath -RunDirectory $taskRun -Tag v0.0.1 -Action $Action @ExtraArguments 2>&1
+    # These routing fixtures contain synthetic call logs in target, not a real
+    # Cargo cache. Actual default cleanup/resume is covered by test-build-artifacts.
+    $taskOutput=& $taskPwsh -NoProfile -File $taskRunner -Root $taskRoot -PlanFile $taskPlanPath -RunDirectory $taskRun -Tag v0.0.1 -Action $Action '-CleanBuildArtifacts:$false' @ExtraArguments 2>&1
     if($LASTEXITCODE -ne $ExpectedExit){throw "Unexpected pipeline exit: $($taskOutput -join ' ')"}
     if(@($taskOutput).Count -gt (($taskPlan.stages.Count+2)*2+1)){throw ('Runner leaked stage output: ' + (($taskOutput | Select-Object -First 12) -join ' '))}
     return $taskOutput
@@ -61,6 +63,20 @@ try {
     # even when the caller uses an external build cache for actual releases.
     $env:CARGO_TARGET_DIR=Join-Path $taskRoot 'target'
     if($Scope -eq 'All') {
+    # A custom non-Rust plan must stay read-only even with automatic cleanup's
+    # default enabled. Resolving a default local target must not create it.
+    . (Join-Path $PSScriptRoot 'build-cache.ps1')
+    $taskExplicitTarget=$env:CARGO_TARGET_DIR
+    try {
+        $env:CARGO_TARGET_DIR=$null
+        $taskManagedTarget=Get-AudioLibTargetDirectory $taskRoot
+        $taskManagedTargetExisted=Test-Path -LiteralPath $taskManagedTarget
+        $taskDefaultPlanOutput=& $taskPwsh -NoProfile -File $taskRunner -Root $taskRoot -PlanFile $taskPlanPath -RunDirectory $taskRun -Tag v0.0.1 -Action Plan 2>&1
+        if($LASTEXITCODE -ne 0){throw 'Default non-Rust plan preview failed.'}
+        $taskDefaultPlan=($taskDefaultPlanOutput -join [Environment]::NewLine)|ConvertFrom-Json
+        if($taskDefaultPlan.stages.Count -ne $taskPlan.stages.Count -or @($taskDefaultPlan.stages|Where-Object id -eq 'build-cache-cleanup').Count -or
+            (Test-Path -LiteralPath $taskManagedTarget) -ne $taskManagedTargetExisted -or (Test-Path -LiteralPath $taskRun)){throw 'Non-Rust plan preview enabled cleanup or created managed cache/state.'}
+    } finally {$env:CARGO_TARGET_DIR=$taskExplicitTarget}
     $null=Invoke-Pipeline 'Plan'
     if(Test-Path -LiteralPath $taskRun){throw 'Plan created run state.'}
     $null=Invoke-Pipeline
@@ -191,11 +207,16 @@ if(Test-Path -LiteralPath target/move-head){
     }
     New-Item -ItemType Directory -Path (Join-Path $taskRoot 'target') -Force | Out-Null
     $taskStub=@'
-param($Tag,$Profile,[switch]$WithoutAsio,[switch]$SkipBuild,$BinaryDirectory,$Source,[string[]]$Package,[switch]$Asio)
+param($Tag,$Profile,[switch]$WithoutAsio,[switch]$SkipBuild,[switch]$SkipArchive,$BinaryDirectory,$Source,$Destination='local_release',$VersionManifest='Cargo.toml',[string[]]$Package,[switch]$Asio,
+    $ExpectedCommit,$ReportPath,$BuildReport,[switch]$ValidateRuntime,$SigningIdentity,$OutputDirectory)
 $ErrorActionPreference='Stop'
-$fixtureRoot=[IO.Path]::GetFullPath((Get-Location).Path)
-$fixtureTarget=Join-Path $fixtureRoot 'target'
+$fixtureRoot=[IO.Path]::GetFullPath((Get-Location).ProviderPath)
+. (Join-Path $PSScriptRoot 'build-cache.ps1')
+$fixtureTarget=Get-AudioLibCanonicalPath (Join-Path $fixtureRoot 'target')
 if (!$env:CARGO_TARGET_DIR -or [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) -cne $fixtureTarget) { throw 'Fake tools require the owned fixture target directory.' }
+if ($env:AUDIOLIB_DEFER_BUILD_CLEANUP -ne '1') { throw 'Child stages could prune the parent pipeline cache.' }
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+    ($env:TEMP -cne (Join-Path $fixtureTarget 'tmp') -or $env:TMP -cne $env:TEMP)) { throw 'Child stages lost the isolated compiler TEMP/TMP.' }
 function Write-FixtureFile([string]$Relative,[string]$Contents) {
     $path=[IO.Path]::GetFullPath($Relative,$fixtureRoot)
     if (!$path.StartsWith($fixtureRoot+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'Fake output escaped the fixture.' }
@@ -203,37 +224,66 @@ function Write-FixtureFile([string]$Relative,[string]$Contents) {
     [IO.File]::WriteAllText($path,$Contents)
 }
 $scriptName=[IO.Path]::GetFileName($MyInvocation.MyCommand.Path)
-@{script=$scriptName;profile=$Profile;without_asio=[bool]$WithoutAsio;asio=[bool]$Asio;packages=@($Package)} | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $fixtureTarget 'profile-calls.jsonl')
+@{script=$scriptName;profile=$Profile;without_asio=[bool]$WithoutAsio;asio=[bool]$Asio;skip_archive=[bool]$SkipArchive;packages=@($Package);destination=$Destination;version_manifest=$VersionManifest} | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $fixtureTarget 'profile-calls.jsonl')
 # Model what each real tool produces, independently of the plan's declarations.
 switch -Exact ($scriptName) {
     'check-release-licenses.ps1' {
-        if ($Profile -cne 'WindowsClient') { throw 'Wrong license preflight profile.' }
+        $requiredProfile = if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'macos-profile')) { 'MacosClient' } else { 'WindowsClient' }
+        if ($Profile -cne $requiredProfile) { throw 'Wrong license preflight profile.' }
         if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'missing-license')) { throw 'Synthetic external notice missing.' }
     }
     'build-release.ps1' {
         Write-FixtureFile 'target/x86_64-pc-windows-msvc/release/AudioLibExplorer.exe' "desktop without_asio=$WithoutAsio"
         Write-FixtureFile 'target/x86_64-pc-windows-msvc/release/AudioLibCli.exe' "cli without_asio=$WithoutAsio"
     }
+    'build-macos-client-pipeline.ps1' {
+        $head = & git -C $fixtureRoot rev-parse HEAD
+        if ($LASTEXITCODE -ne 0 -or $ExpectedCommit -cne $head) { throw 'Wrong Mac build commit.' }
+        $warmMarker = Join-Path $fixtureTarget 'macos-warm-cache'
+        $warmed = Test-Path -LiteralPath $warmMarker
+        if (!$warmed) { Write-FixtureFile $warmMarker $ExpectedCommit }
+        foreach ($binary in 'AudioLibExplorer','AudioLibCli') {
+            Write-FixtureFile "target/aarch64-apple-darwin/release/$binary" "synthetic Mac binary $binary"
+        }
+        $proof = @{commit=$ExpectedCommit;target_directory=$fixtureTarget;warmed=$warmed} | ConvertTo-Json -Compress
+        Write-FixtureFile $ReportPath $proof
+    }
+    'package-macos-client.ps1' {
+        $proof = Get-Content -LiteralPath $BuildReport -Raw | ConvertFrom-Json
+        if ($Tag -cne 'v0.0.1' -or !$ValidateRuntime -or $SigningIdentity -cne '-' -or $proof.commit -cne $ExpectedCommit -or !$proof.warmed) {
+            throw 'Formal Mac packaging did not request native acceptance with fresh proof on the warmed target.'
+        }
+        Write-FixtureFile (Join-Path $OutputDirectory 'accepted.fixture') $ExpectedCommit
+    }
     'package-portable.ps1' {
         if (!$SkipBuild) { throw 'Profile packaging must reuse its build.' }
         Write-FixtureFile 'dist/latest/portable/AudioLibExplorer.exe' ([IO.File]::ReadAllText((Join-Path $fixtureTarget 'x86_64-pc-windows-msvc/release/AudioLibExplorer.exe')))
         Write-FixtureFile 'dist/latest/portable/AudioLibCli.exe' ([IO.File]::ReadAllText((Join-Path $fixtureTarget 'x86_64-pc-windows-msvc/release/AudioLibCli.exe')))
+        if ($SkipArchive) { break }
         Write-FixtureFile 'dist/latest/AudioLibExplorer-latest-win-x64-portable.zip' "portable tag=$Tag without_asio=$WithoutAsio"
         $hash=(Get-FileHash -LiteralPath (Join-Path $fixtureRoot 'dist/latest/AudioLibExplorer-latest-win-x64-portable.zip') -Algorithm SHA256).Hash
         Write-FixtureFile 'dist/latest/AudioLibExplorer-latest-win-x64-portable.zip.sha256' ($hash+'  AudioLibExplorer-latest-win-x64-portable.zip')
     }
     'validate-portable.ps1' {
         if ($BinaryDirectory -cne 'dist/latest/portable') { throw 'Profile acceptance selected another payload.' }
+        if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'fail-accept')) { throw 'Synthetic acceptance failure.' }
     }
     'install-local-release.ps1' {
         if ($Source -cne 'dist/latest/portable') { throw 'Profile installation selected another payload.' }
-        Write-FixtureFile 'local_release/installed.txt' ([IO.File]::ReadAllText((Join-Path $fixtureRoot 'dist/latest/portable/AudioLibExplorer.exe')))
+        $install=[IO.Path]::GetFullPath($Destination,$fixtureRoot)
+        $ownedParent=[IO.Path]::GetDirectoryName($fixtureRoot)
+        if (!$install.StartsWith($ownedParent+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($install) -cne 'local_release') { throw 'Fake installation escaped the owned fixture.' }
+        if (!(Test-Path -LiteralPath $VersionManifest -PathType Leaf)) { throw 'Profile lost the selected version manifest.' }
+        New-Item -ItemType Directory -Path $install -Force | Out-Null
+        [IO.File]::WriteAllText((Join-Path $install 'installed.txt'),[IO.File]::ReadAllText((Join-Path $fixtureRoot 'dist/latest/portable/AudioLibExplorer.exe')))
     }
 }
 '@
     $taskPlan=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-plans/windows-client.json') -Raw | ConvertFrom-Json -AsHashtable
     $taskPlan.require_tag=$false; $taskPlan.host='any'; $taskPlan.environment_tools=@()
+    [IO.File]::WriteAllText((Join-Path $taskRoot 'Cargo.toml'),"[workspace.package]`nversion = `"0.0.1`"`n")
     New-Item -ItemType Directory -Path (Join-Path $taskRoot 'tools') -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'build-cache.ps1') -Destination (Join-Path $taskRoot 'tools/build-cache.ps1')
     foreach($taskStep in $taskPlan.stages){[IO.File]::WriteAllText((Join-Path $taskRoot $taskStep.script),$taskStub)}
     [IO.File]::WriteAllText((Join-Path $taskRoot 'tools/check-local.ps1'),$taskStub)
     $taskChecksPath=Join-Path $PSScriptRoot 'release-plans/checks.example.json'
@@ -284,12 +334,195 @@ switch -Exact ($scriptName) {
     if(($taskCalls.script -join ',') -cne 'check-local.ps1,check-release-licenses.ps1,build-release.ps1,package-portable.ps1,validate-portable.ps1,install-local-release.ps1'){throw 'Feature change repeated unrelated preflight or omitted affected stages.'}
     if(($taskCalls | Where-Object script -eq 'check-local.ps1').asio -or @($taskCalls | Where-Object { $_.script -in @('check-release-licenses.ps1','build-release.ps1','package-portable.ps1','validate-portable.ps1') -and $_.without_asio }).Count -ne 4){throw 'Non-ASIO override did not select one consistent check/build/package/accept configuration.'}
     Write-Host 'PASS: actual Windows plan and checks example route both ASIO selections consistently without Cargo or application execution.'
+    # Route only installation to an owned sibling checkout. Its older manifest
+    # must remain untouched; selected manifest bytes invalidate only installation.
+    Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+    $taskOwnedParent=[IO.Path]::GetDirectoryName($taskRoot)
+    $taskOriginalRoot=Join-Path $taskOwnedParent 'original checkout with spaces'
+    $taskSelectedManifest=Join-Path $taskOwnedParent 'final manifest with spaces/Cargo.toml'
+    $taskSelectedInstall=Join-Path $taskOriginalRoot 'local_release'
+    New-Item -ItemType Directory -Path $taskSelectedInstall,([IO.Path]::GetDirectoryName($taskSelectedManifest)) -Force | Out-Null
+    [IO.File]::WriteAllText((Join-Path $taskOriginalRoot 'Cargo.toml'),"[workspace.package]`nversion = `"0.0.0`"`n")
+    [IO.File]::WriteAllText($taskSelectedManifest,"[workspace.package]`nversion = `"0.0.1`"`n")
+    [IO.File]::WriteAllText((Join-Path $taskSelectedInstall 'user-file.keep'),'preserve original installation data')
+    @{WithoutAsio=$true;InstallDestination=$taskSelectedInstall;VersionManifest=$taskSelectedManifest} | ConvertTo-Json | Set-Content -LiteralPath $taskVariables -Encoding utf8
+    $null=Invoke-Pipeline 'Run' 0 @('-ChecksFile',$taskChecksPath,'-VariablesFile',$taskVariables)
+    $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+    $taskInstallCall=@($taskCalls|Where-Object script -eq 'install-local-release.ps1')
+    if(($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,install-local-release.ps1' -or $taskInstallCall[0].destination -cne $taskSelectedInstall -or $taskInstallCall[0].version_manifest -cne $taskSelectedManifest -or !(Test-Path -LiteralPath (Join-Path $taskSelectedInstall 'installed.txt')) -or @('build','package','accept'|Where-Object{(Read-State).stages[$_].status -ne 'reused'}).Count){throw 'Installation routing restarted payload stages or lost destination/manifest parameters.'}
+    Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+    $null=Invoke-Pipeline 'Run' 0 @('-ChecksFile',$taskChecksPath,'-VariablesFile',$taskVariables)
+    $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+    if(($taskCalls.script -join ',') -cne 'check-release-licenses.ps1' -or (Read-State).stages.install.status -ne 'reused'){throw 'Unchanged selected installation was replayed.'}
+    Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+    [IO.File]::AppendAllText($taskSelectedManifest,"# changed manifest identity`n")
+    $null=Invoke-Pipeline 'Run' 0 @('-ChecksFile',$taskChecksPath,'-VariablesFile',$taskVariables)
+    $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+    if(($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,install-local-release.ps1' -or (Read-State).stages.install.status -ne 'passed' -or [IO.File]::ReadAllText((Join-Path $taskSelectedInstall 'user-file.keep')) -cne 'preserve original installation data' -or [IO.File]::ReadAllText((Join-Path $taskOriginalRoot 'Cargo.toml')) -notmatch '0\.0\.0'){throw 'Selected manifest invalidation repeated unrelated work or changed original state.'}
+    Write-Host 'PASS: fixed installation and manifest routing reuse payload receipts; manifest identity invalidates only installation; original data survives.'
     Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
     $env:SLINT_EMIT_DEBUG_INFO=if($taskSavedSlint -eq '1'){'0'}else{'1'}
     $null=Invoke-Pipeline 'Run' 0 @('-ChecksFile',$taskChecksPath,'-VariablesFile',$taskVariables)
     $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
     if(@($taskCalls).Count -ne 7 -or (Read-State).stages.build.status -ne 'passed'){throw 'Slint build configuration changed without invalidating receipts.'}
     Write-Host 'PASS: Slint build environment changes invalidate the selected configuration.'
+    # The local plan has no Git tag gate and no archive output, but must retain
+    # acceptance-before-installation and resume only the failed downstream work.
+    $taskPlan=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-plans/windows-local.json') -Raw | ConvertFrom-Json -AsHashtable
+    $taskPlan.host='any'; $taskPlan.environment_tools=@()
+    $taskPlan | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $taskPlanPath -Encoding utf8
+    Invoke-FixtureGit @('add','.'); Invoke-FixtureGit @('commit','-qm','local delivery profile')
+    $taskRun=Join-Path $taskRoot '.rust-validation/release-pipeline/local-profile'
+    $taskLocalVariables=Join-Path $taskRoot 'target/local-without-asio.json'
+    [IO.File]::WriteAllText($taskLocalVariables,'{"WithoutAsio":true}')
+    foreach ($taskExtra in @(@(), @('-VariablesFile',$taskLocalVariables))) {
+        Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+        [IO.File]::WriteAllText((Join-Path $taskRoot 'target/fail-accept'),'fail')
+        $null=Invoke-Pipeline 'Run' 1 $taskExtra
+        $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+        if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,build-release.ps1,package-portable.ps1,validate-portable.ps1' -or
+            !($taskCalls | Where-Object script -eq 'package-portable.ps1').skip_archive -or
+            @($taskCalls | Where-Object { $_.without_asio -ne [bool]$taskExtra.Count }).Count -or
+            (Read-State).stages.Contains('install')) { throw 'Local plan lost selected features, skipped directory-only mode, or installed before acceptance.' }
+        Remove-Item -LiteralPath (Join-Path $taskRoot 'target/fail-accept')
+        Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+        $null=Invoke-Pipeline 'Run' 0 $taskExtra
+        $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+        if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,validate-portable.ps1,install-local-release.ps1' -or
+            (Read-State).stages.build.status -ne 'reused' -or (Read-State).stages.package.status -ne 'reused' -or
+            (Read-State).source_checks -ne 'not-requested') { throw 'Local delivery retry repeated build/package or reported unrequested source checks as passed.' }
+    }
+    Write-Host 'PASS: local plan routes both feature configurations, gates installation on acceptance and resumes without rebuilding or repackaging.'
+    # The local plan must also target the original fixed installation when its
+    # accepted source lives in an isolated checkout, without redoing the payload.
+    Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+    $null=Invoke-Pipeline 'Run' 0 @('-VariablesFile',$taskVariables)
+    $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+    $taskInstallCall=@($taskCalls|Where-Object script -eq 'install-local-release.ps1')
+    if(($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,install-local-release.ps1' -or
+        $taskInstallCall[0].destination -cne $taskSelectedInstall -or $taskInstallCall[0].version_manifest -cne $taskSelectedManifest -or
+        @('build','package','accept'|Where-Object{(Read-State).stages[$_].status -ne 'reused'}).Count){throw 'Local plan lost fixed-install routing or repeated accepted payload stages.'}
+    Remove-Item -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl')
+    [IO.File]::AppendAllText($taskSelectedManifest,"# changed local delivery manifest identity`n")
+    $null=Invoke-Pipeline 'Run' 0 @('-VariablesFile',$taskVariables)
+    $taskCalls=Get-Content -LiteralPath (Join-Path $taskRoot 'target/profile-calls.jsonl') | ForEach-Object{$_|ConvertFrom-Json}
+    if(($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,install-local-release.ps1' -or
+        (Read-State).stages.install.status -ne 'passed' -or
+        [IO.File]::ReadAllText((Join-Path $taskSelectedInstall 'user-file.keep')) -cne 'preserve original installation data'){throw 'Local manifest identity did not invalidate only installation or original data changed.'}
+    Write-Host 'PASS: local delivery routes fixed installation and selected manifest; only installation reruns on routing/manifest changes.'
+
+    $taskAcceptStub=@'
+param([string]$Tag,[string]$Target,[string]$ReportPath,[switch]$UseReleaseFixture)
+$ErrorActionPreference='Stop'
+$reports=Join-Path (Get-Location).ProviderPath '.rust-validation/release-pipeline'
+if (!$ReportPath.StartsWith($reports+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or
+    [IO.Path]::GetFileName($ReportPath) -cne 'server-validation.json') { throw 'Mock server receipt escaped fixture run.' }
+Write-Host 'Synthetic compatibility diagnostics precede the JSON receipt.'
+if (Test-Path -LiteralPath target/fail-server-accept) { throw 'Synthetic server acceptance failure.' }
+$proof=@{success=$true;tag=$Tag;target=$Target;release_fixture=$UseReleaseFixture.IsPresent}
+$proof | ConvertTo-Json -Compress | Set-Content -LiteralPath $ReportPath -Encoding utf8
+$proof | ConvertTo-Json -Compress
+'@
+
+    [IO.File]::WriteAllText((Join-Path $taskRoot 'tools/validate-server-package.ps1'),$taskAcceptStub)
+    foreach ($taskServerPlan in @('server.json','server-unix.json')) {
+        $taskPlan=Get-Content -LiteralPath (Join-Path $PSScriptRoot "release-plans/$taskServerPlan") -Raw | ConvertFrom-Json -AsHashtable
+        $taskPlan.require_tag=$false; $taskPlan.host='any'; $taskPlan.environment_tools=@()
+        $taskAccept=$taskPlan.stages | Where-Object id -ceq 'accept'
+        $taskExpectReleaseFixture = $taskServerPlan -ceq 'server-unix.json'
+        if ($taskExpectReleaseFixture) {
+            $taskBuild = $taskPlan.stages | Where-Object id -ceq 'build'
+            if ($taskBuild.parameters.BuildValidationFixture -ne $true -or $taskAccept.needs -cnotcontains 'build' -or
+                $taskBuild.outputs -cnotcontains '${TargetDirectory}/${Target}/release/search-benchmark') {
+                throw 'The Unix plan must build and track the private release fixture before acceptance.'
+            }
+        }
+        # Use actual validator parameters and outputs. Replace upstream work with owned fake files.
+        $taskPlan.stages=@(foreach ($dependency in $taskAccept.needs) {
+            @{id=$dependency;script='worker.ps1';parameters=@{Name=$dependency;Selected=$false;Packages=@('one','two')};outputs=@("target/$dependency.bin")}
+        })+@($taskAccept)
+        $taskPlan | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $taskPlanPath -Encoding utf8
+        Invoke-FixtureGit @('add','.'); Invoke-FixtureGit @('commit','-qm',"server receipt fixture for $taskServerPlan")
+        $taskRun=Join-Path $taskRoot ".rust-validation/release-pipeline/receipt-$($taskPlan.name)"
+        $taskReceipt=Join-Path $taskRun 'server-validation.json'
+        $taskFailure=Join-Path $taskRoot 'target/fail-server-accept'
+        [IO.File]::WriteAllText($taskFailure,'owned synthetic failure')
+        $null=Invoke-Pipeline 'Run' 1
+        if ((Read-State).stages.accept.status -cne 'failed' -or (Test-Path -LiteralPath $taskReceipt)) {
+            throw 'Failed synthetic acceptance exposed a success receipt.'
+        }
+        Remove-Item -LiteralPath $taskFailure
+        foreach ($taskAttempt in 1,2) {
+            $null=Invoke-Pipeline 'Run' 0
+            $taskProof=Get-Content -LiteralPath $taskReceipt -Raw | ConvertFrom-Json
+            $taskServerState=Read-State
+            if ($taskProof.success -ne $true -or $taskProof.tag -cne 'v0.0.1' -or $taskProof.target -cne $taskPlan.variables.Target -or
+                $taskProof.release_fixture -ne $taskExpectReleaseFixture -or $taskServerState.stages.accept.status -cne 'passed' -or
+                @($taskAccept.needs | Where-Object { $taskServerState.stages[$_].status -cne 'reused' }).Count) {
+                throw 'Receipt recovery changed upstream work or lost the accepted server identity.'
+            }
+            if ($taskAttempt -eq 1) { [IO.File]::WriteAllText($taskReceipt,'tampered synthetic receipt') }
+        }
+        $taskReceiptHash=(Get-FileHash -LiteralPath $taskReceipt -Algorithm SHA256).Hash
+        $null=Invoke-Pipeline 'Run' 0
+        if ((Read-State).stages.accept.status -cne 'reused' -or
+            (Get-FileHash -LiteralPath $taskReceipt -Algorithm SHA256).Hash -cne $taskReceiptHash) {
+            throw 'Unchanged acceptance receipt was not reused.'
+        }
+    }
+    Write-Host 'PASS: native server plans write JSON independently of logs, reuse verified receipts, and recover failed or changed receipts without repeating upstream work.'
+
+    foreach ($taskMacScript in 'build-macos-client-pipeline.ps1','package-macos-client.ps1') {
+        [IO.File]::WriteAllText((Join-Path $taskRoot "tools/$taskMacScript"),$taskStub)
+    }
+    $taskMacTarget = Join-Path $taskRoot 'target'
+    [IO.File]::WriteAllText((Join-Path $taskMacTarget 'macos-profile'),'Mac client fixture')
+    $taskMacPlans = @{}
+    foreach ($taskMacProfile in 'macos-client-beta','macos-client') {
+        $taskPlan = Get-Content -LiteralPath (Join-Path $PSScriptRoot "release-plans/$taskMacProfile.json") -Raw | ConvertFrom-Json -AsHashtable
+        if ($taskPlan.host -cne 'macos' -or $taskPlan.require_tag -ne ($taskMacProfile -ceq 'macos-client')) {
+            throw 'Mac plan lost the native host or tagged formal gate.'
+        }
+        $taskPlan.host = 'any'
+        $taskPlan.environment_tools = @()
+        $taskMacPlans[$taskMacProfile] = $taskPlan
+        $taskPlan | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $taskMacTarget "$taskMacProfile.json") -Encoding utf8
+    }
+    Invoke-FixtureGit @('add','tools')
+    Invoke-FixtureGit @('commit','-qm','Mac client route fixture')
+    $taskBetaCommit = & git -C $taskRoot rev-parse HEAD
+    $taskBetaTree = & git -C $taskRoot rev-parse 'HEAD^{tree}'
+    $taskRun = Join-Path $taskRoot '.rust-validation/release-pipeline/macos-client-beta'
+    $taskBetaProofPath = Join-Path $taskRun 'build.json'
+    $taskPlanPath = Join-Path $taskMacTarget 'macos-client-beta.json'
+    $taskPlan = $taskMacPlans['macos-client-beta']
+    # Invoke-Pipeline passes the same explicit cleanup opt-out as the Beta runbook.
+    $null = Invoke-Pipeline
+    $taskBetaState = Read-State
+    $taskBetaProof = Get-Content -LiteralPath $taskBetaProofPath -Raw | ConvertFrom-Json
+    if (($taskBetaState.stages.Keys -join ',') -cne 'preflight,license-preflight,build' -or
+        $taskBetaState.stages.build.status -cne 'passed' -or $taskBetaProof.commit -cne $taskBetaCommit -or $taskBetaProof.warmed -or
+        [IO.File]::ReadAllText((Join-Path $taskMacTarget 'macos-warm-cache')) -cne $taskBetaCommit) {
+        throw 'Beta route did not retain the cache and exact candidate build proof.'
+    }
+    $taskBetaProofHash = (Get-FileHash -LiteralPath $taskBetaProofPath).Hash
+    Invoke-FixtureGit @('commit','--allow-empty','-qm','Same-tree formal Mac identity')
+    Invoke-FixtureGit @('tag','v0.0.1')
+    $taskFinalCommit = & git -C $taskRoot rev-parse HEAD
+    if ($taskFinalCommit -ceq $taskBetaCommit -or (& git -C $taskRoot rev-parse 'HEAD^{tree}') -cne $taskBetaTree) { throw 'Expected distinct commits with equal trees.' }
+    $taskRun = Join-Path $taskRoot '.rust-validation/release-pipeline/macos-client'
+    $taskPlanPath = Join-Path $taskMacTarget 'macos-client.json'
+    $taskPlan = $taskMacPlans['macos-client']
+    $null = Invoke-Pipeline
+    $taskFinalState = Read-State
+    $taskFinalProof = Get-Content -LiteralPath (Join-Path $taskRun 'build.json') -Raw | ConvertFrom-Json
+    if ($taskFinalProof.commit -cne $taskFinalCommit -or !$taskFinalProof.warmed -or $taskFinalProof.target_directory -cne $taskBetaProof.target_directory -or
+        $taskFinalState.stages.build.status -cne 'passed' -or $taskFinalState.stages.'package-accept'.status -cne 'passed' -or
+        [IO.File]::ReadAllText((Join-Path $taskRun 'artifacts/accepted.fixture')) -cne $taskFinalCommit -or
+        (Get-FileHash -LiteralPath $taskBetaProofPath).Hash -cne $taskBetaProofHash) {
+        throw 'Tagged formal plan lost its separate build proof or package acceptance on the warmed target.'
+    }
+    Write-Host 'PASS: native Mac Beta prewarming retains its target and proof; the same-tree formal tag gets fresh build proof and package acceptance.'
 } finally {
     [Environment]::SetEnvironmentVariable('AUDIOLIB_PIPELINE_TEST',$taskSaved)
     $env:GH_TOKEN=$taskSavedGhToken

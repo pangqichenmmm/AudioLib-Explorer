@@ -1,5 +1,10 @@
 {
-  "language": "en",
+  "language": "system",
+  "appearance": {
+    "font_family": "",
+    "text_colors": {},
+    "presets": []
+  },
   "active_database": null,
   "audition_play_on_single_click": true,
   "play_history_limit": 5000,
@@ -18,7 +23,12 @@
     "channels_width": 64.0,
     "tags_width": 160.0,
     "order_by": "relevance",
-    "descending": false
+    "descending": false,
+    "pagination_enabled": false,
+    "page_size": 200
+  },
+  "window_layout": {
+    "sidebar_visible": true
   },
   "playback": {
     "backend": "wasapi",

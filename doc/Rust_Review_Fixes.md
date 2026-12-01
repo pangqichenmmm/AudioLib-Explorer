@@ -1,5 +1,13 @@
 # Rust 代码审查修复
 
+## Beta 复审与 1.1.4 兼容性（2026-11-29）
+
+- 更新器使用发布包素材验证了四个自动更新目标。Windows 客户端、Windows/Linux/macOS 服务端均核对了 v1.1.4 的发布 SHA256，并经过真实解包入口。许可证清单允许 `licenses/dependencies.json` 和 `licenses/inventory.json`。macOS TAR 中的 AppleDouble 条目仅在识别出常规文件及其签名后丢弃。可设置 `AUDIOLIB_TEST_RELEASE_ASSETS` 与 `AUDIOLIB_TEST_RELEASE_TAG` 后运行 `cargo test --locked -p audiolib-update --lib -- --ignored --exact tests::extract_published_update_archives` 复查归档内容。
+- 可写打开已发布目录索引的 schema 8 库时，在事务中安装 `audio_dir_runs(hi,lo,dir_id)` 覆盖索引，并将上一个候选版的两条触发器恢复为 1.1.4 的定义，保留待处理变更与原索引代次。8,192 个区间的回归用例验证追加 ID 查找少于 32 个 SQLite VM 步骤。此界限适用于追加 ID。
+- 用正式 Windows 客户端包中的 1.1.4 CLI 创建隔离音库，使用该版本的已发布目录索引定义，扫描并标注第一个 WAV。新版可写打开后，查询计划使用 `idx_audio_dir_runs_hi (hi>?)`。再用同一份 1.1.4 CLI 全量扫描，原记录和标注保留，第二个 WAV 成功入库，schema 仍为 8。
+- 服务端的公共响应头读取内存中的迁移状态，写入和搜索在阻塞线程核对持久状态并合并并发刷新。IPC 的并发许可跟随阻塞处理器直至退出。桌面回归覆盖 AI 配置写入异常、厂商表格后台操作异常及最后一个原生对话框关闭的时序。Waveform 缓存清理在删除潜在候选前核对文件类型、缓存命名和内容指纹。
+- Windows MSVC 的格式检查、受影响包严格 Clippy、目录查询与迁移、更新器、服务端鉴权、桌面异常恢复和 Waveform 回归均通过。打包边界、库管理与 2,000 条记录的跨进程扫描回归通过。最终 ASIO 开发构建通过六次原生窗口关闭与重开验证，并用隔离的合成 WAV 完成真实播放 IPC 回归。
+
 ## 主界面与主题边缘情况（2026-11-16，开发工作区）
 
 审查 Default、Studio、Default v2 共用的布局、主题控件与试听入口，修复九项 P2 问题：

@@ -1,8 +1,26 @@
 # AudioLib Explorer 版本规范
 
-当前正式版为 **[1.0.8](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.8)**，于 2026-11-19 15:21:14 UTC（北京时间 2026-11-19 23:21:14）发布。最终 main/tag 为 `54377f7d9a60b7d12e01e28bb01178d2c25977f9`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.8 发布记录](Rust_Release_1.0.8.md)。
+当前正式版为 **1.1.7**，于 2026-12-01 02:33:21 UTC（北京时间 10:33:21）发布。正式 main/tag 为 `24263017278f7231f7c738bedca4883ffc2d9e78`。API v1、本地写 schema 8、服务端写 schema 9、快照 `3..=9`。 [正式发布](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.7) [1.1.7 发布记录](Rust_Release_1.1.7.md)
 
-上一正式版为 **[1.0.7](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.7)**，于 2026-11-19 07:33:05 UTC（北京时间 2026-11-19 15:33:05）发布。最终 main/tag 为 `5a4604dd36317f77de240a3d6dda53950c1286b5`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.7 发布记录](Rust_Release_1.0.7.md)。
+上一正式版为 **1.1.6**，于 2026-11-30 02:12:27 UTC（北京时间 10:12:27）发布。正式 main/tag 为 `464e3e27b8514cc48e6a63be5006e9b35a1bacb4`。API v1、本地写 schema 8、服务端写 schema 9、快照 `3..=9`。 [正式发布](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.6) [1.1.6 发布记录](Rust_Release_1.1.6.md)
+
+历史正式版为 **[1.1.5](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.5)**，于 2026-11-29 08:31:27 UTC（北京时间 16:31:27）发布。正式 main/tag 为 `0e5f0c9e8016a1f985988d46ca20ac0a4714d212`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布与安装验收见 [1.1.5 发布记录](Rust_Release_1.1.5.md)。
+
+历史正式版为 **[1.1.4](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.4)**，于 2026-11-27 16:53:45 UTC（北京时间 2026-11-28 00:53:45）发布。正式 main/tag 为 `1e8cb7d4d2bd38ce6234938d1dc1c7fd51095167`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布与安装验收见 [1.1.4 发布记录](Rust_Release_1.1.4.md)。
+
+历史正式版为 **[1.1.3](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.3)**，于 2026-11-23 10:11:47 UTC（北京时间 2026-11-23 18:11:47）发布。正式 main/tag 为 `b3b18a6fcb4a47496348e69a572515d9378a78ee`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布与安装验收见 [1.1.3 发布记录](Rust_Release_1.1.3.md)。
+
+历史正式版为 **[1.1.2](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.2)**，于 2026-11-23 04:49:09 UTC（北京时间 2026-11-23 12:49:09） 发布。正式 main/tag 为 `63d5bd3b2bbc355f2413e2b0b852ae6a98685609`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布与安装验收见 [1.1.2 发布记录](Rust_Release_1.1.2.md)。
+
+历史正式版为 **[1.1.1](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.1)**，于 2026-11-20 18:09:43 UTC（北京时间 2026-11-21 02:09:43）发布。最终 main/tag 为 `8d2a74ef22a3437071780181f92dd9dcbe4f3553`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.1.1 发布记录](Rust_Release_1.1.1.md)。
+
+历史正式版为 **[1.1.0](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.1.0)**，于 2026-11-20 12:25:23 UTC（北京时间 20:25:23）发布。最终 main/tag 为 `790e8dffe943c46eeddcb74539299b34d7c0280e`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.1.0 发布记录](Rust_Release_1.1.0.md)。
+
+历史正式版为 **[1.0.9](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.9)**，于 2026-11-19 22:33:03 UTC（北京时间 2026-11-20 06:33:03）发布。最终 main/tag 为 `e5db8deacbd17a6d7d0e755f85ae4ecbc4ad056e`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.9 发布记录](Rust_Release_1.0.9.md)。
+
+历史正式版为 **[1.0.8](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.8)**，于 2026-11-19 15:21:14 UTC（北京时间 2026-11-19 23:21:14）发布。最终 main/tag 为 `54377f7d9a60b7d12e01e28bb01178d2c25977f9`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.8 发布记录](Rust_Release_1.0.8.md)。
+
+历史正式版为 **[1.0.7](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.7)**，于 2026-11-19 07:33:05 UTC（北京时间 2026-11-19 15:33:05）发布。最终 main/tag 为 `5a4604dd36317f77de240a3d6dda53950c1286b5`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.7 发布记录](Rust_Release_1.0.7.md)。
 
 历史正式版为 **[1.0.6](https://github.com/Freedragonlancer/AudioLib-Explorer/releases/tag/v1.0.6)**，于 2026-11-19 02:19:43 UTC（北京时间 2026-11-19 10:19:43）发布。最终 main/tag 为 `f28e61a5de386ffe684c1b912f2f4621ed19c39d`。API v1、本地写 schema 8、服务端写 schema 9、快照 3..=9。发布、缓存与安装核验见 [1.0.6 发布记录](Rust_Release_1.0.6.md)。
 
@@ -31,15 +49,15 @@ Search Metadata v2 的 0.9.0 发布记录见[0.9.0 迁移方案](Rust_Release_0.
 
 0.9.4 范围为新音频源 MP3、AIFF/BWF、RIFF/RF64/BW64 边界与解码修正、原始非 WAV 远程试听、搜索任务标签自适应与关键词优先，以及隐藏缓存所有权标记的工具修正。上述 0.9.3 替换历史保持原样。
 
-程序、API、schema 和派生 feature 各有版本，兼容性由[共享契约与完整格式目录](api/Library_Migration_Compatibility.md)共同判断，不能互相推导。1.0.8 相对 v1.0.7、1.0.7 相对 v1.0.6、1.0.6 相对 v1.0.5、1.0.5 相对 v1.0.4、1.0.4 相对 v1.0.3、1.0.3 相对 v1.0.2、1.0.2 相对 v1.0.1 均为 PATCH；1.0.0 为首次 1.x 正式版，API 和资料库格式沿用 0.9.6。0.9.6 相对 v0.9.5、0.9.5 相对 v0.9.4、0.9.4 相对 v0.9.3、0.9.3 相对 v0.9.2 均为 PATCH；0.9.2 相对 `v0.9.1`、0.9.1 相对 `v0.9.0` 均为 PATCH；0.9.0 相对 `v0.8.7` 已完成 MINOR 升版。历史记录保留原来的身份。
+程序、API、schema 和派生 feature 各有版本，兼容性由[共享契约与完整格式目录](api/Library_Migration_Compatibility.md)共同判断，不能互相推导。1.1.0 相对 v1.0.9 为 MINOR。1.0.9 相对 v1.0.8、1.0.8 相对 v1.0.7、1.0.7 相对 v1.0.6、1.0.6 相对 v1.0.5、1.0.5 相对 v1.0.4、1.0.4 相对 v1.0.3、1.0.3 相对 v1.0.2、1.0.2 相对 v1.0.1 均为 PATCH；1.0.0 为首次 1.x 正式版，API 和资料库格式沿用 0.9.6。0.9.6 相对 v0.9.5、0.9.5 相对 v0.9.4、0.9.4 相对 v0.9.3、0.9.3 相对 v0.9.2 均为 PATCH；0.9.2 相对 `v0.9.1`、0.9.1 相对 `v0.9.0` 均为 PATCH；0.9.0 相对 `v0.8.7` 已完成 MINOR 升版。历史记录保留原来的身份。
 
-| 版本 | 来源（唯一事实） | v0.9.3 基线 | 0.9.4 | 0.9.5 | 0.9.6 | 1.0.0 | 1.0.1 | 1.0.2 | 1.0.3 | 1.0.4 | 1.0.5 | 1.0.6 | 1.0.7 | 1.0.8 | 含义 |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 程序版本 | 工作区 `Cargo.toml` 的 `[workspace.package] version` | 0.9.3 | 0.9.4 | 0.9.5 | 0.9.6 | 1.0.0 | 1.0.1 | 1.0.2 | 1.0.3 | 1.0.4 | 1.0.5 | 1.0.6 | 1.0.7 | 1.0.8 | 客户端、CLI、服务端共用，发布时一起升 |
-| API 版本 | URL 路径前缀 `/api/v1/` | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | 不兼容改动才换成 `/api/v2/` |
-| 普通本地写目标 | DB `SCHEMA_VERSION` 与 Core `compatibility::TARGET_SCHEMA` | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 常规本地写者仍拒绝s9写入 |
-| 专用服务端写目标 | Core `compatibility::SERVER_TARGET_SCHEMA`，由 `LibraryFormat::server_schema9()` 使用 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 显式服务端迁移及专用s9写者，不从本地常量推导 |
-| 客户端快照读取范围 | DB `MIN_SNAPSHOT_SCHEMA_VERSION` 至 Core `compatibility::SNAPSHOT_SCHEMA_MAX` | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 还须校验完整格式、feature、结构与身份 |
+| 版本 | 来源（唯一事实） | v0.9.3 基线 | 0.9.4 | 0.9.5 | 0.9.6 | 1.0.0 | 1.0.1 | 1.0.2 | 1.0.3 | 1.0.4 | 1.0.5 | 1.0.6 | 1.0.7 | 1.0.8 | 1.0.9 | 1.1.0 | 含义 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 程序版本 | 工作区 `Cargo.toml` 的 `[workspace.package] version` | 0.9.3 | 0.9.4 | 0.9.5 | 0.9.6 | 1.0.0 | 1.0.1 | 1.0.2 | 1.0.3 | 1.0.4 | 1.0.5 | 1.0.6 | 1.0.7 | 1.0.8 | 1.0.9 | 1.1.0 | 客户端、CLI、服务端共用，发布时一起升 |
+| API 版本 | URL 路径前缀 `/api/v1/` | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | v1 | 不兼容改动才换成 `/api/v2/` |
+| 普通本地写目标 | DB `SCHEMA_VERSION` 与 Core `compatibility::TARGET_SCHEMA` | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 常规本地写者仍拒绝s9写入 |
+| 专用服务端写目标 | Core `compatibility::SERVER_TARGET_SCHEMA`，由 `LibraryFormat::server_schema9()` 使用 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 9 | 显式服务端迁移及专用s9写者，不从本地常量推导 |
+| 客户端快照读取范围 | DB `MIN_SNAPSHOT_SCHEMA_VERSION` 至 Core `compatibility::SNAPSHOT_SCHEMA_MAX` | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 3..=9 | 还须校验完整格式、feature、结构与身份 |
 
 普通本地 base 格式仍为 `ale-s8-cld1-t3-m2-p1-a1`，服务端 schema-9 base 格式为 `ale-s9-cld1-t3-m2-p1-a1-sd1`。0.9.4 同时支持必需 feature `audio_sources:1` 对应的 `ale-s8-cld1-t3-m2-p1-a1-af1` / `ale-s9-cld1-t3-m2-p1-a1-sd1-af1`；该 feature 只在首次成功发布扩展源记录的同一事务中启用，原格式库和空库保持原 ID。必需 feature、目录结构和身份按实际完整格式校验，不从程序 PATCH 或 schema 数字推导。
 
@@ -78,7 +96,7 @@ Search Metadata v2 的 0.9.0 发布记录见[0.9.0 迁移方案](Rust_Release_0.
    仅标签去除 beta/rc 后缀后为 `v0.8.1`且未给出 `-BaseTag` 时，脚本默认 `v0.7.8`；显式 `-BaseTag` 始终优先。其他版本仍默认取除自身外最新的 `vX.Y.Z` 标签。显式以撤回标签 `v0.8.0` 作基线仍会按 schema 7→8 检查并拒绝仅 PATCH 的比较；这不是移动或替换该标签。
 4. 正式发布前按实际改动选择 package、直接消费者及专项回归，使用实际发布的 target/features 检查一次。`check-local.ps1 -Package <packages>` 支持按包执行；只有影响广泛或无法判断时才使用全 workspace。客户端、无播放服务端及各平台不因同属一次 Release 而互相重复功能测试；无 ASIO 条件分支仅在受影响时定向补测；相关应用/测试源码、feature、工具链与环境未变时复用已通过结果，标签或文档变化本身不触发 Cargo 重跑。日常按 [Testing Strategy](Testing_Strategy.md) 选择最小范围；修复后只重跑失败和受影响检查，不删减数据安全回归。缺少平台或硬件覆盖时明确记录。
 5. beta 门槛通过并合并后，在已获发布授权的发布提交上打标签 `v0.9.4`（或对应的预发布标签）并推送。
-6. 每份正式 payload 只在对应本机平台从最终 main/tag 提交构建、打包并完整验收一次；beta 预编译产物不能替代最终提交身份。Windows 客户端用 `tools/build-release.ps1` 仅构建 desktop/CLI binaries，再用 `tools/package-portable.ps1 -SkipBuild -Tag <tag>` 打包。也可用兼容手动入口 `tools/ci-release.ps1 -Tag <tag>` 替代这两步，不串行重复；该入口的运行时报告为 `not-run`，随后仍须运行一次 `pwsh tools/validate-portable.ps1 -BinaryDirectory dist/latest/portable`（默认隔离合成数据；仅旧库导入路径变化时显式用 `-LegacyImport`）。Windows 的 ASIO 构建、打包与许可证检查使用同一 feature 选择。Mac 客户端使用 `tools/build-macos-client.ps1 -ExpectedCommit <full-commit> -ReportPath <private-build-proof.json>`，再在已登录桌面的 Mac 上运行 `tools/package-macos-client.ps1 -Tag <tag> -ExpectedCommit <full-commit> -BuildReport <private-build-proof.json> -ValidateRuntime`，结构与原生验收一次完成。仅延后运行验收、产物变化或换机复核时单独运行 `validate-macos-client.ps1`；完整原生验收仍须通过，`-StructureOnly` 的 `not-run` 结果不能替代它。首次 Mac 客户端分发计划使用 ad-hoc 签名、未经 Apple 公证；签名与启动以实际 Mac 报告为准。独立 server 使用 `build-server-release.ps1`、`package-server.ps1` 和 `validate-server-package.ps1`；Windows 服务包验收需用 benchmark 创建自有 fixture 时，显式构建 `cargo build -p audiolib-db --bin search-benchmark --release --locked`，普通客户端/服务端构建不顺带生成它。各 Unix 包在匹配架构环境中构建，Unix 不传 `-Asio`；Linux arm64 包仅作为 Docker 输入。Docker 镜像从已验收的公开 Linux 包生成，分别构建单平台镜像并保存离线归档，禁止把工作目录或运行数据作为正式镜像上下文。详见 [Linux 与 Docker 交付](Rust_Linux_Docker_Release.md)。实际包的文件白名单、隐私、身份、许可证和启动/health 均在本地验证。
+6. 每份正式 payload 只在对应本机平台从最终 main/tag 提交构建、打包并完整验收一次；beta 预编译产物不能替代最终提交身份。Windows 客户端用 `tools/build-release.ps1` 仅构建 desktop/CLI binaries，再用 `tools/package-portable.ps1 -SkipBuild -Tag <tag>` 打包。也可用兼容手动入口 `tools/ci-release.ps1 -Tag <tag>` 替代这两步，不串行重复；该入口的运行时报告为 `not-run`，随后仍须运行一次 `pwsh tools/validate-portable.ps1 -BinaryDirectory dist/latest/portable`（默认隔离合成数据；仅旧库导入路径变化时显式用 `-LegacyImport`）。Windows 的 ASIO 构建、打包与许可证检查使用同一 feature 选择。Mac 正式发布在已登录桌面的 Mac 上选用 `tools/release-plans/macos-release.json`。该计划先完成客户端构建、签名和原生验收，再完成服务端交付，最后集中做 8 GiB 缓存维护。仅延后运行验收、产物变化或换机复核时单独运行 `validate-macos-client.ps1`；完整原生验收仍须通过，`-StructureOnly` 的 `not-run` 结果不能替代它。首次 Mac 客户端分发计划使用 ad-hoc 签名、未经 Apple 公证；签名与启动以实际 Mac 报告为准。独立 server 使用 `build-server-release.ps1`、`package-server.ps1` 和 `validate-server-package.ps1`；Windows 服务包验收需用 benchmark 创建自有 fixture 时，显式构建 `cargo build -p audiolib-db --bin search-benchmark --release --locked`，普通客户端/服务端构建不顺带生成它。各 Unix 包在匹配架构环境中构建，Unix 不传 `-Asio`；Linux arm64 包仅作为 Docker 输入。Docker 镜像从已验收的公开 Linux 包生成，分别构建单平台镜像并保存离线归档，禁止把工作目录或运行数据作为正式镜像上下文。详见 [Linux 与 Docker 交付](Rust_Linux_Docker_Release.md)。实际包的文件白名单、隐私、身份、许可证和启动/health 均在本地验证。
 7. 按上述版本规则上传精确资产集合：用 `tools/release-create.sh <tag> <资产…>` 创建 Release 并上传，或对已创建的 Release 用 `gh release upload <tag> <资产…>`。之后可选地在 GitHub Actions 中手动触发 `.github/workflows/release.yml`（仅 `workflow_dispatch`，输入 `tag`）做只读核验。共享 `tools/verify-release-assets.ps1` 校验标签、标题、prerelease 标志、精确资产集合和 SHA256；0.8.5 起十四项、0.8.4 十二项、0.8.3 六项、更早标签四项，缺失、额外、重复或大小写不符均失败。该 workflow 不构建、不解包验收、不创建/编辑 Release、不上传资产（`contents: read`）；推送标签不会触发它，因此打标签前无需先禁用 release.yml。按 AGENTS.md 更新固定 `local_release/`，核对包内文件哈希、CLI 版本和一次隔离启动；同一已验收 payload 不再重复整套 portable。下载的已发布产物须先验证归档摘要，再使用 `-PublishedReleaseReport <report> -ExpectedTag <tag> -ExpectedCommit <full-commit> -CleanCheckout` 模式验收；`ExpectedTag` 和 `ExpectedCommit` 不能脱离发布报告单独使用。发布后按 AGENTS.md 的 Published release synchronization 核对本地安装与正式资产身份，并保留原数据目录、资料库和偏好设置。
 
    本地可将 `gh release view <tag> --json tagName,name,isPrerelease,assets` 的 JSON 保存为文件，先运行 `pwsh tools/verify-release-assets.ps1 -Tag <tag> -ReleaseJsonPath <metadata.json>` 获得预期包名列表；下载后增加 `-AssetDirectory <downloaded-directory>` 核对全部摘要。`tools/test-release-assets.ps1` 使用隔离合成文件验证这套规则，不连接 GitHub。

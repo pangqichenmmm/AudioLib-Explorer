@@ -38,6 +38,8 @@ pub(crate) struct Decoder {
 /// Bytes past the estimate a buffered check also requires when Symphonia's format reader
 /// (which reads ahead of the frames it returns) owns the source.
 const READ_SLACK_BYTES: u64 = 64 * 1024;
+/// Upper bound for a single PCM read buffer allocation in [`Decoder::read`].
+const MAX_PCM_READ_BYTES: usize = 4 * 1024 * 1024;
 
 struct BufferProbe {
     buffer: Arc<dyn SourceBuffer>,
@@ -345,9 +347,15 @@ impl Decoder {
         let channels = usize::from(self.info.metadata.channels);
         let actual_frame = match &mut self.source {
             Source::Pcm(file) => {
-                file.seek(SeekFrom::Start(
-                    self.info.data_offset + frame * u64::from(self.info.block_align),
-                ))?;
+                let byte_offset = frame
+                    .checked_mul(u64::from(self.info.block_align))
+                    .ok_or_else(|| Error::Audio("WAV seek offset overflow".into()))?;
+                let position = self
+                    .info
+                    .data_offset
+                    .checked_add(byte_offset)
+                    .ok_or_else(|| Error::Audio("WAV seek position overflow".into()))?;
+                file.seek(SeekFrom::Start(position))?;
                 frame
             }
             Source::Symphonia {
@@ -423,8 +431,15 @@ impl Decoder {
                 ..
             } => {
                 let block = frame / *frames_per_block;
-                let byte_offset = block * u64::from(self.info.block_align);
-                file.seek(SeekFrom::Start(self.info.data_offset + byte_offset))?;
+                let byte_offset = block
+                    .checked_mul(u64::from(self.info.block_align))
+                    .ok_or_else(|| Error::Audio("WAV block seek offset overflow".into()))?;
+                let position = self
+                    .info
+                    .data_offset
+                    .checked_add(byte_offset)
+                    .ok_or_else(|| Error::Audio("WAV block seek position overflow".into()))?;
+                file.seek(SeekFrom::Start(position))?;
                 *remaining_bytes = self.info.data_bytes.saturating_sub(byte_offset);
                 *next_frame = block * *frames_per_block;
                 decoder.reset();
@@ -451,7 +466,12 @@ impl Decoder {
     /// Decode at most a bounded number of interleaved frames; never used in an output callback.
     pub fn read(&mut self, frames: usize) -> Result<Vec<f32>> {
         let channels = usize::from(self.info.metadata.channels);
-        let frames = frames.min(self.info.metadata.frames.saturating_sub(self.frame) as usize);
+        let align = usize::from(self.info.block_align).max(1);
+        let max_frames = (MAX_PCM_READ_BYTES / align).max(1);
+        let remaining_frames = self.info.metadata.frames.saturating_sub(self.frame);
+        let frames = frames
+            .min(usize::try_from(remaining_frames).unwrap_or(usize::MAX))
+            .min(max_frames);
         if frames == 0 {
             return Ok(Vec::new());
         }
@@ -461,7 +481,10 @@ impl Decoder {
                 let layout = self.info.pcm_layout.expect("validated PCM source");
                 let width = usize::from(layout.bytes_per_sample);
                 let align = usize::from(self.info.block_align);
-                let mut bytes = vec![0_u8; frames * align];
+                let byte_count = frames
+                    .checked_mul(align)
+                    .ok_or_else(|| Error::Audio("PCM read buffer size overflow".into()))?;
+                let mut bytes = vec![0_u8; byte_count];
                 file.read_exact(&mut bytes)?;
                 for frame in bytes.chunks_exact(align) {
                     for bytes in frame[..width * channels].chunks_exact(width) {

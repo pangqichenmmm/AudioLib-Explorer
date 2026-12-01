@@ -111,6 +111,10 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 fn invalid(message: &str) -> Error {
     Error::Validation(message.into())
 }
+fn parent_dir(path: &Path) -> Result<&Path> {
+    path.parent()
+        .ok_or_else(|| invalid("Database parent missing"))
+}
 fn io_error(stage: &'static str, error: std::io::Error) -> Error {
     tracing::warn!(stage, os_code = error.raw_os_error(), kind = ?error.kind(), "Schema-9 filesystem operation failed");
     #[cfg(feature = "test-hooks")]
@@ -279,11 +283,8 @@ fn load(path: &Path, conn: &Connection) -> Result<Saved> {
 }
 fn save(path: &Path, saved: &Saved) -> Result<()> {
     let _report = ReportLease::writer(path)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(
-        path.parent()
-            .ok_or_else(|| invalid("Database parent missing"))?,
-    )
-    .map_err(|error| io_error("save_create", error))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent_dir(path)?)
+        .map_err(|error| io_error("save_create", error))?;
     serde_json::to_writer(tmp.as_file_mut(), saved).map_err(|e| invalid(&e.to_string()))?;
     tmp.as_file_mut()
         .sync_all()
@@ -511,18 +512,17 @@ fn execute_inner(
 
 fn run(path: &Path, saved: &mut Saved, options: &Options, cancel: &AtomicBool) -> Result<()> {
     let isolation = AdministrationLease::shared(path)?;
+    let parent = parent_dir(path)?;
     saved.report.error_code = None;
     if fs::metadata(path)?.permissions().readonly()
-        || fs::metadata(path.parent().unwrap())?
-            .permissions()
-            .readonly()
+        || fs::metadata(parent)?.permissions().readonly()
     {
         saved.report = failed(saved.report.clone(), Failure::ReadOnly);
         save(path, saved)?;
         return Ok(());
     }
     // Actual write-access probe catches directory ACLs before touching the source.
-    drop(tempfile::NamedTempFile::new_in(path.parent().unwrap())?);
+    drop(tempfile::NamedTempFile::new_in(parent)?);
     let mut conn = open(path, true)?;
     if identity(&conn)? != saved.library_id
         || version(&conn)? != 8
@@ -546,7 +546,7 @@ fn run(path: &Path, saved: &mut Saved, options: &Options, cancel: &AtomicBool) -
             switch: Some(markers(&conn)?),
             ..Default::default()
         };
-        let free = crate::space::free_space(path.parent().unwrap());
+        let free = crate::space::free_space(parent);
         #[cfg(feature = "test-hooks")]
         let free = hooks::number("AUDIOLIB_MIGRATION_FAKE_FREE_BYTES").or(free);
         let required = fs::metadata(path)?.len().saturating_mul(13).div_ceil(10);
@@ -670,8 +670,11 @@ fn run(path: &Path, saved: &mut Saved, options: &Options, cancel: &AtomicBool) -
             rows: ids.len() as u64,
             ms,
         });
-        *saved.report.phases.get_mut("path_build").unwrap() +=
-            admission_started.elapsed().as_secs_f64() * 1000.0;
+        *saved
+            .report
+            .phases
+            .entry("path_build".to_string())
+            .or_insert(0.0) += admission_started.elapsed().as_secs_f64() * 1000.0;
         saved.report.progress = conn
             .query_row(
                 "SELECT done,total FROM v9_checkpoint WHERE singleton=1",
@@ -819,6 +822,7 @@ impl crate::SqliteProvider {
         let _lease = AdministrationLease::shared(&path)?;
         let conn = open(&path, true)?;
         validate_ready(&conn)?;
+        crate::dir_search::upgrade_published_tracking(&conn)?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;").map_err(db_error)?;
         let tokenizer = crate::load_tokenizer();
         crate::schema::register_tokenizer(&conn, tokenizer.clone())?;
@@ -843,6 +847,8 @@ impl crate::SqliteProvider {
             derived_tags: AtomicBool::new(true),
             list_waveform_memory: Default::default(),
             dir_index: Default::default(),
+            pending_main: Default::default(),
+            scoped_folders: Default::default(),
             _owned_snapshot_directory: None,
         })
     }

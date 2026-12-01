@@ -459,17 +459,15 @@ impl BearerToken {
         Self::new(value).with_context(|| format!("Invalid bearer token in {name}"))
     }
 
-    /// Compare a presented token without early exit on the first differing byte.
+    /// Compare a presented token in constant time via SHA-256 digests.
     pub fn matches(&self, presented: &str) -> bool {
-        let expected = self.0.as_bytes();
-        let presented = presented.as_bytes();
-        let mut difference = expected.len() ^ presented.len();
-        for index in 0..expected.len().max(presented.len()) {
-            let left = expected.get(index).copied().unwrap_or(0);
-            let right = presented.get(index).copied().unwrap_or(0);
-            difference |= usize::from(left ^ right);
+        let expected = ring::digest::digest(&ring::digest::SHA256, self.0.as_bytes());
+        let presented = ring::digest::digest(&ring::digest::SHA256, presented.as_bytes());
+        let mut diff = 0_u8;
+        for (&a, &b) in expected.as_ref().iter().zip(presented.as_ref().iter()) {
+            diff |= std::hint::black_box(a ^ b);
         }
-        difference == 0
+        std::hint::black_box(diff) == 0
     }
 }
 

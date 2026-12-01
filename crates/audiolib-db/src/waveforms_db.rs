@@ -78,14 +78,14 @@ struct ConnectionEntry {
 struct SharedConnection {
     // Field declaration order is part of the lifetime contract: SQLite and its
     // cached statements close before the marker permits another native open.
-    conn: Mutex<Connection>,
+    conn: Mutex<Option<Connection>>,
     _release: ReleaseMarker,
     #[cfg(test)]
     before_close: Mutex<Option<BeforeConnectionClose>>,
 }
 
 impl Deref for SharedConnection {
-    type Target = Mutex<Connection>;
+    type Target = Mutex<Option<Connection>>;
 
     fn deref(&self) -> &Self::Target {
         &self.conn
@@ -206,7 +206,7 @@ fn shared_connection(path: &Path) -> Result<Arc<SharedConnection>> {
             remove_stale_bundle_files(path);
             let connection = open_connection(path)?;
             let connection = Arc::new(SharedConnection {
-                conn: Mutex::new(connection),
+                conn: Mutex::new(Some(connection)),
                 // conn has already moved into the first field before the guard
                 // hands off. Every subsequent unwind closes it before notify.
                 _release: opening.release_marker(),
@@ -315,12 +315,24 @@ impl WaveformsDb {
         &self.path
     }
 
+    fn ensure_connection<'a>(
+        &self,
+        slot: &'a mut Option<Connection>,
+    ) -> Result<&'a mut Connection> {
+        if slot.is_none() {
+            *slot = Some(open_connection(&self.path)?);
+        }
+        slot.as_mut()
+            .ok_or_else(|| Error::Database("waveforms.db connection is unavailable".into()))
+    }
+
     /// Insert or replace one row (single-statement UPSERT, its own transaction).
     pub fn upsert(&self, row: &WaveformsDbRow) -> Result<()> {
         if row.peaks.values.len() > LIST_WAVEFORM_I8_MAX_BYTES {
             return Err(Error::Validation("i8 peaks exceed 256 bytes".into()));
         }
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.ensure_connection(&mut guard)?;
         conn.prepare_cached(UPSERT_SQL)
             .map_err(db_error)?
             .execute(rusqlite::params![
@@ -345,7 +357,8 @@ impl WaveformsDb {
         {
             return Err(Error::Validation("i8 peaks exceed 256 bytes".into()));
         }
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.ensure_connection(&mut guard)?;
         for chunk in rows.chunks(WRITE_BATCH_ROWS) {
             let transaction = conn.transaction().map_err(db_error)?;
             {
@@ -372,7 +385,8 @@ impl WaveformsDb {
     /// The row of `file_id`. A row whose blob or `n` no longer validates is reported as
     /// absent (it is replaced by the next UPSERT).
     pub fn get(&self, file_id: i64) -> Result<Option<WaveformsDbRow>> {
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.ensure_connection(&mut guard)?;
         let row = conn
             .prepare_cached(
                 "SELECT etag,src_mtime,src_size,encoding,n,blob FROM list_waveforms
@@ -423,7 +437,8 @@ impl WaveformsDb {
 
     /// Number of stored rows.
     pub fn len(&self) -> Result<u64> {
-        let conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        let conn = self.ensure_connection(&mut guard)?;
         conn.query_row("SELECT COUNT(*) FROM list_waveforms", [], |row| {
             row.get::<_, i64>(0)
         })
@@ -446,37 +461,40 @@ impl WaveformsDb {
                 "a bundle must be staged in the waveforms.db directory".into(),
             ));
         }
-        let mut conn = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        // Re-check under the store lock right before the swap: rows written by page
-        // lookups while the bundle downloaded are newer than the bundle's, so they are
-        // copied over it instead of being lost. Writers wait on this lock meanwhile.
-        let local_rows: i64 = conn
-            .query_row("SELECT COUNT(*) FROM list_waveforms", [], |row| row.get(0))
-            .map_err(db_error)?;
-        if local_rows > 0 {
-            let target = validated
-                .to_str()
-                .ok_or_else(|| Error::Validation("bundle path is not UTF-8".into()))?;
-            conn.execute("ATTACH DATABASE ?1 AS bundle", [target])
+        let mut guard = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let conn = self.ensure_connection(&mut guard)?;
+            // Re-check under the store lock right before the swap: rows written by page
+            // lookups while the bundle downloaded are newer than the bundle's, so they are
+            // copied over it instead of being lost. Writers wait on this lock meanwhile.
+            let local_rows: i64 = conn
+                .query_row("SELECT COUNT(*) FROM list_waveforms", [], |row| row.get(0))
                 .map_err(db_error)?;
-            let merged = conn
-                .execute_batch(
-                    "INSERT OR REPLACE INTO bundle.list_waveforms
-                       (file_id,etag,src_mtime,src_size,encoding,n,blob)
-                     SELECT file_id,etag,src_mtime,src_size,encoding,n,blob
-                     FROM main.list_waveforms;",
-                )
-                .map_err(db_error);
-            conn.execute_batch("DETACH DATABASE bundle")
-                .map_err(db_error)?;
-            merged?;
+            if local_rows > 0 {
+                let target = validated
+                    .to_str()
+                    .ok_or_else(|| Error::Validation("bundle path is not UTF-8".into()))?;
+                conn.execute("ATTACH DATABASE ?1 AS bundle", [target])
+                    .map_err(db_error)?;
+                let merged = conn
+                    .execute_batch(
+                        "INSERT OR REPLACE INTO bundle.list_waveforms
+                           (file_id,etag,src_mtime,src_size,encoding,n,blob)
+                         SELECT file_id,etag,src_mtime,src_size,encoding,n,blob
+                         FROM main.list_waveforms;",
+                    )
+                    .map_err(db_error);
+                conn.execute_batch("DETACH DATABASE bundle")
+                    .map_err(db_error)?;
+                merged?;
+            }
         }
         // Every live handle of this path uses this slot and mutex. Closing the
         // only connection checkpoints the WAL and removes its sidecars; old
         // provider generations wait here and then observe the reopened store.
-        close_or_restore(&mut conn, Connection::close)?;
+        close_or_restore(&mut guard, Connection::close)?;
         let renamed = std::fs::rename(validated, &self.path);
-        *conn = open_connection(&self.path)?;
+        *guard = Some(open_connection(&self.path)?);
         renamed.map_err(|error| Error::Database(format!("waveforms.db replace: {error}")))
     }
 }
@@ -517,19 +535,21 @@ fn remove_stale_bundle_files(path: &Path) {
     }
 }
 
-/// Close the connection in `slot` with `close`, leaving a placeholder in memory only
-/// while it closes. When closing fails the original file connection is put back, so the
-/// store never stays on an empty in-memory database.
+/// Close the connection in `slot` with `close`, leaving `None` until reopened.
+/// When closing fails the original file connection is put back, and if a later
+/// reopen fails transiently the next access lazily reopens the real store file
+/// instead of retaining an empty in-memory placeholder.
 fn close_or_restore(
-    slot: &mut Connection,
+    slot: &mut Option<Connection>,
     close: impl FnOnce(Connection) -> std::result::Result<(), (Connection, rusqlite::Error)>,
 ) -> Result<()> {
-    let placeholder = Connection::open_in_memory().map_err(db_error)?;
-    let old = std::mem::replace(slot, placeholder);
+    let Some(old) = slot.take() else {
+        return Ok(());
+    };
     match close(old) {
         Ok(()) => Ok(()),
         Err((old, error)) => {
-            *slot = old;
+            *slot = Some(old);
             Err(db_error(error))
         }
     }
@@ -655,7 +675,8 @@ mod tests {
         }
         let db = WaveformsDb::open(&path).unwrap();
         let (mode, blob_len, n): (String, i64, i64) = {
-            let conn = db.conn.lock().unwrap();
+            let guard = db.conn.lock().unwrap();
+            let conn = guard.as_ref().unwrap();
             let mode = conn
                 .query_row("PRAGMA journal_mode", [], |r| r.get(0))
                 .unwrap();
@@ -928,19 +949,28 @@ mod tests {
         }
         assert_eq!(db.len().unwrap(), 1, "still the file store, not :memory:");
         assert_eq!(db.get(3).unwrap().unwrap().etag, "e");
+        // Closing cleanly leaves `None`; the next access lazily reopens the real file.
+        {
+            let mut conn = db.conn.lock().unwrap();
+            close_or_restore(&mut conn, Connection::close).unwrap();
+            assert!(conn.is_none());
+        }
+        assert_eq!(db.len().unwrap(), 1);
+        assert_eq!(db.get(3).unwrap().unwrap().etag, "e");
     }
 
     #[test]
     fn rows_with_a_bad_blob_or_n_read_as_absent() {
         let directory = tempfile::tempdir().unwrap();
         let db = WaveformsDb::open(&directory.path().join(WAVEFORMS_DB_FILE)).unwrap();
-        let conn = db.conn.lock().unwrap();
+        let guard = db.conn.lock().unwrap();
+        let conn = guard.as_ref().unwrap();
         conn.execute_batch(
             "INSERT INTO list_waveforms VALUES(1,'x',0,0,'i8-minmax-base64',1,zeroblob(255));
              INSERT INTO list_waveforms VALUES(2,'x',0,0,'i8-minmax-base64',129,zeroblob(256));",
         )
         .unwrap();
-        drop(conn);
+        drop(guard);
         assert!(db.get(1).unwrap().is_none());
         assert!(db.get(2).unwrap().is_none());
     }

@@ -252,6 +252,7 @@ impl Parallel<'_> {
     fn partials(
         &mut self,
         cancel: Option<&Arc<AtomicBool>>,
+        mut on_partial: impl FnMut(&search_bm25::PartialStats) -> Result<()>,
     ) -> Result<Option<Vec<search_bm25::PartialStats>>> {
         let mut partials = Vec::with_capacity(self.worker_count);
         while partials.len() < self.worker_count {
@@ -261,7 +262,10 @@ impl Parallel<'_> {
                 return Ok(None);
             }
             match self.prepared.recv_timeout(Duration::from_millis(20)) {
-                Ok(partial) => partials.push(partial),
+                Ok(partial) => {
+                    on_partial(&partial)?;
+                    partials.push(partial);
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.stop(FallbackReason::WorkerUnavailable)?;
                     return Ok(None);
@@ -751,7 +755,8 @@ fn collect_inner(
         )
     };
     // Two-letter and other single-token phrases still overlap all DF work with
-    // length loading. Only a cold positional phrase first waits for exact DFs.
+    // length loading. A cold positional query can defer that scan until the
+    // phrase counts rule out using native lengths for its matches.
     let mut lengths = if defer_lengths {
         None
     } else if cached_lengths.is_some() {
@@ -759,8 +764,17 @@ fn collect_inner(
     } else {
         load_lengths()?
     };
+    let mut length_scan_pending = defer_lengths;
     let prepared_parallel = if let Some(mut active) = parallel.take() {
-        if let Some(partials) = active.partials(cancel)? {
+        // A completed group above the sparse budget proves the full length scan
+        // is needed. Overlap it with the remaining positional phrase counts.
+        if let Some(partials) = active.partials(cancel, |partial| {
+            if length_scan_pending && partial.requires_full_lengths() {
+                lengths = load_lengths()?;
+                length_scan_pending = false;
+            }
+            Ok(())
+        })? {
             plan.complete_preparation(partials)?;
             Some(active)
         } else {
@@ -771,7 +785,7 @@ fn collect_inner(
     };
     let sparse_native_lengths =
         defer_lengths && prepared_parallel.is_some() && plan.sparse_native_lengths();
-    if defer_lengths && !sparse_native_lengths {
+    if length_scan_pending && !sparse_native_lengths {
         check_cancel(cancel)?;
         lengths = load_lengths()?;
     }
@@ -1134,6 +1148,49 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires AUDIOLIB_RANKING_SNAPSHOT pointing to a large read-only benchmark library"]
+    fn compound_snapshot_scores_match_native_bm25() {
+        let path = std::env::var_os("AUDIOLIB_RANKING_SNAPSHOT").expect("ranking snapshot");
+        let provider = SqliteProvider::open_read_only(Path::new(&path)).unwrap();
+        let revision = provider.observe_search_revision().unwrap();
+        let mut reader = provider.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        let query = crate::compile_query(&provider.tokenizer, "metal impact").unwrap();
+        let expected = native(&tx, &query);
+        assert!(!expected.is_empty());
+        assert_eq!(revision, provider.observe_search_revision().unwrap());
+        let plan = search_bm25::Prepared::empty(query);
+        let workers = auxiliary_search_reader_count();
+        assert!(workers > 0);
+        let actual = collect_inner(
+            &provider,
+            &tx,
+            plan.clone(),
+            Snapshot {
+                revision,
+                cache_eligible: true,
+                cancel: None,
+            },
+            None,
+            workers,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plan.parallel_worthy() && plan.split_points().is_some());
+        assert_native_ranking(&actual, &expected);
+        let max_ulp = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.1.to_bits().abs_diff(b.1.to_bits()))
+            .max()
+            .unwrap();
+        println!(
+            "{} BM25 scores compared, maximum difference {max_ulp} ULP",
+            actual.len()
+        );
+    }
+
+    #[test]
     fn shared_global_statistics_preserve_native_scores_across_extreme_id_ranges() {
         let (_directory, provider) = fixture();
         let mut reader = provider.reader().unwrap();
@@ -1356,8 +1413,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        plan.complete_preparation(active.partials(Some(&cancelled)).unwrap().unwrap())
-            .unwrap();
+        plan.complete_preparation(
+            active
+                .partials(Some(&cancelled), |_| Ok(()))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(plan.sparse_native_lengths());
         cancelled.store(true, Ordering::Release);
         active.score_gate.decide(false);
@@ -1577,7 +1639,11 @@ mod tests {
         // Every worker has published its sole result, and the score gate remains
         // undecided. Cancellation now forces every worker down the error path.
         assert_eq!(
-            active.partials(Some(&cancelled)).unwrap().unwrap().len(),
+            active
+                .partials(Some(&cancelled), |_| Ok(()))
+                .unwrap()
+                .unwrap()
+                .len(),
             AUXILIARY_READERS_MAX
         );
         cancelled.store(true, Ordering::Release);
@@ -1617,7 +1683,10 @@ mod tests {
             if finish_preparation {
                 let lengths = search_bm25::load_lengths(&tx, None).unwrap();
                 plan.set_lengths(lengths).unwrap();
-                let partials = active.partials(Some(&cancelled)).unwrap().unwrap();
+                let partials = active
+                    .partials(Some(&cancelled), |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
                 plan.complete_preparation(partials).unwrap();
                 active.score_gate.decide(true);
             }

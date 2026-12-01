@@ -892,3 +892,47 @@ fn forced_library_swap_cancels_old_provider_and_discards_its_late_result() {
     assert!(c.search_v2_ux.lock().unwrap().vendor.pending.is_none());
     c.shutdown();
 }
+
+#[test]
+fn vendor_panic_and_last_native_dialog_resume_deferred_close() {
+    isolated_async("child_vendor_request_panic");
+    isolated_async("child_native_dialog_close");
+}
+
+#[test]
+#[ignore = "isolated Slint event loop"]
+fn child_vendor_request_panic() {
+    let (ui, c, _engine) = async_controller();
+    ui.set_vi_state(VI_PREVIEW);
+    let (generation, request) = c.begin_vendor_job(&ui).unwrap();
+    c.run_vendor_request(
+        generation,
+        request,
+        || -> core::Result<()> {
+            panic!("interrupted vendor provider");
+        },
+        |c, ui, result| {
+            assert!(result.is_err());
+            ui.set_vi_state(VI_PREVIEW);
+            c.finish_vendor_job(&ui);
+        },
+    );
+    c.request_close(&ui);
+    wait_vendor_job(&c);
+    assert!(c.closing.load(Ordering::Acquire));
+    c.shutdown();
+}
+
+#[test]
+#[ignore = "isolated Slint event loop"]
+fn child_native_dialog_close() {
+    let (ui, c, _engine) = async_controller();
+    let dialog = c.begin_native_dialog();
+    // Exercise the interleaving between observing a dialog and publishing close intent.
+    drop(dialog);
+    c.close_after_operation.store(true, Ordering::Release);
+    let observer = c.clone();
+    pump_until(move || observer.closing.load(Ordering::Acquire));
+    drop(ui);
+    c.shutdown();
+}

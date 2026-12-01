@@ -100,11 +100,29 @@ struct ActiveListener {
     reload_error: Option<String>,
 }
 
+// The manager awaits one read at a time. Only read/parse work runs here: a late
+// result cannot publish a resolver or start a listener. A stalled OS file read
+// must not hold Tokio's blocking pool open during graceful shutdown or update.
+async fn read_on_thread<T: Send + 'static>(
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("audiolib-tls-read".into())
+        .spawn(move || {
+            let _ = send.send(read());
+        })
+        .map_err(|error| format!("Cannot start TLS credential reader: {error}"))?;
+    receive
+        .await
+        .map_err(|_| "TLS credential reader stopped unexpectedly")?
+}
+
 impl ActiveListener {
     async fn reload(&mut self) -> Result<bool, String> {
         let settings = self.tls.clone();
         let fingerprint = self.fingerprint;
-        let changed = tokio::task::spawn_blocking(move || {
+        let changed = read_on_thread(move || {
             let credentials = Credentials::read(&settings.cert_path, &settings.key_path)?;
             if credentials.fingerprint == fingerprint {
                 return Ok::<_, String>(None);
@@ -112,8 +130,7 @@ impl ActiveListener {
             let config = credentials.config()?;
             Ok(Some((config, credentials.fingerprint)))
         })
-        .await
-        .map_err(|error| format!("Certificate reload task failed: {error}"))??;
+        .await?;
         let Some((config, fingerprint)) = changed else {
             return Ok(false);
         };
@@ -171,19 +188,22 @@ fn spawn_manager_with_interval(
     tokio::spawn(async move {
         let mut settings = security.tls_watch();
         let mut current: Option<ActiveListener> = None;
+        let mut draining: Vec<JoinHandle<()>> = Vec::new();
+        let stopping = async {
+            let _ = stop.wait_for(|stopped| *stopped).await;
+        };
+        tokio::pin!(stopping);
         let mut renewals =
             tokio::time::interval_at(tokio::time::Instant::now() + reload_every, reload_every);
         renewals.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         'manager: loop {
-            if *stop.borrow() {
-                break;
-            }
             let (generation, wanted) = settings.borrow_and_update().clone();
             if let Some(active) = current.take() {
                 let _ = active.stop.send(true);
                 // The listener socket closes right away; in-flight requests finish within
                 // the grace period in the background.
-                tokio::spawn(active.task);
+                draining.retain(|task| !task.is_finished());
+                draining.push(active.task);
             }
             match wanted {
                 None => security.set_tls_status(TlsStatus {
@@ -198,7 +218,12 @@ fn spawn_manager_with_interval(
                         generation,
                         message: None,
                     });
-                    match start(&tls, bind_ip, app.clone(), options).await {
+                    let started = tokio::select! {
+                        biased;
+                        _ = &mut stopping => break 'manager,
+                        result = start(&tls, bind_ip, app.clone(), options) => result,
+                    };
+                    match started {
                         Ok(started) => {
                             tracing::info!(port = tls.port, cert = %tls.cert_path.display(), "Native TLS listener started");
                             security.set_tls_status(TlsStatus {
@@ -223,6 +248,8 @@ fn spawn_manager_with_interval(
             }
             loop {
                 tokio::select! {
+                    biased;
+                    _ = &mut stopping => break 'manager,
                     changed = settings.changed() => {
                         if changed.is_err() {
                             break 'manager;
@@ -231,7 +258,12 @@ fn spawn_manager_with_interval(
                     }
                     _ = renewals.tick() => {
                         if let Some(active) = current.as_mut() {
-                            match active.reload().await {
+                            let reloaded = tokio::select! {
+                                biased;
+                                _ = &mut stopping => break 'manager,
+                                result = active.reload() => result,
+                            };
+                            match reloaded {
                                 Ok(changed) => {
                                     if changed {
                                         tracing::info!(port = active.tls.port, "Native TLS certificate renewed");
@@ -260,15 +292,15 @@ fn spawn_manager_with_interval(
                             }
                         }
                     }
-                    _ = async {
-                        let _ = stop.wait_for(|stopped| *stopped).await;
-                    } => break 'manager,
                 }
             }
         }
         if let Some(active) = current.take() {
             let _ = active.stop.send(true);
-            let _ = active.task.await;
+            draining.push(active.task);
+        }
+        for task in draining {
+            let _ = task.await;
         }
     })
 }
@@ -280,12 +312,11 @@ async fn start(
     options: ServeOptions,
 ) -> Result<ActiveListener, String> {
     let settings = tls.clone();
-    let (config, fingerprint) = tokio::task::spawn_blocking(move || {
+    let (config, fingerprint) = read_on_thread(move || {
         let credentials = Credentials::read(&settings.cert_path, &settings.key_path)?;
         Ok::<_, String>((credentials.config()?, credentials.fingerprint))
     })
-    .await
-    .map_err(|error| format!("TLS configuration task failed: {error}"))??;
+    .await?;
     let resolver = Arc::new(ReloadableResolver(RwLock::new(
         config.cert_resolver.clone(),
     )));

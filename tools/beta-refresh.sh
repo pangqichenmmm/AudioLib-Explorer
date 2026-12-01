@@ -54,6 +54,12 @@ mkdir -p "$WORK_DIR"; LOG="$WORK_DIR/beta-refresh-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 log() { echo "[beta-refresh] $*"; }
 die() { echo "[beta-refresh] FAIL: $*"; echo "log: $LOG"; exit 1; }
+PAIR_STAGE=""; CLONE_DIR=""
+cleanup() {
+    [ -z "$PAIR_STAGE" ] || rm -rf -- "$PAIR_STAGE"
+    [ -z "$CLONE_DIR" ] || rm -rf -- "$CLONE_DIR"
+}
+trap cleanup EXIT
 grep -q "$PORT" "$BETA_APP_DIR/config.toml" || die "config.toml does not bind port $PORT"
 
 git -C "$REPO" fetch -q origin +refs/heads/beta:refs/remotes/origin/beta
@@ -173,7 +179,7 @@ TOKEN="$(cat "$TOKEN_FILE")" EXPECT_COMMIT="$FULL_SHA" WAIT_SECS="$BETA_WAIT_SEC
     || die "redeploy failed; inspect its rollback or retained-migration result above"
 log "update channel beta, installed version $UPDATE_VERSION"
 
-API="http://127.0.0.1:$PORT/api/v1"; AUTH="Authorization: Bearer $(cat "$TOKEN_FILE")"
+API="http://127.0.0.1:$PORT/api/v1"; TOKEN="$(cat "$TOKEN_FILE")"
 H="$(curl -s -m 10 "$API/health")"
 echo "$H" | grep -q '"status":"ok"' || die "health not ok: $H"
 echo "$H" | grep -q "\"commit\":\"$SHA" || die "served commit differs from $SHA: $H"
@@ -182,9 +188,11 @@ log "PASS health ok, commit $SHA"
 FAILS=0
 for root in $(sed -n 's/^server_path *= *"\(.*\)"/\1/p' "$BETA_APP_DIR/config.toml" | tr ' ' '\001'); do
     root="$(printf '%s' "$root" | tr '\001' ' ')"
-    id="$(sqlite3 -readonly "$DB" "select id from audio_files where missing=0 and file_path like '$root/%' limit 1;" 2>/dev/null || true)"
+    root_prefix="${root%/}/"
+    root_sql="${root_prefix//\'/\'\'}"
+    id="$(sqlite3 -readonly "$DB" "select id from audio_files where missing=0 and instr(file_path, '${root_sql}') = 1 limit 1;" 2>/dev/null || true)"
     [ -n "$id" ] || { log "SKIP root $root (no records)"; continue; }
-    c="$(curl -s -o /dev/null -m "$PROBE" -w '%{http_code}' -H "$AUTH" -r 0-4095 "$API/audio/$id/stream" || true)"
+    c="$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -s -o /dev/null -m "$PROBE" -w '%{http_code}' -K - -r 0-4095 "$API/audio/$id/stream" || true)"
     case "$c" in
         200|206) log "PASS root $root readable (id $id, $c)" ;;
         000) log "FAIL root $root: no answer in ${PROBE}s - grant the launcher network/removable volume access (System Settings > Privacy & Security > Files and Folders) or wake the disk"; FAILS=$((FAILS + 1)) ;;

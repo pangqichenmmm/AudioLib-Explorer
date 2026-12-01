@@ -175,12 +175,12 @@ function Remove-OwnedTemporaryRoot {
     Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
 }
 try {
-    $absent = (& $cli status | Out-String) | ConvertFrom-Json
-    if ($absent.success) { throw 'Close the existing desktop instance before this isolated playback test.' }
-    $checks.Add('absent desktop returns explicit failure')
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     $env:AUDIOLIB_DATA_DIR = Join-Path $testRoot 'userdata'
     New-Item -ItemType Directory -Path $env:AUDIOLIB_DATA_DIR | Out-Null
+    $absent = (& $cli status | Out-String) | ConvertFrom-Json
+    if ($absent.success) { throw 'The empty test profile unexpectedly reached a desktop instance.' }
+    $checks.Add('absent desktop returns explicit failure')
     $libraryPath = Join-Path $env:AUDIOLIB_DATA_DIR 'library.db'
     $settingsPath = Join-Path $env:AUDIOLIB_DATA_DIR 'settings.json'
     # Explicit preferences and an owned database exclude all first-run legacy inputs.
@@ -224,6 +224,14 @@ try {
         if ($ownedProcess.HasExited) { throw 'Desktop exited before the local control server became available.' }
     } while (!$ready.success -and [DateTime]::UtcNow -lt $deadline)
     if (!$ready.success) { throw 'Local control server did not become ready.' }
+    $activeProfile = $env:AUDIOLIB_DATA_DIR
+    try {
+        $env:AUDIOLIB_DATA_DIR = Join-Path $testRoot 'other-profile'
+        New-Item -ItemType Directory -Path $env:AUDIOLIB_DATA_DIR | Out-Null
+        $otherStatus = (& $cli status | Out-String) | ConvertFrom-Json
+        if ($LASTEXITCODE -eq 0 -or $otherStatus.success) { throw 'A different profile reached the active playback pipe.' }
+    } finally { $env:AUDIOLIB_DATA_DIR = $activeProfile }
+    $checks.Add('a different user-data profile cannot reach this playback session')
     # Selection in UI smoke happens at 900 ms; finish it before this IPC load.
     Start-Sleep -Milliseconds 1000
     $settingsHash = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash

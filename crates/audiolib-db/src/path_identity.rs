@@ -3,6 +3,15 @@
 use crate::{Error, Result, db_error, path_key};
 use rusqlite::Connection;
 
+/// Library source paths are SQLite TEXT. Reject ambiguous lossy spellings before lookup or write.
+pub(crate) fn validate_source_path(path: &std::path::Path) -> Result<()> {
+    path.to_str().map(|_| ()).ok_or_else(|| {
+        Error::Validation(format!(
+            "Library source path is not valid Unicode: {path:?}"
+        ))
+    })
+}
+
 pub(crate) fn windows_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     value.starts_with("\\\\")
@@ -205,21 +214,68 @@ pub(crate) fn audio_id(conn: &Connection, path: &str, native_alias: bool) -> Res
 
 #[cfg(feature = "scanner")]
 pub(crate) fn folder_id(conn: &Connection, path: &str) -> Result<Option<i64>> {
-    use rusqlite::OptionalExtension;
-    if let Some(id) = conn
-        .query_row(
-            "SELECT id FROM folders WHERE folder_path=?1 COLLATE BINARY",
-            [path],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db_error)?
-    {
+    if let Some(id) = exact_folder_id(conn, path)? {
         return Ok(Some(id));
     }
     // The exact UNIQUE index handles the common case. Only an absent spelling
     // needs the legacy Unicode bucket; SQLite NOCASE handles ASCII alone.
     folder_id_with_alias(conn, path, true)
+}
+
+#[cfg(feature = "scanner")]
+fn exact_folder_id(conn: &Connection, path: &str) -> Result<Option<i64>> {
+    use rusqlite::OptionalExtension;
+    conn.prepare_cached("SELECT id FROM folders WHERE folder_path=?1 COLLATE BINARY")
+        .map_err(db_error)?
+        .query_row([path], |row| row.get(0))
+        .optional()
+        .map_err(db_error)
+}
+
+/// Scan-owned alias buckets. The scan lease excludes folder removal and relinking.
+/// Newly inserted folders use SQLite rowids, so only the appended range needs reading.
+#[cfg(feature = "scanner")]
+#[derive(Default)]
+pub(crate) struct ScanFolderIndex {
+    last_id: Option<i64>,
+    buckets: std::collections::HashMap<String, Vec<(String, i64)>>,
+}
+
+#[cfg(feature = "scanner")]
+impl ScanFolderIndex {
+    pub(crate) fn lookup(&mut self, conn: &Connection, path: &str) -> Result<Option<i64>> {
+        if let Some(id) = exact_folder_id(conn, path)? {
+            return Ok(Some(id));
+        }
+        // SQLite may allocate a lower unused rowid once the maximum is occupied.
+        if self.last_id == Some(i64::MAX) {
+            return folder_id_with_alias(conn, path, true);
+        }
+        let (sql, since) = match self.last_id {
+            Some(id) => (
+                "SELECT folder_path,id FROM folders WHERE id>?1 ORDER BY id",
+                Some(id),
+            ),
+            None => ("SELECT folder_path,id FROM folders ORDER BY id", None),
+        };
+        let mut statement = conn.prepare_cached(sql).map_err(db_error)?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(since))
+            .map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let stored: String = row.get(0).map_err(db_error)?;
+            let id = row.get(1).map_err(db_error)?;
+            self.buckets
+                .entry(path_key(&stored))
+                .or_default()
+                .push((stored, id));
+            self.last_id = Some(id);
+        }
+        match self.buckets.get(&path_key(path)) {
+            Some(candidates) => choose(path, candidates.iter().cloned(), true),
+            None => Ok(None),
+        }
+    }
 }
 
 /// Snapshot lookups preserve exact source spellings and reject ambiguous aliases;
@@ -255,6 +311,24 @@ mod tests {
     use crate::SqliteProvider;
     use audiolib_core::DataProvider;
     use std::path::Path;
+
+    #[test]
+    fn scan_folder_index_sees_new_rows_and_preserves_exact_case() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE folders(id INTEGER PRIMARY KEY, folder_path TEXT UNIQUE);
+            INSERT INTO folders VALUES(1, 'C:/Sensitive/Audio');",
+        )
+        .unwrap();
+        let mut index = ScanFolderIndex::default();
+        assert_eq!(index.lookup(&conn, "C:/new").unwrap(), None);
+        conn.execute_batch("INSERT INTO folders VALUES(2, 'C:/Sensitive/audio');")
+            .unwrap();
+        // Alternate separators miss the SQL exact index and exercise the alias buckets.
+        assert_eq!(index.lookup(&conn, r"C:\Sensitive\audio").unwrap(), Some(2));
+        assert_eq!(index.lookup(&conn, r"C:\Sensitive\Audio").unwrap(), Some(1));
+        assert_eq!(index.last_id, Some(2));
+    }
 
     #[test]
     fn posix_volume_root_reconciliation_and_seen_ids_do_not_merge_folded_keys() {

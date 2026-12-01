@@ -207,7 +207,7 @@ commit_matches() {
 
 curl_auth() {
     if [ -n "$TOKEN" ]; then
-        curl -fsS --max-time 10 -H "Authorization: Bearer $TOKEN" "$@"
+        printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -fsS --max-time 10 -K - "$@"
     else
         curl -fsS --max-time 10 "$@"
     fi

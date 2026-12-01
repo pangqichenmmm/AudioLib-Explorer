@@ -163,65 +163,67 @@ impl Controller {
 
     pub(super) fn start_artwork_worker(self: &Arc<Self>) {
         let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-artwork".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.artwork_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.artwork_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    if !c.artwork_current(&job) {
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-artwork".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = c.artwork_job.lock().unwrap();
+                        while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.artwork_wake.wait(pending).unwrap();
+                        }
+                        if c.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let job = pending.take().unwrap();
+                        drop(pending);
+                        if !c.artwork_current(&job) {
+                            c.artwork_job_finished(&job);
+                            continue;
+                        }
+                        let pixels = c.load_artwork(&job);
+                        let notice = job.notice.lock().unwrap().take();
                         c.artwork_job_finished(&job);
-                        continue;
-                    }
-                    let pixels = c.load_artwork(&job);
-                    let notice = job.notice.lock().unwrap().take();
-                    c.artwork_job_finished(&job);
-                    let confirmed = c.clone();
-                    post(c.ui.clone(), move |ui| {
-                        if !confirmed.artwork_current(&job) {
-                            return;
-                        }
-                        if let Some(notice) = notice {
-                            ui.set_artwork_message(notice.into());
-                        }
-                        let ready = pixels.is_some();
-                        let image = pixels
-                            .map(|pixels| {
-                                Image::from_rgba8(
-                                    SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                                        pixels.as_raw(),
-                                        pixels.width(),
-                                        pixels.height(),
-                                    ),
-                                )
-                            })
-                            .unwrap_or_default();
-                        ui.set_album_cover(image.clone());
-                        ui.set_album_cover_ready(ready);
-                        if !ready {
-                            return;
-                        }
-                        confirmed.remember_album_artwork(&job);
-                        let album = job.album.id.to_string();
-                        for index in 0..ui.get_albums().row_count() {
-                            if let Some(mut row) = ui.get_albums().row_data(index)
-                                && row.id.as_str() == album
-                            {
-                                row.cover = image.clone();
-                                ui.get_albums().set_row_data(index, row);
+                        let confirmed = c.clone();
+                        post(c.ui.clone(), move |ui| {
+                            if !confirmed.artwork_current(&job) {
+                                return;
                             }
-                        }
-                    });
-                }
-            })
-            .expect("spawn artwork worker");
+                            if let Some(notice) = notice {
+                                ui.set_artwork_message(notice.into());
+                            }
+                            let ready = pixels.is_some();
+                            let image = pixels
+                                .map(|pixels| {
+                                    Image::from_rgba8(
+                                        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
+                                            pixels.as_raw(),
+                                            pixels.width(),
+                                            pixels.height(),
+                                        ),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            ui.set_album_cover(image.clone());
+                            ui.set_album_cover_ready(ready);
+                            if !ready {
+                                return;
+                            }
+                            confirmed.remember_album_artwork(&job);
+                            let album = job.album.id.to_string();
+                            for index in 0..ui.get_albums().row_count() {
+                                if let Some(mut row) = ui.get_albums().row_data(index)
+                                    && row.id.as_str() == album
+                                {
+                                    row.cover = image.clone();
+                                    ui.get_albums().set_row_data(index, row);
+                                }
+                            }
+                        });
+                    }
+                })
+                .expect("spawn artwork worker"),
+        );
     }
 
     pub(super) fn perform_artwork_action(
@@ -395,21 +397,25 @@ impl Controller {
             ui.set_artwork_busy(true);
             ui.set_artwork_message("".into());
             let guard = c.begin_artwork_action();
+            let dialog = (action == 2).then(|| c.begin_native_dialog());
             let worker = c.clone();
             std::thread::spawn(move || {
                 // Native selection happens before taking the cache lock; playback and
                 // selection remain independent while the user chooses a picture.
                 let result = survive_panic(
                     || {
-                        let chosen = if action == 2 {
-                            crate::dialogs::choose(
-                                false,
-                                crate::dialogs::FileKind::Image,
-                                chinese,
-                                owner,
-                            )
-                        } else {
-                            Ok(None)
+                        let chosen = {
+                            let _dialog = dialog;
+                            if action == 2 {
+                                crate::dialogs::choose(
+                                    false,
+                                    crate::dialogs::FileKind::Image,
+                                    chinese,
+                                    owner,
+                                )
+                            } else {
+                                Ok(None)
+                            }
                         }
                         .map_err(ArtworkActionError::Input)?;
                         worker.perform_artwork_action(context, action, chosen, chinese)

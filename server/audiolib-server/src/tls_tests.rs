@@ -48,6 +48,108 @@ async fn request(stream: &mut TlsStream<tokio::net::TcpStream>) {
     assert_eq!(&body, b"ok");
 }
 
+#[cfg(windows)]
+async fn stop_with_blocked_pem(renewal: bool) {
+    use tokio::{net::windows::named_pipe::ServerOptions, time::timeout};
+
+    let dir = tempfile::tempdir().unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = dir.path().join("key.pem");
+    fs::write(&key, certificate.signing_key.serialize_pem()).unwrap();
+    let cert = format!(r"\\.\pipe\audiolib-tls-{}", uuid::Uuid::new_v4());
+    let mut pipe = ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&cert)
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let config = crate::ServerConfig::from_toml_str(
+        &format!("bind='127.0.0.1:0'\nlibrary_db='unused.db'\ntls_cert_path='{cert}'\ntls_key_path='{}'\ntls_port={port}", key.display()),
+        dir.path(),
+    ).unwrap();
+    let security = Security::from_config(&config, None);
+    let (stop, stopped) = watch::channel(false);
+    // Keep the pipe on the test runtime so it can remain open through a complete
+    // drop of the server runtime (the stricter drain used by self-update).
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let manager = {
+        let _entered = runtime.enter();
+        spawn_manager_with_interval(
+            security.clone(),
+            Router::new().route("/", get(|| async { "ok" })),
+            "127.0.0.1".parse().unwrap(),
+            ServeOptions::default(),
+            stopped,
+            Duration::from_millis(50),
+        )
+    };
+    // Move runtime teardown off the async test thread even if an assertion fails.
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    let drained = tokio::task::spawn_blocking(move || {
+        let _ = finished.blocking_recv();
+        drop(runtime);
+    });
+    let bound = Duration::from_secs(5);
+    timeout(bound, pipe.connect()).await.unwrap().unwrap();
+    if renewal {
+        // One complete PEM opens the listener. Leave the next pipe instance
+        // connected without bytes or EOF, exactly where the renewal read blocks.
+        let next = ServerOptions::new().create(&cert).unwrap();
+        pipe.write_all(certificate.cert.pem().as_bytes())
+            .await
+            .unwrap();
+        drop(pipe);
+        pipe = next;
+        timeout(bound, pipe.connect()).await.unwrap().unwrap();
+        assert_eq!(security.tls_status().state, "listening");
+        let mut stream = timeout(
+            bound,
+            connect(port, std::slice::from_ref(certificate.cert.der())),
+        )
+        .await
+        .unwrap();
+        timeout(bound, request(&mut stream)).await.unwrap();
+        drop(stream);
+    } else {
+        assert_eq!(security.tls_status().state, "starting");
+    }
+    stop.send(true).unwrap();
+    timeout(bound, manager)
+        .await
+        .expect("TLS manager waited for PEM")
+        .unwrap();
+    finish.send(()).unwrap();
+    timeout(bound, drained)
+        .await
+        .expect("runtime waited for PEM")
+        .unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+    );
+    drop(pipe);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_during_initial_pem_read() {
+    stop_with_blocked_pem(false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_during_renewal_pem_read() {
+    stop_with_blocked_pem(true).await;
+}
+
 #[tokio::test]
 async fn renewed_pem_files_reload_without_disconnecting_existing_sessions() {
     let directory = tempfile::tempdir().unwrap();

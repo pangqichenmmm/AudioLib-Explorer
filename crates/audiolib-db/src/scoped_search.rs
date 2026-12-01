@@ -1,5 +1,8 @@
 // crates/audiolib-db/src/scoped_search.rs
 //! Filtered directory search and facets share one parameterized membership recipe.
+mod folder_index;
+pub(super) use folder_index::{FolderIndex, PendingMain, completed_total};
+
 use crate::*;
 use rusqlite::types::Value;
 use sha2::{Digest, Sha256};
@@ -24,26 +27,16 @@ pub(crate) fn predicate(
         };
     }
     let mut conditions = Vec::new();
-    for term in search_text::query_terms(tokenizer, query) {
-        let path = search_text::compile_query_columns(
-            tokenizer,
-            &dir_search::t3_norm(&term),
-            "{path_tokens}",
-            "{path_tokens_tokenized}",
-        )?;
-        values.push(Value::Text(path));
-        let parameter = values.len();
-        let directories = format!(
-            "af.folder_id IN (
-               WITH matched(dir_id) AS MATERIALIZED (
-                 SELECT DISTINCT descendant_id FROM folder_closure
-                 WHERE ancestor_id IN (SELECT rowid FROM audio_dir_search WHERE audio_dir_search MATCH ?{parameter})
-               )
-               SELECT dir_id FROM matched WHERE
-                 (SELECT COALESCE(SUM(n),0) FROM audio_dir_runs WHERE dir_id IN matched)*2
-                 <= (SELECT COUNT(*) FROM audio_files)
-             )"
-        );
+    let terms = search_text::query_terms(tokenizer, query);
+    if terms.len() > audiolib_core::MAX_QUERY_TERMS {
+        return Err(Error::Validation(format!(
+            "Query may contain at most {} search terms",
+            audiolib_core::MAX_QUERY_TERMS
+        )));
+    }
+    for term in terms {
+        let dirs = term_directories(tokenizer, &term, values)?;
+        let directories = format!("af.folder_id IN ({dirs})");
         if scope == SearchScope::Path {
             conditions.push(directories);
         } else {
@@ -58,6 +51,26 @@ pub(crate) fn predicate(
         return Err(Error::Validation("Search requires a word or number".into()));
     }
     Ok(format!("({})", conditions.join(" AND ")))
+}
+
+/// Effective descendants of one directory term, including the half-library guard.
+fn term_directories(tokenizer: &Jieba, term: &str, values: &mut Vec<Value>) -> Result<String> {
+    values.push(Value::Text(search_text::compile_query_columns(
+        tokenizer,
+        &dir_search::t3_norm(term),
+        "{path_tokens}",
+        "{path_tokens_tokenized}",
+    )?));
+    let parameter = values.len();
+    Ok(format!(
+        "WITH matched(dir_id) AS MATERIALIZED (
+            SELECT DISTINCT descendant_id FROM folder_closure
+            WHERE ancestor_id IN (SELECT rowid FROM audio_dir_search WHERE audio_dir_search MATCH ?{parameter})
+         )
+         SELECT dir_id FROM matched WHERE
+           (SELECT COALESCE(SUM(n),0) FROM audio_dir_runs WHERE dir_id IN matched)*2
+           <= (SELECT COUNT(*) FROM audio_files)"
+    ))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -163,44 +176,12 @@ fn fingerprint(provider: &SqliteProvider, request: &SearchRequest) -> Result<Str
     Ok(format!("{:x}", hash.finalize()))
 }
 
-pub(crate) fn page(
-    provider: &SqliteProvider,
-    request: &SearchRequest,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<SearchPage> {
-    let start = Instant::now();
-    let before = provider.observe_search_revision()?;
-    let mut conn = provider.search_reader(cancel)?;
-    let tx = conn.transaction().map_err(db_error)?;
-    tx.query_row("SELECT COUNT(*) FROM library_meta", [], |r| {
-        r.get::<_, i64>(0)
-    })
-    .map_err(db_error)?;
-    let revision = provider.observe_search_revision()?;
-    if before != revision {
-        return Err(Error::Validation(
-            "CURSOR_STALE: library changed while opening search".into(),
-        ));
-    }
-    page_in_snapshot(provider, &tx, request, revision, start)
-}
-
-/// Execute the complete scoped page in the caller's pinned snapshot. This does
-/// not open another reader or admit uncommitted directory/ranking cache state.
-pub(crate) fn page_in_snapshot(
-    provider: &SqliteProvider,
-    tx: &Connection,
+fn filter_cursor(
     request: &SearchRequest,
     revision: u64,
-    start: Instant,
-) -> Result<SearchPage> {
-    if tx.is_autocommit() {
-        return Err(Error::Database(
-            "Scoped search snapshot requires an active transaction".into(),
-        ));
-    }
-    let identity = fingerprint(provider, request)?;
-    let cursor = request
+    identity: &str,
+) -> Result<Option<FilterCursor>> {
+    request
         .cursor
         .as_deref()
         .map(|raw| -> Result<FilterCursor> {
@@ -222,7 +203,113 @@ pub(crate) fn page_in_snapshot(
             }
             Ok(cursor)
         })
-        .transpose()?;
+        .transpose()
+}
+
+/// A complete cached BM25 order can use its ordinal for the same tier-zero order.
+fn main_scores(
+    values: &mut Vec<Value>,
+    provider: &SqliteProvider,
+    request: &SearchRequest,
+    ranked: Option<&[i64]>,
+) -> Result<String> {
+    if let Some(ids) = ranked {
+        let json =
+            serde_json::to_string(ids).map_err(|error| Error::Database(error.to_string()))?;
+        values.push(Value::Text(json));
+        Ok(format!(
+            "SELECT value AS id,key AS score FROM json_each(?{})",
+            values.len()
+        ))
+    } else {
+        values.push(Value::Text(compile_query(
+            &provider.tokenizer,
+            &request.query,
+        )?));
+        Ok(format!(
+            "SELECT rowid AS id,bm25(audio_search) AS score FROM audio_search WHERE audio_search MATCH ?{}",
+            values.len()
+        ))
+    }
+}
+
+/// Reuse the main tier directly. Every additional match must belong to at
+/// least one term's directory set, even when different terms match different fields.
+fn ranked_folder_matches(
+    provider: &SqliteProvider,
+    tx: &Connection,
+    request: &SearchRequest,
+    ranked: Option<&[i64]>,
+) -> Result<(String, Vec<Value>)> {
+    let mut filter = request.clone();
+    filter.query.clear();
+    let SearchSql {
+        conditions,
+        mut values,
+        ..
+    } = search_sql(
+        tx,
+        &provider.tokenizer,
+        &filter,
+        false,
+        provider.derived_tags.load(Ordering::Acquire),
+    )?;
+    let conditions = number_conditions(conditions, values.len())?.join(" AND ");
+    let main = main_scores(&mut values, provider, request, ranked)?;
+    let terms = search_text::query_terms(&provider.tokenizer, &request.query);
+    let mut ctes = vec![format!("full AS MATERIALIZED ({main})")];
+    let mut candidates = Vec::new();
+    let mut path = Vec::new();
+    let mut matched = Vec::new();
+    for (i, term) in terms.iter().enumerate() {
+        let dirs = term_directories(&provider.tokenizer, term, &mut values)?;
+        ctes.push(format!("d{i}(id) AS MATERIALIZED ({dirs})"));
+        candidates.push(format!("SELECT id FROM d{i}"));
+        if terms.len() > 1 {
+            let directory = format!("af.folder_id IN d{i}");
+            values.push(Value::Text(compile_query(&provider.tokenizer, term)?));
+            matched.push(format!("({directory} OR af.id IN (SELECT rowid FROM audio_search WHERE audio_search MATCH ?{}))", values.len()));
+            path.push(directory);
+        }
+    }
+    let (tier, extra) = if path.is_empty() {
+        ("2".to_owned(), String::new())
+    } else {
+        (
+            format!("CASE WHEN {} THEN 2 ELSE 1 END", path.join(" AND ")),
+            format!(" AND {}", matched.join(" AND ")),
+        )
+    };
+    Ok((
+        format!(
+            "WITH {}, matching AS (
+           SELECT af.id,af.folder_id,0 AS tier,full.score AS sort_value
+           FROM full CROSS JOIN audio_files af ON af.id=full.id WHERE {conditions}
+           UNION ALL
+           SELECT af.id,af.folder_id,{tier},0.0 FROM audio_files af
+           WHERE af.folder_id IN ({}) AND af.id NOT IN (SELECT id FROM full) AND {conditions}{extra}
+         )",
+            ctes.join(","),
+            candidates.join(" UNION ")
+        ),
+        values,
+    ))
+}
+
+fn matching_sql(
+    provider: &SqliteProvider,
+    tx: &Connection,
+    request: &SearchRequest,
+    include_folder: bool,
+    ranked: Option<&[i64]>,
+) -> Result<(String, Vec<Value>)> {
+    if !include_folder
+        && request.scope == SearchScope::All
+        && request.order_by == SortOrder::Relevance
+        && dir_search::ready(tx)?
+    {
+        return ranked_folder_matches(provider, tx, request, ranked);
+    }
     let SearchSql {
         from,
         conditions,
@@ -231,7 +318,7 @@ pub(crate) fn page_in_snapshot(
         tx,
         &provider.tokenizer,
         request,
-        true,
+        include_folder,
         provider.derived_tags.load(Ordering::Acquire),
     )?;
     let conditions = number_conditions(conditions, values.len())?;
@@ -239,11 +326,7 @@ pub(crate) fn page_in_snapshot(
     let (prefix, join, tier, value) = if relevance && request.scope == SearchScope::Path {
         (String::new(), String::new(), "2".into(), "0.0".into())
     } else if relevance {
-        values.push(Value::Text(compile_query(
-            &provider.tokenizer,
-            &request.query,
-        )?));
-        let parameter = values.len();
+        let main = main_scores(&mut values, provider, request, ranked)?;
         let path = predicate(
             tx,
             &provider.tokenizer,
@@ -252,9 +335,7 @@ pub(crate) fn page_in_snapshot(
             &mut values,
         )?;
         (
-            format!(
-                "full AS MATERIALIZED (SELECT rowid AS id,bm25(audio_search) AS score FROM audio_search WHERE audio_search MATCH ?{parameter}),"
-            ),
+            format!("full AS MATERIALIZED ({main}),"),
             "LEFT JOIN full ON full.id=af.id".to_string(),
             format!("CASE WHEN full.id IS NOT NULL THEN 0 WHEN {path} THEN 2 ELSE 1 END"),
             "COALESCE(full.score,0.0)".to_string(),
@@ -273,30 +354,188 @@ pub(crate) fn page_in_snapshot(
         };
         (String::new(), String::new(), "0".into(), order.to_owned())
     };
-    // Only the main-field tier uses BM25. The agreed mixed and pure-path tiers
-    // retain stable ID order, independent of incidental main-field partial scores.
-    let score = if relevance {
-        format!("CASE WHEN {tier}=0 THEN {value} ELSE 0.0 END")
-    } else {
-        value
-    };
     let common = format!(
         "WITH {prefix} matching AS MATERIALIZED (
-          SELECT af.id,{tier} AS tier,{score} AS sort_value FROM {from} {join} WHERE {}
+          SELECT af.id,af.folder_id,{tier} AS tier,{value} AS sort_value FROM {from} {join} WHERE {}
         )",
         conditions.join(" AND ")
     );
+    Ok((common, values))
+}
+
+fn sort_key(request: &SearchRequest) -> (&'static str, &'static str) {
     let text = matches!(request.order_by, SortOrder::Filename | SortOrder::Tags);
     let key = if text {
         "r.sort_value COLLATE NOCASE"
     } else {
         "r.sort_value"
     };
-    let direction = if request.descending && !relevance {
+    let direction = if request.descending && request.order_by != SortOrder::Relevance {
         "DESC"
     } else {
         "ASC"
     };
+    (key, direction)
+}
+
+struct IndexedRows<'a> {
+    ids: &'a [i64],
+    count: usize,
+    has_more: bool,
+}
+
+/// An indexed global slice keeps rows in canonical order, including matches
+/// without a folder. The next v2 cursor also works if the index is evicted.
+fn indexed_page(
+    provider: &SqliteProvider,
+    tx: &Connection,
+    request: &SearchRequest,
+    revision: u64,
+    rows: IndexedRows<'_>,
+    start: Instant,
+) -> Result<SearchPage> {
+    let results = hydrate_ranked_ids(tx, rows.ids)?;
+    Ok(SearchPage {
+        next_cursor: encode_committed_first_page_cursor(
+            provider,
+            request,
+            revision,
+            rows.ids.last().copied(),
+            rows.has_more,
+        )?,
+        total_count_exact: true,
+        total_count: rows.count as u64,
+        returned_count: results.len(),
+        results,
+        query: request.query.clone(),
+        execution_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+        cache_hit: true,
+    })
+}
+
+/// Cross from a native main/mixed/path cursor into the completed index without
+/// re-scoring FTS. A native cursor reports only its observed suffix on this call.
+pub(super) fn indexed_native_continuation(
+    provider: &SqliteProvider,
+    tx: &Connection,
+    request: &SearchRequest,
+    revision: u64,
+    cursor: &(String, u64),
+    start: Instant,
+) -> Result<Option<SearchPage>> {
+    let Some(index) = folder_index::membership(provider, request, revision) else {
+        return Ok(None);
+    };
+    let id = dir_search::continuation_id(&cursor.0)?;
+    let Ok(offset) = usize::try_from(cursor.1) else {
+        return Ok(None);
+    };
+    if offset == 0 || index.ids.get(offset - 1) != Some(&id) {
+        return Ok(None);
+    }
+    let end = offset.saturating_add(request.limit).min(index.ids.len());
+    let more = end < index.ids.len();
+    let mut page = indexed_page(
+        provider,
+        tx,
+        request,
+        revision,
+        IndexedRows {
+            ids: &index.ids[offset..end],
+            count: end - offset + usize::from(more),
+            has_more: more,
+        },
+        start,
+    )?;
+    page.total_count_exact = !more;
+    Ok(Some(page))
+}
+
+pub(crate) fn page(
+    provider: &SqliteProvider,
+    request: &SearchRequest,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<SearchPage> {
+    let start = Instant::now();
+    let before = provider.observe_search_revision()?;
+    let mut conn = provider.search_reader(cancel.clone())?;
+    let tx = conn.transaction().map_err(db_error)?;
+    tx.query_row("SELECT COUNT(*) FROM library_meta", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map_err(db_error)?;
+    let revision = provider.observe_search_revision()?;
+    if before != revision {
+        return Err(Error::Validation(
+            "CURSOR_STALE: library changed while opening search".into(),
+        ));
+    }
+    if let Some(index) = folder_index::membership(provider, request, revision) {
+        let identity = fingerprint(provider, request)?;
+        let cursor = filter_cursor(request, revision, &identity)?.map(|c| c.id);
+        if let Some(folder_id) = request.folder_id {
+            let (ids, total, more) =
+                index.page_ids(&tx, folder_id, request, cursor, cancel.as_deref())?;
+            return indexed_page(
+                provider,
+                &tx,
+                request,
+                revision,
+                IndexedRows {
+                    ids: &ids,
+                    count: total,
+                    has_more: more,
+                },
+                start,
+            );
+        }
+        let total = index.ids.len();
+        let mut offset = request.offset.min(total);
+        if let Some(id) = cursor
+            && (offset == 0 || index.ids[offset - 1] != id)
+        {
+            offset = index
+                .ids
+                .iter()
+                .position(|&item| item == id)
+                .map_or(total, |pos| pos + 1);
+        }
+        let end = offset.saturating_add(request.limit).min(total);
+        return indexed_page(
+            provider,
+            &tx,
+            request,
+            revision,
+            IndexedRows {
+                ids: &index.ids[offset..end],
+                count: total,
+                has_more: end < total,
+            },
+            start,
+        );
+    }
+    page_in_snapshot(provider, &tx, request, revision, start)
+}
+
+/// Execute the complete scoped page in the caller's pinned snapshot. This does
+/// not open another reader or admit uncommitted directory/ranking cache state.
+pub(crate) fn page_in_snapshot(
+    provider: &SqliteProvider,
+    tx: &Connection,
+    request: &SearchRequest,
+    revision: u64,
+    start: Instant,
+) -> Result<SearchPage> {
+    if tx.is_autocommit() {
+        return Err(Error::Database(
+            "Scoped search snapshot requires an active transaction".into(),
+        ));
+    }
+    let identity = fingerprint(provider, request)?;
+    let cursor = filter_cursor(request, revision, &identity)?;
+    let (common, mut values) = matching_sql(provider, tx, request, true, None)?;
+    let relevance = request.order_by == SortOrder::Relevance;
+    let (key, direction) = sort_key(request);
     let continuation = if let Some(cursor) = cursor {
         values.push(Value::Integer(cursor.id));
         let p = values.len();
@@ -332,7 +571,7 @@ pub(crate) fn page_in_snapshot(
     }));
     let offset = values.len();
     let projection = audio_projection(tx)?;
-    let page_key = if text {
+    let page_key = if matches!(request.order_by, SortOrder::Filename | SortOrder::Tags) {
         "h.page_sort_value COLLATE NOCASE"
     } else {
         "h.page_sort_value"
@@ -432,32 +671,5 @@ pub(crate) fn folders(
     request: &SearchRequest,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<Folder>> {
-    let mut reader = provider.search_reader(cancel)?;
-    let tx = reader.transaction().map_err(db_error)?;
-    let sql = search_sql(
-        &tx,
-        &provider.tokenizer,
-        request,
-        false,
-        provider.derived_tags.load(Ordering::Acquire),
-    )?;
-    let mut statement = tx.prepare(&format!(
-        "WITH direct AS (SELECT af.folder_id AS id,COUNT(*) AS n FROM {} WHERE {} GROUP BY af.folder_id),
-         totals AS (SELECT fc.ancestor_id AS id,SUM(d.n) AS n FROM direct d JOIN folder_closure fc ON fc.descendant_id=d.id GROUP BY fc.ancestor_id)
-         SELECT f.id,f.folder_path,f.folder_name,f.parent_id,t.n FROM folders f JOIN totals t ON t.id=f.id WHERE t.n>0 ORDER BY f.folder_path COLLATE NOCASE,f.id",
-        sql.from, sql.conditions.join(" AND ")
-    )).map_err(db_error)?;
-    statement
-        .query_map(params_from_iter(&sql.values), |r| {
-            Ok(Folder {
-                id: r.get(0)?,
-                path: r.get(1)?,
-                name: r.get(2)?,
-                parent_id: r.get(3)?,
-                file_count: unsigned(r, 4)?,
-            })
-        })
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(db_error)
+    folder_index::folders(provider, request, cancel)
 }

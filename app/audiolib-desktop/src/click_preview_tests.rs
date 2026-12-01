@@ -1,8 +1,8 @@
 // app/audiolib-desktop/src/click_preview_tests.rs
 //! Exercise both click-preview modes through the real Controller, event loop and muted output.
 use super::*;
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use slint::platform::{PointerEventButton, WindowEvent};
+use crate::ui_tests::{click_at, try_result_row_position};
+use i_slint_backend_testing::ElementHandle;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -139,6 +139,8 @@ fn child_real_pointer_preview_modes() {
             |_| {},
         )
         .unwrap();
+    // Audition from a prepared library; the index setup dialog owns clicks otherwise.
+    provider.rebuild_directory_search().unwrap();
     let records = provider.search(&SearchRequest::default()).unwrap().results;
     assert_eq!(records.len(), 1);
     let target = PathBuf::from(&records[0].file_path);
@@ -236,7 +238,7 @@ fn child_real_pointer_preview_modes() {
                             return Err("The first double-click must target an unselected row in off mode".into());
                         }
                         state.stage_started = Instant::now();
-                        let position = result_position(&ui)?;
+                        let position = try_result_row_position(&ui, WAV_NAME)?;
                         click_at(&ui, position);
                         state.first_release = Some(Instant::now());
                         state.first_position = Some(position);
@@ -267,7 +269,7 @@ fn child_real_pointer_preview_modes() {
                         if !ui.get_audition_play_on_single_click() {
                             return Err("Real checkbox click did not enable single-click preview".into());
                         }
-                        click_at(&ui, result_position(&ui)?);
+                        click_at(&ui, try_result_row_position(&ui, WAV_NAME)?);
                         state.phase = Phase::SinglePlaying;
                     }
                     Phase::SinglePlaying if playing => {
@@ -280,7 +282,7 @@ fn child_real_pointer_preview_modes() {
                         if ui.get_audition_play_on_single_click() {
                             return Err("Real checkbox click did not disable single-click preview".into());
                         }
-                        let position = result_position(&ui)?;
+                        let position = try_result_row_position(&ui, WAV_NAME)?;
                         state.first_model = Some(ui.get_rows());
                         state.refresh_row_id = Some(ui.get_rows().row_data(0).expect("Selected fixture row").id.to_string());
                         click_at(&ui, position);
@@ -376,17 +378,6 @@ fn owned_test_root(root: &Path) -> bool {
         })
 }
 
-fn result_position(ui: &AppWindow) -> Result<slint::LogicalPosition, String> {
-    let row = ElementHandle::find_by_accessible_label(ui, WAV_NAME)
-        .find(|element| element.accessible_role() == Some(AccessibleRole::ListItem))
-        .ok_or_else(|| "Missing real result row".to_owned())?;
-    let origin = row.absolute_position();
-    Ok(slint::LogicalPosition::new(
-        origin.x + 8.0,
-        origin.y + row.size().height / 2.0,
-    ))
-}
-
 fn click_checkbox(ui: &AppWindow) -> Result<(), String> {
     let checkbox = ElementHandle::find_by_accessible_label(ui, "Single-click play")
         .next()
@@ -398,19 +389,6 @@ fn click_checkbox(ui: &AppWindow) -> Result<(), String> {
         slint::LogicalPosition::new(origin.x + size.width / 2.0, origin.y + size.height / 2.0),
     );
     Ok(())
-}
-
-fn click_at(ui: &AppWindow, position: slint::LogicalPosition) {
-    ui.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    ui.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
-    ui.window().dispatch_event(WindowEvent::PointerReleased {
-        position,
-        button: PointerEventButton::Left,
-    });
 }
 
 fn write_silent_wav(path: &Path) {

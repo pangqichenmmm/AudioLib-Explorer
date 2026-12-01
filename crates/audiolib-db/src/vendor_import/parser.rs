@@ -289,6 +289,8 @@ pub(super) fn parse(
     let format = sniff_format(&head[..count]);
     if format == VendorFormat::Xlsx {
         super::resources::preflight(path, decoded_remaining)?;
+    } else if format == VendorFormat::Xls {
+        super::resources::preflight_xls(path, limits.max_file_bytes)?;
     }
     let mut result = VendorFileResult {
         name: source.into(),

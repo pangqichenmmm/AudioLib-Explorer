@@ -3002,6 +3002,22 @@ async fn equal_length_and_mtime_sources_get_distinct_waveforms_and_cache_entries
     );
 }
 
+#[test]
+fn waveform_decodes_the_opened_source_after_its_path_is_replaced() {
+    use audiolib_server::waveform::{WaveformParams, WaveformResponse, compute_file};
+    let f = fixture();
+    let opened = f.state.open_audio(audio_id(&f, "door.wav")).unwrap();
+    let original = audiolib_audio::probe(&opened.path).unwrap().frames;
+    fs::rename(&opened.path, opened.path.with_extension("old")).unwrap();
+    pcm_wav(&opened.path, 48000, 1, 16, 8, |_, _| 16000);
+    assert_ne!(original, 8);
+    let params = WaveformParams::parse(Some("64"), Some("0"), None, None).unwrap();
+    let bytes = compute_file(opened.file, &params, &false.into()).unwrap();
+    let response: WaveformResponse = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response.total_frames, original);
+    assert_eq!(response.waveform.peaks[0][0].max, 0.0);
+}
+
 #[tokio::test]
 async fn waveform_is_cached_validated_and_compressed() {
     let f = fixture();
@@ -3353,7 +3369,7 @@ async fn pcm_preview_decimates_with_exact_sizes_and_headers() {
     );
     let etag = header_str(&response, header::ETAG).to_string();
     assert!(
-        etag.starts_with('"') && etag.contains("-pcm2-48000-16-2"),
+        etag.starts_with('"') && etag.contains("-pcm3-48000-16-2"),
         "{etag}"
     );
     let body = bytes(response).await;

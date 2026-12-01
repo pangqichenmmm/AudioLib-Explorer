@@ -16,11 +16,7 @@ fn cover_only_mode_shows_library_name_when_cover_is_missing() {
         ui.set_album_show_name(false);
         ui.set_album_show_count(false);
         settle();
-        let name_id = if modern {
-            "AppWindow::studio-album-cover-name"
-        } else {
-            "AppWindow::album-cover-name"
-        };
+        let name_id = "LibraryListRow::library-name";
         let fallback = ElementHandle::find_by_element_id(&ui, name_id)
             .next()
             .expect("missing cover displays its library name");
@@ -90,86 +86,249 @@ fn library_display_menu_toggles_fields_without_moving_the_library_view() {
 }
 
 #[test]
-fn library_card_stacks_cover_name_and_count_in_both_styles() {
-    i_slint_backend_testing::init_no_event_loop();
+fn library_row_keeps_the_thumbnail_name_and_count_on_one_line() {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
     for modern in [false, true] {
-        let ui = window(true, 1440.0, 900.0, 1.0);
-        ui.global::<crate::Theme>().set_modern_style(modern);
-        assert!(ui.get_album_show_cover());
-        assert!(ui.get_album_show_name());
-        assert!(ui.get_album_show_count());
-        let row_id = if modern {
-            "AppWindow::studio-album-row"
+        let ui = window(true, 1080.0, 700.0, 1.0);
+        let theme = if modern {
+            audiolib_core::config::STUDIO_THEME
         } else {
-            "AppWindow::album-row"
+            audiolib_core::config::DEFAULT_THEME
         };
-        let cover_id = if modern {
-            "AppWindow::studio-album-cover"
-        } else {
-            "AppWindow::album-cover"
-        };
-        let name_id = if modern {
-            "AppWindow::studio-album-card-name"
-        } else {
-            "AppWindow::album-card-name"
-        };
-        let count_id = if modern {
-            "AppWindow::studio-album-card-count"
-        } else {
-            "AppWindow::album-card-count"
-        };
-        settle();
-        assert!(
-            ElementHandle::find_by_element_id(&ui, name_id)
-                .next()
-                .is_some(),
-            "the name must be visible in the default library pane"
-        );
-        assert!(
-            ElementHandle::find_by_element_id(&ui, count_id)
-                .next()
-                .is_some(),
-            "the count must be visible in the default library pane"
-        );
+        crate::theme::apply_theme(&ui, theme);
+        let mut albums = vec![ui.get_albums().row_data(0).unwrap()];
+        for (id, name, count) in [
+            ("72", "Concert Audiences", "4691"),
+            ("73", "Metal Construction Kit", "4896"),
+        ] {
+            albums.push(AlbumRow {
+                id: id.into(),
+                name: name.into(),
+                count: count.into(),
+                ..Default::default()
+            });
+        }
+        let cover = image::RgbaImage::from_fn(48, 48, |x, y| {
+            if x + y > 52 {
+                image::Rgba([84, 117, 116, 255])
+            } else {
+                image::Rgba([44, 60, 64, 255])
+            }
+        });
+        albums[0].cover = slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
+            cover.as_raw(),
+            48,
+            48,
+        ));
+        ui.set_albums(ModelRc::new(VecModel::from(albums)));
         ui.set_folders_section_expanded(false);
         settle();
-        let regular = ElementHandle::find_by_element_id(&ui, row_id)
-            .next()
-            .expect("library row")
-            .size()
-            .height;
-        let cover = ElementHandle::find_by_element_id(&ui, cover_id)
-            .next()
-            .expect("large library cover");
-        let name = ElementHandle::find_by_element_id(&ui, name_id)
-            .next()
-            .expect("library name below cover");
-        let count = ElementHandle::find_by_element_id(&ui, count_id)
-            .next()
-            .expect("match count below name");
-        assert!(cover.size().width >= 100.0);
-        assert!(name.absolute_position().y >= cover.absolute_position().y + cover.size().height);
-        assert!(count.absolute_position().y >= name.absolute_position().y + name.size().height);
-        ui.set_album_show_name(false);
-        ui.set_album_show_count(false);
-        settle();
-        let cover_only = ElementHandle::find_by_element_id(&ui, row_id)
-            .next()
-            .expect("library row after changing display fields")
-            .size()
-            .height;
-        assert!(cover_only >= 100.0 && cover_only < regular);
+        let item = |id| ElementHandle::find_by_element_id(&ui, id).next().unwrap();
+        let cover = item("LibraryListRow::thumbnail");
+        let name = item("LibraryListRow::library-name");
+        let count = item("LibraryListRow::match-count");
+        assert!(cover.size().width <= 32.0);
+        assert_eq!(item("LibraryListRow::cover-image").size(), cover.size());
+        assert!(cover.absolute_position().x + cover.size().width <= name.absolute_position().x);
         assert!(
-            ElementHandle::find_by_element_id(&ui, name_id)
+            name.absolute_position().x + name.size().width <= count.absolute_position().x + 1.0
+        );
+        near(midpoint(&cover).y, midpoint(&name).y);
+        near(midpoint(&name).y, midpoint(&count).y);
+        assert_eq!(count.accessible_label().as_deref(), Some("120"));
+        save_sidebar_snapshot(
+            &ui,
+            if modern {
+                "list-studio.png"
+            } else {
+                "list-classic.png"
+            },
+        );
+        let left = cover.absolute_position().x;
+        ui.set_album_show_cover(false);
+        settle();
+        near(
+            item("LibraryListRow::library-name").absolute_position().x,
+            left,
+        );
+        ui.set_album_show_name(false);
+        settle();
+        assert!(
+            ElementHandle::find_by_element_id(&ui, "LibraryListRow::library-name")
                 .next()
                 .is_none()
         );
-        assert!(
-            ElementHandle::find_by_element_id(&ui, count_id)
-                .next()
-                .is_none()
+        assert_eq!(
+            item("LibraryListRow::match-count")
+                .accessible_label()
+                .as_deref(),
+            Some("120")
         );
         ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn selected_library_row_stays_clear_of_the_hovered_scrollbar() {
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    for (theme, list_id, layout) in [
+        (
+            audiolib_core::config::DEFAULT_THEME,
+            "AppWindow::album-list",
+            "classic",
+        ),
+        (
+            audiolib_core::config::STUDIO_THEME,
+            "AppWindow::studio-album-list",
+            "studio",
+        ),
+    ] {
+        for scale in [1.0, 1.5] {
+            let ui = window(true, 1080.0 * scale, 700.0 * scale, scale);
+            crate::theme::apply_theme(&ui, theme);
+            ui.set_folders_section_expanded(false);
+            ui.set_albums(ModelRc::new(VecModel::from(
+                (0..48)
+                    .map(|index| AlbumRow {
+                        id: index.to_string().into(),
+                        name: format!("Fixture library {index}").into(),
+                        count: "120".into(),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+            let weak = ui.as_weak();
+            ui.on_album_selected(move |id| weak.unwrap().set_album_filter_id(id));
+            settle();
+
+            let list = ElementHandle::find_by_element_id(&ui, list_id)
+                .next()
+                .expect("library list");
+            let track = list
+                .query_descendants()
+                .match_id("ScrollView::vertical-bar")
+                .find_first()
+                .expect("overflowing library list scrollbar");
+            let selected_label = "Fixture library 1 (120)";
+            let selected = labelled(&ui, selected_label);
+            click(&ui, &selected);
+            assert_eq!(ui.get_album_filter_id().as_str(), "1");
+
+            let position = slint::LogicalPosition::new(midpoint(&track).x, midpoint(&selected).y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+            near(selected.absolute_position().x, list.absolute_position().x);
+            assert!(
+                selected.absolute_position().x + selected.size().width
+                    < track.absolute_position().x,
+                "{layout} at {scale}×: selected row overlaps the hovered scrollbar"
+            );
+            save_sidebar_snapshot(&ui, &format!("library-scrollbar-{layout}-x{scale}.png"));
+
+            let before = selected.absolute_position().y;
+            pointer(&ui, position, true);
+            move_vertical(&ui, position, 20.0 * scale);
+            pointer(&ui, offset(position, 20.0 * scale), false);
+            let after = ElementHandle::find_by_accessible_label(&ui, selected_label).next();
+            assert!(
+                after.is_none_or(|row| row.absolute_position().y < before),
+                "{layout} at {scale}×: scrollbar drag"
+            );
+            assert_eq!(ui.get_album_filter_id().as_str(), "1");
+            ui.hide().unwrap();
+        }
+    }
+}
+
+#[test]
+fn selected_folder_row_stays_clear_of_the_hovered_scrollbar() {
+    use audiolib_core::config::{DEFAULT_2_THEME, STUDIO_THEME};
+
+    slint::platform::set_platform(Box::new(TestingBackend::new(TestingBackendOptions {
+        mock_time: true,
+        threading: false,
+        renderer_name: Some("software".into()),
+    })))
+    .unwrap();
+    for (theme, list_id) in [
+        (DEFAULT_2_THEME, "AppWindow::folder-list"),
+        (STUDIO_THEME, "AppWindow::studio-folder-list"),
+    ] {
+        for scale in [1.0, 2.0] {
+            let ui = window(true, 1080.0 * scale, 700.0 * scale, scale);
+            crate::theme::apply_theme(&ui, theme);
+            ui.set_libraries_section_expanded(false);
+            ui.set_folders(ModelRc::new(VecModel::from(
+                (0..48)
+                    .map(|index| {
+                        let name = if index == 1 {
+                            "1_Pro Sound Effect".to_owned()
+                        } else {
+                            format!("Fixture folder {index}")
+                        };
+                        FolderRow {
+                            path: format!("C:/Fixture/{name}").into(),
+                            name: name.into(),
+                            count: if index == 1 { "2513" } else { "120" }.into(),
+                            has_children: index == 1,
+                            ..Default::default()
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )));
+            let weak = ui.as_weak();
+            ui.on_folder_requested(move |index| weak.unwrap().set_selected_folder(index));
+            // The Studio layout restores its scroll position across two timer turns.
+            for _ in 0..3 {
+                i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(20));
+            }
+
+            click(&ui, &labelled(&ui, "2513"));
+            assert_eq!(ui.get_selected_folder(), 1);
+            let selected = labelled(&ui, "文件夹：1_Pro Sound Effect");
+            let list = ElementHandle::find_by_element_id(&ui, list_id)
+                .next()
+                .expect("folder list");
+            let track = list
+                .query_descendants()
+                .match_id("ScrollView::vertical-bar")
+                .find_first()
+                .expect("overflowing folder list scrollbar");
+            let position = slint::LogicalPosition::new(midpoint(&track).x, midpoint(&selected).y);
+            ui.window()
+                .dispatch_event(WindowEvent::PointerMoved { position });
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+
+            near(selected.absolute_position().x, list.absolute_position().x);
+            assert!(
+                selected.absolute_position().x + selected.size().width
+                    < track.absolute_position().x,
+                "{theme} at {scale}×: selected folder overlaps the hovered scrollbar"
+            );
+            save_sidebar_snapshot(&ui, &format!("folder-scrollbar-{theme}-x{scale}.png"));
+
+            let before = ui.get_task_folder_scroll_y();
+            pointer(&ui, position, true);
+            move_vertical(&ui, position, 20.0 * scale);
+            pointer(&ui, offset(position, 20.0 * scale), false);
+            assert!(
+                ui.get_task_folder_scroll_y() < before,
+                "{theme} at {scale}×: scrollbar drag must scroll the folder list"
+            );
+            assert_eq!(ui.get_selected_folder(), 1);
+            ui.hide().unwrap();
+        }
     }
 }
 

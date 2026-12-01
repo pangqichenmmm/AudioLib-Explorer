@@ -109,8 +109,8 @@ fn container_bounds(
     Ok((end, data_size))
 }
 
-/// Playback layout only: stops at the `data` chunk once `fmt ` is known, so a network
-/// source never fetches the file's tail (trailing metadata chunks) to start playing.
+/// Playback layout skips trailing Metadata once the format, audio extent and required
+/// compressed frame count are known. PCM needs no trailing frame count.
 pub(crate) fn read_info(path: &Path) -> Result<WavInfo> {
     read_info_impl(path, false, false)
 }
@@ -244,7 +244,9 @@ pub(crate) fn read_info_reader(
         let within_budget = !metadata_chunk
             || (include_metadata
                 && size <= chunk_limit
-                && metadata_bytes + size <= MAX_METADATA_BYTES);
+                && metadata_bytes
+                    .checked_add(size)
+                    .is_some_and(|total| total <= MAX_METADATA_BYTES));
         if metadata_chunk && within_budget {
             metadata_bytes += size;
         }
@@ -347,7 +349,11 @@ pub(crate) fn read_info_reader(
             _ => {}
         }
         position = next;
-        if !include_metadata && data_offset != 0 && block_align != 0 {
+        if !include_metadata
+            && data_offset != 0
+            && block_align != 0
+            && (matches!(format_tag, 1 | 3) || fact_frames.is_some())
+        {
             // Playback needs nothing after the audio; Metadata (`probe`) walks on.
             break;
         }

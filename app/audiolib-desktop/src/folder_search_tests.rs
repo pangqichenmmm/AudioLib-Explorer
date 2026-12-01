@@ -224,6 +224,8 @@ fn child_search_navigation() {
     let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
     let ui = AppWindow::new().unwrap();
     let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
+    provider.rebuild_directory_search().unwrap();
+    config.search_scope = "all".into();
     // The navigation checks below assert English status messages.
     config.language = "en".into();
     let controller = Controller::new(
@@ -367,7 +369,10 @@ fn child_search_navigation() {
                 2 if expected(&[("sounds", "3"), ("gore", "3")])
                     && ui.get_rows().row_count() == 0 =>
                 {
-                    if !ui.get_selected_folder_path().ends_with("wind")
+                    let selected_id = ui.get_selected_folder_id().parse::<i64>().ok();
+                    if selected_id.is_none()
+                        || selected_id != c.request.lock().unwrap().folder_id
+                        || !ui.get_selected_folder_path().ends_with("wind")
                         || ui.get_selected_folder() != -1
                     {
                         *errors.borrow_mut() =
@@ -531,12 +536,14 @@ fn directory_cache_key_tracks_filters_and_refresh_but_not_navigation() {
         query: "metal".into(),
         ..Default::default()
     };
-    let cache = FolderFacets {
+    let mut cache = FolderFacets {
         provider: Arc::downgrade(&provider),
         revision: 7,
         database_revision: Some(10),
         query: request.query.clone(),
+        scope: request.scope,
         filters: request.filters.clone(),
+        sort: (request.order_by, request.descending),
         folders: Arc::new(Vec::new()),
     };
     assert!(!cache.matches(&request, 7, None, &provider));
@@ -551,6 +558,12 @@ fn directory_cache_key_tracks_filters_and_refresh_but_not_navigation() {
     request.filters.favorites_only = true;
     assert!(!cache.matches(&request, 7, Some(10), &provider));
     request.filters.favorites_only = false;
+    request.scope = SearchScope::Path;
+    assert!(!cache.matches(&request, 7, Some(10), &provider));
+    cache.scope = request.scope;
+    assert!(!cache.matches(&request, 7, Some(10), &provider));
+    request.order_by = cache.sort.0;
+    assert!(cache.matches(&request, 7, Some(10), &provider));
     request.query = "wind".into();
     assert!(!cache.matches(&request, 7, Some(10), &provider));
     drop(provider);
@@ -604,6 +617,7 @@ fn pending_publication(controller: &Controller, ui: &AppWindow) -> u64 {
         pending_folders: None,
         expected_folders: None,
         model_published: false,
+        provisional_page_ms: None,
         retained_status: None,
         result_window: false,
         viewport_anchor: None,
@@ -621,6 +635,15 @@ fn child_facet_publication() {
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     std::fs::create_dir_all(&root).unwrap();
     let provider = Arc::new(SqliteProvider::open(&root.join("library.db")).unwrap());
+    // More than one page, all unassigned: summing directory counts would
+    // incorrectly report zero once the background worker is finished.
+    {
+        let conn = rusqlite::Connection::open(root.join("library.db")).unwrap();
+        audiolib_db::register_library_functions(&conn).unwrap();
+        conn.execute_batch("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<205)
+            INSERT INTO audio_files(id,file_path,filename) SELECT i,'/tiered/'||i||'.wav','tieredneedle.wav' FROM n").unwrap();
+    }
+    provider.rebuild_directory_search().unwrap();
     let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
     let ui = AppWindow::new().unwrap();
     let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
@@ -684,6 +707,7 @@ fn child_facet_publication() {
     let previous_tree = Rc::new(RefCell::new(
         controller.tree.lock().unwrap().visible.clone(),
     ));
+    let previous_known = Rc::new(RefCell::new(controller.tree.lock().unwrap().known.clone()));
     let range_generation = Rc::new(Cell::new(0));
     let range_folders = Rc::new(RefCell::new(None::<Arc<Vec<Folder>>>));
     let failure = Rc::new(RefCell::new(None::<String>));
@@ -739,14 +763,32 @@ fn child_facet_publication() {
                     );
                     ui.set_status("Preserve subsequent error".into());
                     *previous.borrow_mut() = ui.get_folders();
-                    *previous_tree.borrow_mut() = c.tree.lock().unwrap().visible.clone();
+                    {
+                        let mut tree = c.tree.lock().unwrap();
+                        *previous_tree.borrow_mut() = tree.visible.clone();
+                        *previous_known.borrow_mut() = tree.known.clone();
+                        // The next query can supply equivalent facets in a new Arc.
+                        tree.matches = Arc::new(tree.matches.as_ref().clone());
+                    }
                     c.reload_tree();
                     next.set(2);
                 }
-                2 if !Arc::ptr_eq(&c.tree.lock().unwrap().visible, &previous_tree.borrow()) => {
+                2 if !Arc::ptr_eq(&c.tree.lock().unwrap().known, &previous_known.borrow()) => {
                     // The worker has published, but identical rows deliberately
                     // retain their pointer targets for directory double-clicks.
                     assert_eq!(ui.get_folders(), *previous.borrow());
+                    let model = ui.get_folders();
+                    let model = model.as_any().downcast_ref::<FolderTreeModel>().unwrap();
+                    let tree = c.tree.lock().unwrap();
+                    assert!(Arc::ptr_eq(&tree.visible, &previous_tree.borrow()));
+                    assert!(Arc::ptr_eq(&model.visible, &tree.visible));
+                    assert!(
+                        model
+                            .matches
+                            .borrow()
+                            .ptr_eq(&Arc::downgrade(&tree.matches))
+                    );
+                    drop(tree);
                     assert_eq!(ui.get_status(), "Preserve subsequent error");
                     // A user can request more rows after the page publishes but
                     // before its already-computed directory model reaches the UI.
@@ -808,8 +850,19 @@ fn child_facet_publication() {
                             range_folders.borrow().as_ref().unwrap(),
                         ));
                     }
-                    ui.set_status("Preserve subsequent error".into());
+                    ui.set_query("tieredneedle".into());
+                    c.request_search(&ui, true, true);
                     next.set(5);
+                }
+                5 if !ui.get_searching()
+                    && !ui.get_folder_counts_pending()
+                    && ui.get_result_summary().starts_with("1–200 of 205 sounds") =>
+                {
+                    assert_eq!(ui.get_rows().row_count(), 200);
+                    assert!(ui.get_can_next());
+                    assert_eq!(ui.get_page_label(), "1/2");
+                    ui.set_status("Preserve subsequent error".into());
+                    next.set(6);
                     slint::quit_event_loop().unwrap();
                 }
                 _ => {}
@@ -832,7 +885,7 @@ fn child_facet_publication() {
     controller.shutdown();
     ui.hide().unwrap();
     assert!(failure.borrow().is_none(), "{:?}", failure.borrow());
-    assert_eq!(stage.get(), 5);
+    assert_eq!(stage.get(), 6);
 }
 
 /// Fresh process/provider per sample; measures publication on Slint's testing backend,
@@ -918,6 +971,8 @@ fn child_million_record_gui_navigation_sample() {
         PathBuf::from(std::env::var_os("AUDIOLIB_GUI_BENCHMARK_ROOT").expect("owned preferences"));
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     let sample = std::env::var("AUDIOLIB_GUI_BENCHMARK_SAMPLE").unwrap();
+    let keyword = std::env::var("AUDIOLIB_GUI_BENCHMARK_QUERY").unwrap_or_else(|_| "metal".into());
+    let typed_keyword = keyword.clone();
     let first_filter = std::env::var_os("AUDIOLIB_GUI_BENCHMARK_FILTER")
         .map(|value| {
             value
@@ -959,6 +1014,11 @@ fn child_million_record_gui_navigation_sample() {
     let ui = AppWindow::new().unwrap();
     let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
     config.language = "en".into();
+    if let Ok(scope) = std::env::var("AUDIOLIB_GUI_BENCHMARK_SCOPE") {
+        assert_eq!(search_scope_from_pref(&scope).as_str(), scope);
+        config.search_scope = scope;
+    }
+    let scope = search_scope_from_pref(&config.search_scope);
     let began = Instant::now();
     let controller = Controller::new(
         &ui,
@@ -1020,7 +1080,7 @@ fn child_million_record_gui_navigation_sample() {
                     startup.set(Some(began.elapsed().as_secs_f64() * 1000.0));
                     *before_query.borrow_mut() = ui.get_folders();
                     *before_page_query.borrow_mut() = ui.get_rows();
-                    ui.set_query("metal".into());
+                    ui.set_query(typed_keyword.as_str().into());
                     ui.set_sample_filter(sample_filter);
                     ui.set_bit_filter(bit_filter);
                     since.set(Instant::now());
@@ -1071,7 +1131,8 @@ fn child_million_record_gui_navigation_sample() {
                         .first()
                         .map(|(folder, _, _)| folder.id)
                     else {
-                        *errors.borrow_mut() = Some("metal published an empty folder model".into());
+                        *errors.borrow_mut() =
+                            Some("first keyword published an empty folder model".into());
                         slint::quit_event_loop().unwrap();
                         return;
                     };
@@ -1110,7 +1171,7 @@ fn child_million_record_gui_navigation_sample() {
                     *previous.borrow_mut() = ui.get_folders();
                     since.set(Instant::now());
                     if step == 21 {
-                        ui.set_query("metal".into());
+                        ui.set_query(typed_keyword.as_str().into());
                         ui.invoke_search_requested(true);
                         *old_cancel.borrow_mut() = Some(c.search_cancel.lock().unwrap().clone());
                     } else {
@@ -1171,13 +1232,21 @@ fn child_million_record_gui_navigation_sample() {
     let stats = oracle.stats().unwrap();
     let records = stats.audio_files.checked_add(stats.missing_files).unwrap();
     let request = SearchRequest {
-        query: "metal".into(),
+        query: keyword.clone(),
+        scope,
         limit: PAGE_SIZE,
         filters: first_filters,
         ..Default::default()
     };
     let expected_page = oracle.search(&request).unwrap();
     let expected = oracle.search_folders(&request).unwrap();
+    let revision = oracle.search_revision().unwrap().unwrap();
+    let exact_total = oracle
+        .completed_search_total(&request, revision)
+        .unwrap_or_else(|| {
+            assert!(expected_page.total_count_exact);
+            expected_page.total_count
+        });
     let expected_root_rows = expected
         .iter()
         .filter(|folder| folder.parent_id.is_none())
@@ -1193,6 +1262,8 @@ fn child_million_record_gui_navigation_sample() {
     samples.sort_by(f64::total_cmp);
     let report = serde_json::json!({
         "sample": sample,
+        "query": keyword,
+        "scope": scope,
         "first_filter": first_filter,
         "records": records,
         "present_records": stats.audio_files,
@@ -1215,7 +1286,7 @@ fn child_million_record_gui_navigation_sample() {
     );
     assert!(
         !expected_root_rows.is_empty(),
-        "metal must match the fixture"
+        "first keyword must match the fixture"
     );
     let actual = first_publication.borrow();
     let actual = actual.as_ref().expect("first page and folder publication");
@@ -1228,14 +1299,14 @@ fn child_million_record_gui_navigation_sample() {
             .collect::<Vec<_>>(),
         "Published page IDs must match the independent oracle"
     );
-    let shown = if expected_page.total_count == 0 {
+    let shown = if exact_total == 0 {
         "0".into()
     } else {
         format!("1–{}", expected_page.returned_count)
     };
     assert_eq!(
         actual.summary.split_once(" · ").unwrap().0,
-        format!("{shown} of {} sounds", expected_page.total_count),
+        format!("{shown} of {exact_total} sounds"),
         "Published summary must report the exact page range and total count"
     );
     assert_eq!(

@@ -25,7 +25,6 @@ $imageTag = "audiolib-server:$fullVersion-linux-$arch"
 $nonce = [guid]::NewGuid().ToString('N')
 $label = "io.audiolib.validation=$nonce"
 $testRoot = Join-Path $taskRoot ('.rust-validation/server-docker-validation/' + $nonce)
-$containers = [Collections.Generic.List[string]]::new(); $volumes = [Collections.Generic.List[string]]::new()
 $checks = [Collections.Generic.List[string]]::new()
 $http = $null; $handler = $null; $tokenFile = $null; $failure = $null; $cleanupErrors = [Collections.Generic.List[string]]::new()
 $success = $false; $runtimeStarted = $false; $archiveHash = $null; $report = $null; $daemon = $null
@@ -41,6 +40,7 @@ function Assert-Unlinked([string]$Path) {
 }
 function Get-Hash([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
 function Invoke-Docker([string[]]$Arguments, [switch]$AllowFailure) {
+    $PSNativeCommandUseErrorActionPreference = $false
     $output = @(& $DockerCommand @Arguments 2>&1); $code = $LASTEXITCODE
     if ($code -ne 0 -and !$AllowFailure) { throw "Owned Docker operation failed ($($Arguments[0]))." }
     return [pscustomobject]@{ ExitCode=$code; Text=($output -join "`n") }
@@ -52,24 +52,27 @@ function Assert-OwnedContainer([string]$Id) {
 function New-Volume([string]$Suffix) {
     $name = "audiolib-validation-$nonce-$Suffix"
     $null = Invoke-Docker @('volume','create','--label',$label,$name)
-    $volumes.Add($name); return $name
+    if ((Invoke-Docker @('volume','inspect','--format','{{index .Labels "io.audiolib.validation"}}',$name)).Text -cne $nonce) { throw 'Refusing an unowned Docker volume.' }
+    return $name
 }
-function Start-Container([string]$Suffix, [string]$Volume, [switch]$SeedOnly) {
-    $name = "audiolib-validation-$nonce-$Suffix"
-    $arguments = @('container','create','--name',$name,'--label',$label,'--platform',$Platform,
-        '--read-only','--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev',
-        '--mount',"type=volume,src=$Volume,dst=/data")
-    if ($SeedOnly) {
-        $arguments += @('--user','0:0','--network','none','--mount',"type=bind,src=$fixtureCopy,dst=/fixture,readonly",'--entrypoint','/bin/sh',
-            $report.image_id,'-ec','cp /fixture/data/library.db /data/library.db; chown 10001:10001 /data /data/library.db; chmod 755 /data; chmod 644 /data/library.db')
-    } else {
-        $arguments += @('--user','10001:10001','--env-file',$tokenFile,'--publish','127.0.0.1::8790',
-            '--health-interval','1s','--health-start-period','1s','--health-retries','2',
-            '--mount',"type=bind,src=$musicCopy,dst=/music,readonly",$report.image_id)
+function Invoke-OneShotContainer([string]$Suffix, [string[]]$Arguments) {
+    $run = @('run','--rm','--name',"audiolib-validation-$nonce-$Suffix",'--label',$label,'--platform',$Platform)
+    $result = Invoke-Docker ($run + $Arguments) -AllowFailure
+    if ($result.ExitCode -ne 0) {
+        $result.Text | Set-Content -LiteralPath (Join-Path $testRoot "$Suffix.private.log") -Encoding utf8NoBOM
+        throw "Owned Docker $Suffix container failed (exit $($result.ExitCode))."
     }
+    return $result.Text
+}
+function Start-Container([string]$Suffix, [string]$Volume) {
+    $arguments = @('container','create','--name',"audiolib-validation-$nonce-$Suffix",'--label',$label,'--platform',$Platform,
+        '--read-only','--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev',
+        '--mount',"type=volume,src=$Volume,dst=/data",'--user','10001:10001','--env-file',$tokenFile,'--publish','127.0.0.1::8790',
+        '--health-interval','1s','--health-start-period','1s','--health-retries','2',
+        '--mount',"type=bind,src=$musicCopy,dst=/music,readonly",$report.image_id)
     $id = (Invoke-Docker $arguments).Text.Trim()
     if ($id -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected owned container ID.' }
-    $containers.Add($id); Assert-OwnedContainer $id
+    Assert-OwnedContainer $id
     $null = Invoke-Docker @('container','start',$id)
     return $id
 }
@@ -112,6 +115,48 @@ function Stop-Gracefully([string]$Id) {
     Assert-OwnedContainer $Id
     $null = Invoke-Docker @('container','stop','--time','30',$Id)
     if ((Inspect-Container $Id '{{.State.Running}}|{{.State.ExitCode}}|{{.State.OOMKilled}}') -cne 'false|0|false') { throw 'Owned Docker server did not exit cleanly through SIGTERM.' }
+}
+function Get-OwnedResources([string]$Type) {
+    $list = if ($Type -ceq 'container') {
+        Invoke-Docker @('container','ls','--all','--no-trunc','--filter',"label=$label",'--format','{{.ID}}')
+    } else {
+        Invoke-Docker @('volume','ls','--filter',"label=$label",'--format','{{.Name}}')
+    }
+    return ($list.Text -split '\r?\n' | Where-Object { $_ })
+}
+function Remove-ValidationContainers {
+    # The daemon can create a resource even when the client never receives its ID.
+    foreach ($id in (Get-OwnedResources 'container')) {
+        try {
+            if ($id -cnotmatch '^[0-9a-f]{64}$') { throw 'Unexpected cleanup container ID.' }
+            $container = Invoke-Docker @('container','inspect','--format','{{index .Config.Labels "io.audiolib.validation"}}|{{.State.Running}}',$id) -AllowFailure
+            if ($container.ExitCode -ne 0) { continue }
+            $owner, $running = $container.Text.Split('|')
+            if ($owner -cne $nonce -or $running -cnotin @('true','false')) { throw 'Refusing an unowned Docker container.' }
+            if (!$success) {
+                try {
+                    $logs = Invoke-Docker @('container','logs','--tail','200',$id) -AllowFailure
+                    $logs.Text | Set-Content -LiteralPath (Join-Path $testRoot ($id.Substring(0,12) + '.private.log')) -Encoding utf8NoBOM
+                } catch { $cleanupErrors.Add('Could not save an owned container diagnostic log.') }
+            }
+            if ($running -ceq 'true') { $null = Invoke-Docker @('container','stop','--time','30',$id) -AllowFailure }
+            $remove = Invoke-Docker @('container','rm',$id) -AllowFailure
+            if ($remove.ExitCode -ne 0) { $null = Invoke-Docker @('container','rm','--force',$id) -AllowFailure }
+        } catch { $cleanupErrors.Add('Could not confirm ownership or remove a validation container.') }
+    }
+    if (@(Get-OwnedResources 'container').Count) { throw 'Owned validation containers remain.' }
+}
+function Remove-ValidationVolumes {
+    foreach ($name in (Get-OwnedResources 'volume')) {
+        try {
+            if ($name -cnotmatch "^audiolib-validation-$nonce-(data|missing)$") { throw 'Unexpected cleanup volume name.' }
+            $owner = Invoke-Docker @('volume','inspect','--format','{{index .Labels "io.audiolib.validation"}}',$name) -AllowFailure
+            if ($owner.ExitCode -ne 0) { continue }
+            if ($owner.Text -cne $nonce) { throw 'Refusing an unowned Docker volume.' }
+            $null = Invoke-Docker @('volume','rm',$name) -AllowFailure
+        } catch { $cleanupErrors.Add('Could not confirm ownership or remove a validation volume.') }
+    }
+    if (@(Get-OwnedResources 'volume').Count) { throw 'Owned validation volumes remain.' }
 }
 function Assert-DockerSaveArchive([string]$Path, [string]$ExpectedImageId, [string]$ExpectedTag, [switch]$Uncompressed) {
     # Accept the classic docker-save format only. Containerd prefers OCI index.json
@@ -207,21 +252,22 @@ try {
     # native package and proves the migrator cannot activate test-only hooks.
     # It has no library mount, network, credentials or writable image root.
     $probeScript='set -eu; test -x /opt/audiolibserver/audiolib-migrate; sha256sum /opt/audiolibserver/audiolib-server /opt/audiolibserver/audiolib-migrate; set +e; reply=$(/opt/audiolibserver/audiolib-migrate status --db /tmp/never.db --sql-trace /tmp/never.sql 2>&1); code=$?; set -e; test "$code" -ne 0; printf "%s" "$reply" | grep -q "fault injection requires test-hooks"; test ! -e /tmp/never.db; test ! -e /tmp/never.sql'
-    $probe=(Invoke-Docker @('container','create','--name',('audiolib-validation-'+$nonce+'-binaries'),'--label',$label,'--platform',$Platform,'--read-only','--network','none','--security-opt','no-new-privileges','--user','10001:10001','--tmpfs','/tmp:rw,nosuid,nodev','--entrypoint','/bin/sh',$report.image_id,'-ec',$probeScript)).Text.Trim()
-    if($probe -cnotmatch '^[0-9a-f]{64}$'){throw 'Unexpected owned binary-probe container ID.'}
-    $containers.Add($probe);Assert-OwnedContainer $probe
-    $null=Invoke-Docker @('container','start',$probe)
-    $runtimeStarted=$true
-    if((Invoke-Docker @('container','wait',$probe)).Text.Trim() -cne '0'){throw 'Image migration executable or production feature guard failed.'}
-    $probeLines=@((Invoke-Docker @('container','logs',$probe)).Text -split "`n"|Where-Object {$_})
-    if($probeLines.Count -ne 2 -or $probeLines[0].Trim() -cne ($report.binary_sha256+'  /opt/audiolibserver/audiolib-server') -or $probeLines[1].Trim() -cne ($report.migrator_sha256+'  /opt/audiolibserver/audiolib-migrate')){throw 'Loaded image executable SHA256 differs from its accepted native package.'}
+    $runtimeStarted = $true
+    $probe = Invoke-OneShotContainer 'binaries' @('--read-only','--network','none','--security-opt','no-new-privileges','--user','10001:10001',
+        '--tmpfs','/tmp:rw,nosuid,nodev','--tmpfs','/data:rw,nosuid,nodev','--entrypoint','/bin/sh',$report.image_id,'-ec',$probeScript)
+    $probeLines = @($probe -split "`n" | Where-Object { $_ })
+    if ($probeLines.Count -ne 2 -or $probeLines[0].Trim() -cne ($report.binary_sha256+'  /opt/audiolibserver/audiolib-server') -or
+        $probeLines[1].Trim() -cne ($report.migrator_sha256+'  /opt/audiolibserver/audiolib-migrate')) {
+        $probe | Set-Content -LiteralPath (Join-Path $testRoot 'binaries.private.log') -Encoding utf8NoBOM
+        throw 'Loaded image executable SHA256 differs from its accepted native package.'
+    }
     $checks.Add('server and migrator native SHA256; production migrator rejects test-hooks without creating a database')
     $volume = New-Volume 'data'
-    $seed = Start-Container 'seed' $volume -SeedOnly
-    $seedExit = (Invoke-Docker @('container','wait',$seed)).Text.Trim()
-    if ($seedExit -cne '0') { throw 'Owned fixture data-volume seeding failed.' }
+    $null = Invoke-OneShotContainer 'seed' @('--read-only','--security-opt','no-new-privileges','--tmpfs','/tmp:rw,nosuid,nodev',
+        '--mount',"type=volume,src=$volume,dst=/data",'--user','0:0','--network','none',
+        '--mount',"type=bind,src=$fixtureCopy,dst=/fixture,readonly",'--entrypoint','/bin/sh',
+        $report.image_id,'-ec','cp /fixture/data/library.db /data/library.db; chown 10001:10001 /data /data/library.db; chmod 755 /data; chmod 644 /data/library.db')
     $server = Start-Container 'server' $volume
-    $runtimeStarted = $true
     $baseUrl = Get-BaseUrl $server
     $handler = [Net.Http.HttpClientHandler]::new(); $handler.UseProxy = $false
     $http = [Net.Http.HttpClient]::new($handler); $http.Timeout = [TimeSpan]::FromSeconds(4)
@@ -275,22 +321,9 @@ try {
 } catch { $failure = $_.Exception.Message }
 finally {
     if ($null -ne $http) { $http.Dispose() }; if ($null -ne $handler) { $handler.Dispose() }
-    foreach ($id in $containers) {
-        try {
-            Assert-OwnedContainer $id
-            if (!$success) {
-                $logs = Invoke-Docker @('container','logs','--tail','200',$id) -AllowFailure
-                $logs.Text | Set-Content -LiteralPath (Join-Path $testRoot ($id.Substring(0,12) + '.private.log')) -Encoding utf8NoBOM
-            }
-            if ((Inspect-Container $id '{{.State.Running}}') -ceq 'true') { Stop-Gracefully $id }
-            $null = Invoke-Docker @('container','rm',$id)
-        } catch { $cleanupErrors.Add('Owned container retained because normal stop/removal failed.') }
-    }
-    foreach ($volumeName in $volumes) {
-        try {
-            if ((Invoke-Docker @('volume','inspect','--format','{{index .Labels "io.audiolib.validation"}}',$volumeName)).Text -cne $nonce) { throw 'Unowned volume.' }
-            $null = Invoke-Docker @('volume','rm',$volumeName)
-        } catch { $cleanupErrors.Add('Owned volume retained because ownership/removal could not be confirmed.') }
+    if ($runtimeStarted) {
+        try { Remove-ValidationContainers } catch { $cleanupErrors.Add('Could not verify all owned validation containers were removed.') }
+        try { Remove-ValidationVolumes } catch { $cleanupErrors.Add('Could not verify all owned validation volumes were removed.') }
     }
     if ($null -ne $tokenFile -and (Test-Path -LiteralPath $tokenFile)) { Assert-Unlinked $tokenFile; Remove-Item -LiteralPath $tokenFile }
 }
@@ -303,7 +336,7 @@ $result = [ordered]@{
     layout_revision=2;automatic_upgrade_compatible=$false;manual_bootstrap_required=$true;minimum_updater_version='0.9.0';old_updater_policy='refused'
     docker_engine=$(if ($null -ne $daemon) { @{os=$daemon[0]; architecture=$daemon[1]; version=$daemon[2]} } else { $null })
     hardware_coverage='Docker Linux environment; physical host hardware is not asserted'
-    healthcheck='image health command with 1-second acceptance interval'; shutdown='normal docker stop SIGTERM, exit 0, no forced termination'
+    healthcheck='image health command with 1-second acceptance interval'; shutdown='acceptance requires normal docker stop SIGTERM and exit 0'
     cleanup_errors=@($cleanupErrors)
 }
 if (Test-Path -LiteralPath $testRoot) {

@@ -35,6 +35,9 @@ use tokio::sync::Semaphore;
 
 /// Concurrent `/library/snapshot` preparations; further requests get 409 `BUSY`.
 const SNAPSHOT_SLOTS: usize = 2;
+/// Concurrent `/api/vendor-import/preview` uploads or server-path discoveries; further
+/// requests get 503 `BUSY`.
+const VENDOR_PREVIEW_SLOTS: usize = 2;
 /// Upper bound for the folder walk that resolves a root's file count.
 const MAX_FOLDER_DEPTH: usize = 256;
 /// Name prefix of snapshot temporary directories (see [`AppState::prepare_snapshot`]).
@@ -579,6 +582,11 @@ struct Inner {
     stats: StatsCache,
     /// One bounded main-search response while schema-9 backfill is active.
     migration_search: Mutex<Option<crate::migration::CachedSearch>>,
+    /// Cached schema-9 migration status report, refreshed on open, transitions, and polling.
+    migration_refresh: Mutex<()>,
+    migration_report: RwLock<Option<crate::migration::CachedMigrationReport>>,
+    /// Bounded concurrency slots for vendor-import previews.
+    vendor_preview_slots: Arc<Semaphore>,
     /// Serializes root additions and removals from the admin page.
     roots_edit: Mutex<()>,
     stream_open_delay_ms: AtomicU64,
@@ -590,7 +598,6 @@ struct Inner {
     snapshot_cache: Mutex<Option<Arc<PreparedSnapshot>>>,
     legacy_snapshot_cache: Mutex<Option<(Arc<PreparedSnapshot>, LibraryInfo)>>,
     legacy_info_cache: Mutex<Option<(String, u64, LibraryInfo)>>,
-    legacy_snapshots_enabled: AtomicBool,
     snapshot_registry: SnapshotRegistry,
     /// The snapshot preparation in flight (or last finished), per [`SnapshotEncoding`].
     snapshot_jobs: Mutex<[Option<SnapshotJob>; 4]>,
@@ -828,17 +835,22 @@ impl AppState {
                 "ffmpeg is not available: /audio/{{id}}/preview?codec=flac answers 503 TRANSCODER_UNAVAILABLE (codec=pcm is unaffected)"
             );
         }
-        let list = Arc::new(ListWaveforms::new(
-            ListOptions {
-                cache_root: config.waveform_cache_path(),
-                cache_mb: config.list_waveform_cache_mb,
-                workers: config.effective_list_waveform_workers(),
-                rate: config.list_waveform_rate,
-                pause_stats_on_playback: config.list_waveform_pause_stats_on_playback,
-            },
-            &library_id,
-            provider.database_path(),
-        ));
+        let list = Arc::new(
+            ListWaveforms::new(
+                ListOptions {
+                    cache_root: config.waveform_cache_path(),
+                    cache_mb: config.list_waveform_cache_mb,
+                    workers: config.effective_list_waveform_workers(),
+                    rate: config.list_waveform_rate,
+                    pause_stats_on_playback: config.list_waveform_pause_stats_on_playback,
+                },
+                &library_id,
+                provider.database_path(),
+            )
+            .with_server_settings(security.clone()),
+        );
+        let initial_migration_report =
+            crate::migration::CachedMigrationReport::load(provider.database_path()).ok();
         // Root directories are deliberately not touched here (a sleeping NAS disk would
         // delay startup); the root monitor checks them in the background.
         let state = Self {
@@ -852,6 +864,9 @@ impl AppState {
                 roots_edit: Mutex::new(()),
                 stats: StatsCache::load(provider_path),
                 migration_search: Mutex::new(None),
+                migration_refresh: Mutex::new(()),
+                migration_report: RwLock::new(initial_migration_report),
+                vendor_preview_slots: Arc::new(Semaphore::new(VENDOR_PREVIEW_SLOTS)),
                 stream_open_delay_ms: AtomicU64::new(0),
                 snapshot_delay_ms: AtomicU64::new(0),
                 stat_delay_ms: AtomicU64::new(0),
@@ -861,7 +876,6 @@ impl AppState {
                 snapshot_cache: Mutex::new(None),
                 legacy_snapshot_cache: Mutex::new(None),
                 legacy_info_cache: Mutex::new(None),
-                legacy_snapshots_enabled: AtomicBool::new(config.legacy_snapshot_enabled),
                 snapshot_registry: SnapshotRegistry::default(),
                 snapshot_jobs: Mutex::new([None, None, None, None]),
                 snapshot_wait: Duration::from_secs(config.snapshot_wait_secs),
@@ -1027,6 +1041,61 @@ impl AppState {
         &self.inner.migration_search
     }
 
+    pub(crate) fn cached_migration_state(&self) -> Option<audiolib_db::migration9::State> {
+        self.inner
+            .migration_report
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|cached| cached.report().state)
+    }
+
+    pub(crate) fn refresh_migration_report(&self) -> Result<audiolib_db::migration9::Report> {
+        self.read_migration_report(true)
+    }
+
+    pub(crate) fn cached_or_refresh_migration_report(
+        &self,
+    ) -> Result<audiolib_db::migration9::Report> {
+        self.read_migration_report(false)
+    }
+
+    // Blocking callers only. Serialize misses, but never hold the header reader's
+    // lock while waiting for filesystem metadata or SQLite.
+    fn read_migration_report(&self, force: bool) -> Result<audiolib_db::migration9::Report> {
+        let _refresh = self
+            .inner
+            .migration_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let db = self.inner.provider.database_path();
+        if !force {
+            let cached = self
+                .inner
+                .migration_report
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cached) = cached
+                && cached.is_fresh(db)
+            {
+                return Ok(cached.report().clone());
+            }
+        }
+        let cached = crate::migration::CachedMigrationReport::load(db)?;
+        let report = cached.report().clone();
+        *self
+            .inner
+            .migration_report
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(cached);
+        Ok(report)
+    }
+
+    pub(crate) fn vendor_preview_slots(&self) -> Arc<Semaphore> {
+        self.inner.vendor_preview_slots.clone()
+    }
+
     /// Immutable library identity pinned by this AppState and its DataProvider.
     /// Reading it never waits for database writes or revision polling.
     pub fn library_id(&self) -> &str {
@@ -1182,9 +1251,16 @@ impl AppState {
         let ServedAudio {
             file, path, etag, ..
         } = self.open_audio_reporting(id, progress)?;
-        drop(file);
         progress.clear();
-        let key = WaveformKey::new(self.library_id(), id, &path, &etag, params);
+        // Older detail entries could have been decoded by reopening a replaced path.
+        // Namespace only this cache; list thumbnail identities are independent.
+        let key = WaveformKey::new(
+            self.library_id(),
+            id,
+            &path,
+            &format!("pinned-{etag}"),
+            params,
+        );
         let etag = key.etag(zstd);
         if if_none_match.is_some_and(|value| crate::stream::none_match(value, &etag)) {
             return Ok(WaveformReply::NotModified { etag });
@@ -1197,7 +1273,7 @@ impl AppState {
             Some(json) => json,
             None => {
                 let started = Instant::now();
-                let json = waveform::compute(&path, params, cancel)
+                let json = waveform::compute_file(file, params, cancel)
                     .map_err(|error| self.decode_failure(&path, error))?;
                 tracing::info!(
                     id,
@@ -1431,12 +1507,10 @@ impl AppState {
         inspected_snapshot_format(self.inner.provider.database_path(), &self.inner.stopping)
     }
 
-    /// Enable the transitional schema-8 read representation. Actual-library writes
-    /// always retain their schema-9 gate, regardless of this setting.
+    /// Set the process-local fallback for the transitional schema-8 read representation.
+    /// A persisted admin setting takes precedence; writes keep their actual-format gate.
     pub fn set_legacy_snapshots_enabled(&self, enabled: bool) {
-        self.inner
-            .legacy_snapshots_enabled
-            .store(enabled, Ordering::Release);
+        self.security().set_legacy_snapshot_default(enabled);
         if !enabled && let Ok(mut cache) = self.inner.legacy_snapshot_cache.lock() {
             *cache = None;
         }
@@ -1444,7 +1518,7 @@ impl AppState {
 
     /// Whether schema-9 sources may serve a transitional schema-8 read copy.
     pub fn legacy_snapshots_enabled(&self) -> bool {
-        self.inner.legacy_snapshots_enabled.load(Ordering::Acquire)
+        self.security().legacy_snapshot_enabled().0
     }
 
     /// Select a peer's read representation, including the transition-period switch.
@@ -1454,8 +1528,18 @@ impl AppState {
         info_only: bool,
     ) -> std::result::Result<audiolib_core::compatibility::SnapshotFormat, crate::ApiError> {
         let actual = self.snapshot_format()?;
-        let selected = crate::compatibility::read_format(headers, &actual, info_only)?;
-        if selected != actual && !self.inner.legacy_snapshots_enabled.load(Ordering::Acquire) {
+        self.read_format_for_peer_with_actual(headers, &actual, info_only)
+    }
+
+    /// Select a peer's read representation using an already-inspected actual format.
+    pub(crate) fn read_format_for_peer_with_actual(
+        &self,
+        headers: &axum::http::HeaderMap,
+        actual: &audiolib_core::compatibility::SnapshotFormat,
+        info_only: bool,
+    ) -> std::result::Result<audiolib_core::compatibility::SnapshotFormat, crate::ApiError> {
+        let selected = crate::compatibility::read_format(headers, actual, info_only)?;
+        if selected != *actual && !self.legacy_snapshots_enabled() {
             return Err(crate::ApiError::new(
                 axum::http::StatusCode::CONFLICT,
                 "SNAPSHOT_FORMAT_UNSUPPORTED",
@@ -2062,7 +2146,7 @@ impl AppState {
         .await
         .map_err(|_| crate::ApiError::internal("Snapshot negotiation worker failed"))??;
         let output = self.snapshot_within_budget_selected(zstd, legacy).await;
-        if legacy && !self.inner.legacy_snapshots_enabled.load(Ordering::Acquire) {
+        if legacy && !self.legacy_snapshots_enabled() {
             // An already running preparation may finish after the transition closes.
             self.read_format_for_peer(headers, false)?;
         }
@@ -2438,6 +2522,7 @@ pub fn spawn_revision_poller(state: AppState, every: Duration) -> tokio::task::J
             let poll_state = state.clone();
             match tokio::task::spawn_blocking(move || {
                 poll_state.inner.snapshot_registry.prune();
+                let _ = poll_state.refresh_migration_report();
                 poll_state.poll_revision()
             })
             .await

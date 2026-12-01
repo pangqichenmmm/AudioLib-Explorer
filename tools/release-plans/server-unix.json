@@ -4,6 +4,7 @@
   "host": "any",
   "require_tag": true,
   "environment_tools": ["rustc", "cargo"],
+  "environment_variables": ["AUDIOLIB_RELEASE_AMD64_BUILD_INPUTS_SHA256"],
   "variables": {"Target": "x86_64-unknown-linux-gnu", "Suffix": "linux-x64"},
   "stages": [
     {"id": "preflight", "script": "tools/check-release.ps1", "parameters": {"Tag": "${Tag}"}},

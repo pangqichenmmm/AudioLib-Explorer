@@ -1,6 +1,6 @@
 // crates/audiolib-update/src/package.rs
 //! Archive readers enforce public package boundaries before writing any entry.
-use crate::Product;
+use crate::{Platform, Product};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::HashSet,
@@ -71,6 +71,10 @@ fn reserved_component(part: &str) -> bool {
 }
 
 pub(crate) fn allowed(product: Product, text: &str) -> bool {
+    allowed_for(product, text, cfg!(windows))
+}
+
+fn allowed_for(product: Product, text: &str, windows: bool) -> bool {
     if safe_relative(text).is_err() {
         return false;
     }
@@ -85,32 +89,45 @@ pub(crate) fn allowed(product: Product, text: &str) -> bool {
     if allowed_files.iter().any(|file| file == text) {
         return true;
     }
-    if text.starts_with("licenses/") {
-        let lower = text.to_ascii_lowercase();
-        return ![
-            ".exe",
-            ".dll",
-            ".cmd",
-            ".bat",
-            ".ps1",
-            ".sh",
-            ".db",
-            ".sqlite",
-            ".wav",
-            ".log",
-            ".sqlite3",
-            ".db-wal",
-            ".db-shm",
-            ".sqlite-wal",
-            ".sqlite-shm",
-            ".sqlite3-wal",
-            ".sqlite3-shm",
-        ]
-        .iter()
-        .any(|extension| lower.ends_with(extension))
-            && !lower.ends_with("settings.json")
-            && !matches!(lower.rsplit('/').next(), Some("tokens.json" | ".env"))
-            && !lower.ends_with(".server-state.json");
+    if let Some(notice) = text.strip_prefix("licenses/") {
+        if matches!(notice, "dependencies.json" | "inventory.json") {
+            return true;
+        }
+        if notice.split('/').any(|part| part.starts_with('.')) {
+            return false;
+        }
+        let name = notice
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if name.ends_with(".txt") || name.ends_with(".md") {
+            return true;
+        }
+        // Upstream notice names may use a license identifier as a suffix.
+        // Keep file extensions closed even inside a dependency's LICENSES folder.
+        let notice_name = ["license", "notice", "copying"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
+        let spdx_dir = notice.rsplit_once('/').is_some_and(|(dir, _)| {
+            dir.rsplit('/')
+                .next()
+                .is_some_and(|part| part.eq_ignore_ascii_case("licenses"))
+        });
+        return (notice_name || spdx_dir)
+            && match name.rsplit_once('.') {
+                None => true,
+                Some((_, extension)) => {
+                    matches!(
+                        extension,
+                        "mit" | "apache2" | "bsd-3-clause" | "spdx" | "httprouter"
+                    ) || extension.split('_').next().is_some_and(|version| {
+                        !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+                    }) && extension
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                }
+            };
     }
     match product {
         Product::Desktop => matches!(
@@ -118,7 +135,7 @@ pub(crate) fn allowed(product: Product, text: &str) -> bool {
             "AudioLibExplorer.exe" | "AudioLibCli.exe" | "Start-AudioLibExplorer.cmd"
         ),
         Product::Server => {
-            text == if cfg!(windows) {
+            text == if windows {
                 "audiolib-server.exe"
             } else {
                 "audiolib-server"
@@ -132,6 +149,10 @@ pub(crate) fn allowed(product: Product, text: &str) -> bool {
 /// asset names remain discoverable, but historical layout 1 archives require
 /// manual installation; missing tools never silently select an older layout.
 pub(crate) fn required(product: Product) -> &'static [&'static str] {
+    required_for(product, cfg!(windows))
+}
+
+fn required_for(product: Product, windows: bool) -> &'static [&'static str] {
     match product {
         Product::Desktop => &[
             "AudioLibExplorer.exe",
@@ -140,7 +161,7 @@ pub(crate) fn required(product: Product) -> &'static [&'static str] {
             "LICENSE",
             "THIRD_PARTY.md",
         ],
-        Product::Server if cfg!(windows) => &[
+        Product::Server if windows => &[
             "audiolib-server.exe",
             "audiolib-migrate.exe",
             "LICENSE",
@@ -182,6 +203,17 @@ fn copy_entry(
 }
 
 pub(crate) fn extract(archive: &Path, payload: &Path, product: Product, name: &str) -> Result<()> {
+    extract_for_platform(archive, payload, product, name, crate::native_platform()?)
+}
+
+pub(super) fn extract_for_platform(
+    archive: &Path,
+    payload: &Path,
+    product: Product,
+    name: &str,
+    platform: Platform,
+) -> Result<()> {
+    let windows = matches!(platform, Platform::WindowsX64);
     let mut seen = HashSet::new();
     let mut total: u64 = 0;
     if name.ends_with(".zip") {
@@ -206,7 +238,10 @@ pub(crate) fn extract(archive: &Path, payload: &Path, product: Product, name: &s
                     .is_none_or(|mode| mode & 0o170000 == 0 || mode & 0o170000 == 0o100000),
                 "Linked or special ZIP entry"
             );
-            ensure!(allowed(product, &name), "Non-public update file: {name}");
+            ensure!(
+                allowed_for(product, &name, windows),
+                "Non-public update file: {name}"
+            );
             ensure!(
                 seen.insert(name.to_ascii_lowercase()),
                 "Duplicate update file"
@@ -282,7 +317,7 @@ pub(crate) fn extract(archive: &Path, payload: &Path, product: Product, name: &s
             let name = name.strip_prefix("./").unwrap_or(&name).to_owned();
             if entry.header().entry_type().is_dir() {
                 ensure!(size == 0, "TAR directory has a data payload");
-                if !name.is_empty() {
+                if !name.is_empty() && name != "." {
                     safe_relative(name.trim_end_matches('/'))?;
                 }
                 continue;
@@ -291,7 +326,30 @@ pub(crate) fn extract(archive: &Path, payload: &Path, product: Product, name: &s
                 entry.header().entry_type().is_file(),
                 "Linked or special TAR entry"
             );
-            ensure!(allowed(product, &name), "Non-public update file: {name}");
+            // BSD tar emits AppleDouble metadata alongside normal files and directories.
+            // Validate its path and signature and discard it without materializing it.
+            if matches!(platform, Platform::MacArm64)
+                && name
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|part| part.starts_with("._"))
+            {
+                if name != "._." {
+                    safe_relative(&name)?;
+                }
+                ensure!(size <= 64 * 1024, "Oversized AppleDouble metadata");
+                let mut signature = [0; 8];
+                entry.read_exact(&mut signature)?;
+                ensure!(
+                    signature == [0, 5, 22, 7, 0, 2, 0, 0],
+                    "Invalid AppleDouble metadata"
+                );
+                continue;
+            }
+            ensure!(
+                allowed_for(product, &name, windows),
+                "Non-public update file: {name}"
+            );
             ensure!(
                 seen.insert(name.to_ascii_lowercase()),
                 "Duplicate update file"
@@ -304,7 +362,7 @@ pub(crate) fn extract(archive: &Path, payload: &Path, product: Product, name: &s
         }
         ensure!(extended_path.is_none(), "Dangling TAR extended path");
     }
-    for name in required(product) {
+    for name in required_for(product, windows) {
         ensure!(
             payload.join(name).is_file(),
             "Required update file is missing: {name}"

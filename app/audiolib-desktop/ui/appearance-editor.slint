@@ -26,7 +26,7 @@ component ThemeCard inherits Rectangle {
         clicked => { root.chosen(); }
     }
     Rectangle {
-        background: Theme.panel; border-radius: 8px * Theme.ui-scale;
+        background: Theme.classic-v2 ? Theme.classic-v2-card : Theme.panel; border-radius: 8px * Theme.ui-scale;
         border-width: root.selected || action.has-focus ? 2px : 1px;
         border-color: root.selected || action.has-focus ? Theme.accent : Theme.border;
         if root.compact: HorizontalLayout {
@@ -35,7 +35,8 @@ component ThemeCard inherits Rectangle {
                 Rectangle { x: 5px * Theme.ui-scale; y: 5px * Theme.ui-scale; width: 16px * Theme.ui-scale; height: parent.height - 10px * Theme.ui-scale; background: root.preview.panel; }
                 Rectangle { x: 27px * Theme.ui-scale; y: 10px * Theme.ui-scale; width: 37px * Theme.ui-scale; height: 3px * Theme.ui-scale; background: root.preview.ink; }
                 Rectangle { x: 26px * Theme.ui-scale; y: 21px * Theme.ui-scale; width: 39px * Theme.ui-scale; height: 11px * Theme.ui-scale; background: root.preview.selected;
-                    Rectangle { x: 3px; y: 4px; width: parent.width - 6px; height: 3px; background: root.preview.accent; }
+                    Rectangle { x: 0px; y: 0px; width: 2px * Theme.ui-scale; height: parent.height; background: root.preview.accent; }
+                    Rectangle { x: 4px; y: 4px; width: parent.width - 8px; height: 3px; background: root.preview.accent; }
                 }
             }
             VerticalLayout { alignment: center; spacing: 3px * Theme.ui-scale;
@@ -94,7 +95,7 @@ export component AppearanceEditor inherits Rectangle {
     in property <string> message;
     in-out property <bool> advanced-open: false;
     private property <bool> manage-open: false;
-    out property <bool> has-focus: first-theme.has-focus || original-theme.has-focus || jade-theme.has-focus || advanced-toggle.has-focus;
+    out property <bool> has-focus: first-theme.has-focus || default-theme.has-focus || jade-theme.has-focus || old-theme.has-focus || advanced-toggle.has-focus;
     forward-focus: first-theme;
     callback theme-selected(int);
     callback font-selected(string);
@@ -122,8 +123,9 @@ export component AppearanceEditor inherits Rectangle {
         ThemeCard { preview: root.recommendations[2]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
         ThemeCard { preview: root.recommendations[3]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
     }
-    original-theme := ThemeCard { compact: true; preview: root.recommendations[4]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
+    default-theme := ThemeCard { compact: true; preview: root.recommendations[4]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
     jade-theme := ThemeCard { compact: true; preview: root.recommendations[5]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
+    old-theme := ThemeCard { compact: true; preview: root.recommendations[6]; chinese: root.chinese; enabled: root.enabled; selected: root.theme-index == self.preview.index; chosen => { root.theme-selected(self.preview.index); } }
     if root.customized: Hint { text: root.chinese ? "当前含自定义文字颜色。选择推荐主题可恢复整套配色，字体保留。" : "Custom text colors are active. A recommended theme restores its palette and keeps your font."; }
     advanced-toggle := Button {
         enabled: root.enabled;

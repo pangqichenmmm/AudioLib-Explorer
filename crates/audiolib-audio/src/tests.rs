@@ -168,6 +168,20 @@ fn mulaw_and_alaw_seek_discard_packet_prefix_and_preserve_range_tail() {
     }
 }
 #[test]
+fn companded_audio_can_declare_fact_after_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("late-fact.wav");
+    write_encoded_wav(&path, 7, 1, 800, &[], &[255; 800]);
+    let mut bytes = fs::read(&path).unwrap();
+    let fact = bytes.windows(4).position(|id| id == b"fact").unwrap();
+    let chunk: Vec<_> = bytes.drain(fact..fact + 12).collect();
+    bytes.extend(chunk);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(probe(&path).unwrap().frames, 800);
+    assert_eq!(Decoder::open(&path).unwrap().read(801).unwrap().len(), 800);
+}
+
+#[test]
 fn ima_and_ms_adpcm_seek_blocks_and_trim_padded_fact_tail() {
     let temp = tempfile::tempdir().unwrap();
     for (tag, frames_per_block) in [(17, 25_u16), (2, 20)] {

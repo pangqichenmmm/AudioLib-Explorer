@@ -88,7 +88,8 @@ impl EmbeddedMetadata {
             return Err("compressed tag is not supported");
         }
         let size = syncsafe(&bytes[6..10]).ok_or("invalid tag size")?;
-        let payload = bytes.get(10..10 + size).ok_or("truncated tag")?;
+        let end = 10usize.checked_add(size).ok_or("tag size overflow")?;
+        let payload = bytes.get(10..end).ok_or("truncated tag")?;
         let decoded;
         let mut rest = if version < 4 && flags & 0x80 != 0 {
             decoded = unsync(payload);
@@ -101,7 +102,9 @@ impl EmbeddedMetadata {
             let size = if version == 4 {
                 syncsafe(header).ok_or("invalid extended header")?
             } else {
-                big_endian(header) + 4
+                big_endian(header)
+                    .checked_add(4)
+                    .ok_or("invalid extended header")?
             };
             if size < 6 {
                 return Err("invalid extended header size");
@@ -136,11 +139,15 @@ impl EmbeddedMetadata {
             } else {
                 big_endian(&header[id_size..id_size + if version == 2 { 3 } else { 4 }])
             };
-            let Some(content) = rest.get(header_size..header_size + frame_size) else {
+            let Some(frame_end) = header_size.checked_add(frame_size) else {
+                self.warning("ID3: frame size overflow");
+                break;
+            };
+            let Some(content) = rest.get(header_size..frame_end) else {
                 self.warning("ID3: truncated frame");
                 break;
             };
-            rest = &rest[header_size + frame_size..];
+            rest = &rest[frame_end..];
             if !id.starts_with('T') && !matches!(id, "COMM" | "COM") {
                 continue;
             }
@@ -261,12 +268,19 @@ fn compact_tag(reader: &mut (impl Read + Seek), size: usize) -> std::io::Result<
             return Ok(None);
         }
         if header[0] == b'T' || matches!(&header[..id_size], b"COMM" | b"COM") {
-            if bytes.len() + header_size + frame_size > super::MAX_CHUNK_BYTES as usize {
+            let Some(next_len) = bytes
+                .len()
+                .checked_add(header_size)
+                .and_then(|n| n.checked_add(frame_size))
+            else {
+                return Ok(None);
+            };
+            if next_len > super::MAX_CHUNK_BYTES as usize {
                 return Ok(None);
             }
             bytes.extend_from_slice(&header[..header_size]);
             let offset = bytes.len();
-            bytes.resize(offset + frame_size, 0);
+            bytes.resize(next_len, 0);
             reader.read_exact(&mut bytes[offset..])?;
         } else {
             reader.seek(SeekFrom::Current(frame_size as i64))?;
@@ -312,7 +326,10 @@ impl EmbeddedMetadata {
         let Some(size) = syncsafe(&bytes[6..10]) else {
             return;
         };
-        let Some(payload) = bytes.get(10..10 + size) else {
+        let Some(end) = 10usize.checked_add(size) else {
+            return;
+        };
+        let Some(payload) = bytes.get(10..end) else {
             return;
         };
         let decoded;
@@ -332,7 +349,10 @@ impl EmbeddedMetadata {
                 };
                 size
             } else {
-                big_endian(header) + 4
+                let Some(size) = big_endian(header).checked_add(4) else {
+                    return;
+                };
+                size
             };
             let Some(payload) = rest.get(size..).filter(|_| size >= 6) else {
                 return;
@@ -362,10 +382,13 @@ impl EmbeddedMetadata {
             } else {
                 big_endian(&header[id_size..id_size + if version == 2 { 3 } else { 4 }])
             };
-            let Some(content) = rest.get(header_size..header_size + frame_size) else {
+            let Some(frame_end) = header_size.checked_add(frame_size) else {
                 break;
             };
-            rest = &rest[header_size + frame_size..];
+            let Some(content) = rest.get(header_size..frame_end) else {
+                break;
+            };
+            rest = &rest[frame_end..];
             if &header[..id_size] == b"APIC" || &header[..id_size] == b"PIC" {
                 let frame_flags = if version == 2 { 0 } else { header[9] };
                 if (version == 3 && frame_flags & 0xc0 != 0)

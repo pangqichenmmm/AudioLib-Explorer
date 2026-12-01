@@ -180,6 +180,7 @@ pub(crate) fn shared_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| {
         let config = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_redirects(0)
             .allow_non_standard_methods(true)
             .timeout_connect(Some(crate::client::CONNECT_TIMEOUT))
             .max_idle_connections(4 * IDLE_PER_HOST)

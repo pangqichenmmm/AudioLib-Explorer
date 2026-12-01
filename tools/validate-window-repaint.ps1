@@ -229,7 +229,7 @@ try {
     $env:AUDIOLIB_DATA_DIR = $testRoot
     $env:SLINT_BACKEND = 'winit-software'
     $env:RUST_LOG = 'info'
-    # Playback control is per USERNAME, independent of the data directory.
+    # Older binaries use a user-only pipe name; isolate their playback control too.
     $env:USERNAME = 'AudioLibRepaint_' + [Guid]::NewGuid().ToString('N')
     # Persist the owned library before any CLI/GUI startup can discover legacy inputs.
     $settings = @{ active_database=(Join-Path $testRoot 'library.db'); language='en'; theme=$Theme; playback=@{volume=0.0}; allowed_scan_roots=@(); data_source=@{mode='local';server_url=''} } | ConvertTo-Json -Depth 5

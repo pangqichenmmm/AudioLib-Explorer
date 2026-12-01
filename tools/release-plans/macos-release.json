@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "macos-release",
+  "host": "macos",
+  "require_tag": true,
+  "build_cache_limit_gib": 8,
+  "environment_tools": ["rustc", "cargo"],
+  "variables": {"SigningIdentity": "-", "OutputDirectory": "${RunDirectory}/artifacts"},
+  "stages": [
+    {"id": "preflight", "script": "tools/check-release.ps1", "parameters": {"Tag": "${Tag}"}},
+    {"id": "license-preflight", "reuse": "never", "script": "tools/check-release-licenses.ps1", "parameters": {"Profile": "MacosClient"}},
+    {"id": "build", "needs": ["preflight", "license-preflight"], "script": "tools/build-macos-client-pipeline.ps1", "parameters": {"ExpectedCommit": "${Commit}", "ReportPath": "${RunDirectory}/build.json", "RecordCargoFingerprint": true}, "outputs": ["${RunDirectory}/build.json", "${TargetDirectory}/aarch64-apple-darwin/release/AudioLibExplorer", "${TargetDirectory}/aarch64-apple-darwin/release/AudioLibCli"]},
+    {"id": "package-accept", "needs": ["build"], "script": "tools/package-macos-client.ps1", "parameters": {"Tag": "${Tag}", "ExpectedCommit": "${Commit}", "BuildReport": "${RunDirectory}/build.json", "ValidateRuntime": true, "SigningIdentity": "${SigningIdentity}", "OutputDirectory": "${OutputDirectory}"}, "outputs": ["${OutputDirectory}"]},
+    {"id": "server-license-preflight", "needs": ["package-accept"], "reuse": "never", "script": "tools/check-release-licenses.ps1", "parameters": {"Profile": "Server", "Target": "aarch64-apple-darwin"}},
+    {"id": "server-build", "needs": ["server-license-preflight"], "script": "tools/build-server-release.ps1", "parameters": {"Target": "aarch64-apple-darwin", "BuildValidationFixture": true}, "outputs": ["${TargetDirectory}/aarch64-apple-darwin/release/audiolib-server", "${TargetDirectory}/aarch64-apple-darwin/release/audiolib-migrate", "${TargetDirectory}/aarch64-apple-darwin/release/search-benchmark"]},
+    {"id": "server-package", "needs": ["server-build"], "script": "tools/package-server.ps1", "parameters": {"Tag": "${Tag}", "Target": "aarch64-apple-darwin"}, "outputs": ["dist/latest/server-macos-arm64", "dist/latest/AudioLibServer-${Tag}-macos-arm64.tar.gz", "dist/latest/AudioLibServer-${Tag}-macos-arm64.tar.gz.sha256", "dist/latest/AudioLibServer-${Tag}-macos-arm64-report.json"]},
+    {"id": "server-accept", "needs": ["server-build", "server-package"], "script": "tools/validate-server-package.ps1", "parameters": {"Tag": "${Tag}", "Target": "aarch64-apple-darwin", "ReportPath": "${RunDirectory}/server-validation.json", "UseReleaseFixture": true}, "outputs": ["${RunDirectory}/server-validation.json"]}
+  ]
+}

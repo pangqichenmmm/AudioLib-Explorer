@@ -85,9 +85,9 @@ fn appearance_editor_renders_both_languages_and_reaches_preset_controls() {
             use slint::Model;
             for (id, english, chinese_name, background) in [
                 (
-                    "default",
-                    "Classic",
-                    "经典默认",
+                    audiolib_core::config::DEFAULT_THEME,
+                    "Default",
+                    "默认",
                     crate::theme::DEFAULT_PALETTE.bg,
                 ),
                 (
@@ -95,6 +95,12 @@ fn appearance_editor_renders_both_languages_and_reaches_preset_controls() {
                     "Jade Classic",
                     "青碧经典",
                     0xff18_1b20,
+                ),
+                (
+                    audiolib_core::config::OLD_THEME,
+                    "Old",
+                    "旧版",
+                    crate::theme::OLD_PALETTE.bg,
                 ),
             ] {
                 let label = if chinese { chinese_name } else { english };
@@ -362,7 +368,7 @@ fn recommended_theme_previews_match_distinct_readable_workbench_palettes() {
             .unwrap();
         }
     }
-    assert_eq!(surfaces.len(), 6);
+    assert_eq!(surfaces.len(), 7);
     ui.hide().unwrap();
 }
 

@@ -89,8 +89,9 @@ pub use client::{
 };
 pub use download::{
     DEFAULT_DOWNLOAD_CACHE_BYTES, DownloadCache, DownloadItem, DownloadProbe, DownloadProgress,
-    MARKER_FILE, OriginalVersion, OwnedOriginal, content_disposition_filename, etag_token,
-    probe_download, probe_download_with_cancel, sanitize_filename,
+    MARKER_FILE, MAX_SLICE_RANGE_BYTES, OriginalVersion, OwnedOriginal,
+    content_disposition_filename, etag_token, probe_download, probe_download_with_cancel,
+    read_original_range, sanitize_filename,
 };
 pub use error::{NetworkFailure, RemoteError, Result, TlsFailure};
 pub use list_waveforms::{
@@ -101,7 +102,8 @@ pub use list_waveforms::{
 };
 pub use manage::{
     Capabilities, MAX_HISTORY_LIMIT, MAX_REMOVE_IDS, MAX_SCAN_WORKERS, ManageMode, RemoveReport,
-    RootScan, ScanControl, ScanMode, ScanRequest, ServerScan, manage_error_text,
+    RootScan, ScanControl, ScanMode, ScanRequest, ServerLibrarySetting, ServerLibrarySettings,
+    ServerScan, manage_error_text,
 };
 pub use mapping::{
     EffectiveRoot, RootState, UrlSource, effective_roots, map_server_path, root_for_path,
@@ -125,8 +127,8 @@ pub use route::{
     RouteOptions, choose_route, is_wav, pcm_output_rate, preview_rate, raw_bitrate,
 };
 pub use secrets::{
-    ProfileSecret, RemoteSecrets, load_profile_secrets, load_secrets, save_profile_secrets,
-    save_secrets, secrets_path,
+    ProfileSecret, RemoteSecrets, load_profile_secrets, load_secrets, same_api_endpoint,
+    save_profile_secrets, save_secrets, secrets_path,
 };
 pub use snapshot_transfer::{PendingSync, SyncControl, SyncOptions};
 pub use stream::{

@@ -164,6 +164,17 @@ pub(super) struct Runtime {
     verified_search: Mutex<Option<VerifiedSearch>>,
 }
 impl Runtime {
+    fn lock_store(&self) -> std::sync::MutexGuard<'_, Option<ProfileStore>> {
+        self.store.lock().unwrap_or_else(|poisoned| {
+            let mut store = poisoned.into_inner();
+            // A panicking writer may have only changed part of the in-memory profile.
+            // Reload the durable store on the next job before accepting another edit.
+            *store = None;
+            self.store.clear_poison();
+            store
+        })
+    }
+
     pub(super) fn cancel(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.cancel.lock().unwrap().store(true, Ordering::Release);
@@ -176,7 +187,7 @@ impl Runtime {
         }
         // Close has set Controller::closing before this barrier. In-flight usage
         // writes drain here; later network completions recheck closing under this lock.
-        let _store = self.store.lock().unwrap();
+        let _store = self.lock_store();
         let error = self.save_error.lock().unwrap().clone().or_else(|| {
             self.settings_save_errors
                 .lock()
@@ -254,7 +265,7 @@ impl Controller {
                     ui.set_ai_settings_page(0);
                 }
                 ui.set_ai_visible(true);
-                let loaded = c.ai.store.lock().unwrap().is_some();
+                let loaded = c.ai.lock_store().is_some();
                 if loaded {
                     c.publish_ai_profiles(&ui);
                     c.apply_ai_sidebar_default(&ui);
@@ -320,7 +331,7 @@ impl Controller {
                     let job = if ui.get_ai_provider_index() == 0 {
                         Job::Local(intent, layers)
                     } else {
-                        let store = c.ai.store.lock().unwrap();
+                        let store = c.ai.lock_store();
                         let Some(p) = store.as_ref().and_then(|s| {
                             s.profiles().get((ui.get_ai_provider_index() - 1) as usize)
                         }) else {
@@ -524,9 +535,7 @@ impl Controller {
                     c.ai.cancel();
                     c.clear_ai_suggestions(&ui);
                     let custom =
-                        c.ai.store
-                            .lock()
-                            .unwrap()
+                        c.ai.lock_store()
                             .as_ref()
                             .map(|s| s.prompt().custom.clone())
                             .unwrap_or_else(|| DEFAULT_PROMPT.into());
@@ -565,7 +574,7 @@ impl Controller {
         if !self.ai.sidebar_pending.swap(false, Ordering::AcqRel) || !ui.get_ai_visible() {
             return;
         }
-        let configured = self.ai.store.lock().unwrap().as_ref().is_some_and(|store| {
+        let configured = self.ai.lock_store().as_ref().is_some_and(|store| {
             store
                 .profiles()
                 .iter()
@@ -1195,7 +1204,7 @@ impl Controller {
 
     fn refresh_ai_name_hint(&self, ui: &AppWindow) {
         let protocol = Protocol::from_index(ui.get_ai_protocol()).unwrap_or_default();
-        let name = self.ai.store.lock().unwrap().as_ref().map_or_else(
+        let name = self.ai.lock_store().as_ref().map_or_else(
             || format!("{} 1", protocol.display_name()),
             |s| s.next_profile_name(protocol, ui.get_ai_profile_id().as_str()),
         );
@@ -1204,9 +1213,7 @@ impl Controller {
 
     fn ai_unsaved_profile_index(&self) -> i32 {
         self.ai
-            .store
-            .lock()
-            .unwrap()
+            .lock_store()
             .as_ref()
             .map_or(1, |store| store.profiles().len() as i32 + 1)
     }
@@ -1231,7 +1238,7 @@ impl Controller {
 
     fn select_ai_profile(&self, ui: &AppWindow, index: i32) {
         self.ai.editor_selection.store(index, Ordering::Release);
-        let store = self.ai.store.lock().unwrap();
+        let store = self.ai.lock_store();
         let saved = if let Some(s) = store.as_ref()
             && let Some(p) = index
                 .checked_sub(1)
@@ -1305,7 +1312,7 @@ impl Controller {
     }
     /// Refresh localized selector labels without replacing the active editor draft.
     pub(super) fn publish_ai_profiles(&self, ui: &AppWindow) {
-        let store = self.ai.store.lock().unwrap();
+        let store = self.ai.lock_store();
         let mut names = vec![self.localized("本地词表（离线）", "Local reference (offline)")];
         if let Some(s) = store.as_ref() {
             names.extend(s.profiles().iter().map(|p| p.name.clone().into()));
@@ -1454,159 +1461,217 @@ impl Controller {
             let config = self.config.lock().unwrap();
             (config.data_root(), config.data_source.clone())
         };
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> audiolib_ai::Result<Reply> {
-                {
-                    let mut store = c.ai.store.lock().unwrap();
-                    if store.is_none() && !matches!(job, Job::Local(..)) {
-                        *store = Some(ProfileStore::open(&root)?);
+        let dialog = matches!(job, Job::Settings(SettingsJob::Browse(..)))
+            .then(|| self.begin_native_dialog());
+        struct AiJobGuard {
+            controller: Arc<Controller>,
+            saving: bool,
+            settings_save_target: Option<SettingsSaveTarget>,
+            saves_cleared: bool,
+            busy_posted: bool,
+        }
+        impl Drop for AiJobGuard {
+            fn drop(&mut self) {
+                if self.saving && !self.saves_cleared {
+                    let error = internal_error(
+                        self.controller.chinese.load(Ordering::Acquire),
+                        "保存 AI 设置",
+                        "Saving AI settings",
+                    );
+                    if let Some(target) = self.settings_save_target.take() {
+                        self.controller
+                            .ai
+                            .settings_save_errors
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(target, error);
+                    } else {
+                        *self
+                            .controller
+                            .ai
+                            .save_error
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    }
+                    *self
+                        .controller
+                        .ai
+                        .saves
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = false;
+                    self.controller.ai.save_wake.notify_all();
+                }
+                if !self.busy_posted {
+                    let c = self.controller.clone();
+                    if !try_post(self.controller.ui.clone(), move |ui| {
+                        c.ai.busy.store(false, Ordering::Release);
+                        ui.set_ai_busy(false);
+                        ui.set_ai_generating(false);
+                    }) {
+                        self.controller.ai.busy.store(false, Ordering::Release);
                     }
                 }
-                let reply = match job {
-                    Job::Load => Ok(Reply::Loaded),
-                    Job::Settings(job) => c.run_ai_settings(job),
-                    Job::Local(intent, layers) => Ok(Reply::Plan(
-                        ReferenceIndex::embedded().local_plan(&intent, layers)?,
-                        String::new(),
-                    )),
-                    Job::Save(profile, key) => {
-                        c.ai.store
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .unwrap()
-                            .save(profile, key)?;
-                        Ok(Reply::Saved)
+            }
+        }
+        let c = self.clone();
+        std::thread::spawn(move || {
+            let _dialog = dialog;
+            let mut guard = AiJobGuard {
+                controller: c.clone(),
+                saving,
+                settings_save_target,
+                saves_cleared: false,
+                busy_posted: false,
+            };
+            let result = survive_panic(
+                || -> audiolib_ai::Result<Reply> {
+                    {
+                        let mut store = c.ai.lock_store();
+                        if store.is_none() && !matches!(job, Job::Local(..)) {
+                            *store = Some(ProfileStore::open(&root)?);
+                        }
                     }
-                    Job::Remove(id) => {
-                        c.ai.store.lock().unwrap().as_mut().unwrap().remove(&id)?;
-                        Ok(Reply::Removed)
-                    }
-                    Job::SavePrompt(custom, text) => {
-                        c.ai.store
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .unwrap()
-                            .save_prompt(custom, &text)?;
-                        Ok(Reply::PromptSaved)
-                    }
-                    Job::Models(profile, supplied) => {
-                        let transport = c.ai_transport(&profile, &root, &relay_settings)?;
-                        let key =
-                            c.ai.store
-                                .lock()
+                    let reply = match job {
+                        Job::Load => Ok(Reply::Loaded),
+                        Job::Settings(job) => c.run_ai_settings(job),
+                        Job::Local(intent, layers) => Ok(Reply::Plan(
+                            ReferenceIndex::embedded().local_plan(&intent, layers)?,
+                            String::new(),
+                        )),
+                        Job::Save(profile, key) => {
+                            c.ai.lock_store().as_mut().unwrap().save(profile, key)?;
+                            Ok(Reply::Saved)
+                        }
+                        Job::Remove(id) => {
+                            c.ai.lock_store().as_mut().unwrap().remove(&id)?;
+                            Ok(Reply::Removed)
+                        }
+                        Job::SavePrompt(custom, text) => {
+                            c.ai.lock_store()
+                                .as_mut()
                                 .unwrap()
-                                .as_ref()
-                                .unwrap()
-                                .discovery_key(&profile, supplied)?;
-                        Ok(Reply::Models(transport.models(&profile, &key, &cancel)?))
-                    }
-                    Job::Probe(profile, supplied) => {
-                        profile.validate_request()?;
-                        let transport = c.ai_transport(&profile, &root, &relay_settings)?;
-                        let (key, tracked) = {
-                            let mut store = c.ai.store.lock().unwrap();
-                            let store = store.as_mut().unwrap();
-                            let key = store.discovery_key(&profile, supplied)?;
-                            if cancel.load(Ordering::Acquire) || c.closing.load(Ordering::Acquire) {
-                                return Err(AiError::Cancelled);
+                                .save_prompt(custom, &text)?;
+                            Ok(Reply::PromptSaved)
+                        }
+                        Job::Models(profile, supplied) => {
+                            let transport = c.ai_transport(&profile, &root, &relay_settings)?;
+                            let key =
+                                c.ai.lock_store()
+                                    .as_ref()
+                                    .unwrap()
+                                    .discovery_key(&profile, supplied)?;
+                            Ok(Reply::Models(transport.models(&profile, &key, &cancel)?))
+                        }
+                        Job::Probe(profile, supplied) => {
+                            profile.validate_request()?;
+                            let transport = c.ai_transport(&profile, &root, &relay_settings)?;
+                            let (key, tracked) = {
+                                let mut store = c.ai.lock_store();
+                                let store = store.as_mut().unwrap();
+                                let key = store.discovery_key(&profile, supplied)?;
+                                if cancel.load(Ordering::Acquire)
+                                    || c.closing.load(Ordering::Acquire)
+                                {
+                                    return Err(AiError::Cancelled);
+                                }
+                                let saved = store
+                                    .profiles()
+                                    .iter()
+                                    .find(|p| p.id == profile.id)
+                                    .cloned();
+                                if let Some(saved) = &saved {
+                                    store.record_request(
+                                        saved,
+                                        &chrono::Utc::now().format("%Y-%m").to_string(),
+                                    )?;
+                                }
+                                (key, saved.is_some())
+                            };
+                            // A real structured round trip, not the often-public model list.
+                            // Uses a fixed example, never the user's library or current prompt.
+                            let output = transport.generate(
+                                &profile,
+                                &key,
+                                "wind",
+                                false,
+                                DEFAULT_PROMPT,
+                                &format!("audiolib-{}-probe", std::process::id()),
+                                &cancel,
+                            )?;
+                            if tracked {
+                                let mut store = c.ai.lock_store();
+                                if !c.closing.load(Ordering::Acquire)
+                                    && !cancel.load(Ordering::Acquire)
+                                {
+                                    store.as_mut().unwrap().record_tokens(
+                                        &profile.id,
+                                        output.input_tokens,
+                                        output.output_tokens,
+                                    )?;
+                                }
                             }
-                            let saved = store
-                                .profiles()
-                                .iter()
-                                .find(|p| p.id == profile.id)
-                                .cloned();
-                            if let Some(saved) = &saved {
-                                store.record_request(
-                                    saved,
-                                    &chrono::Utc::now().format("%Y-%m").to_string(),
+                            Ok(Reply::Probed)
+                        }
+                        Job::Generate(profile, intent, layers, guidance) => {
+                            let guidance =
+                                c.ai.lock_store()
+                                    .as_ref()
+                                    .ok_or(AiError::Storage)?
+                                    .generation_guidance(&guidance)?;
+                            profile.validate_request()?;
+                            let transport = c.ai_transport(&profile, &root, &relay_settings)?;
+                            audiolib_core::ai_search::validate_intent(&intent)
+                                .map_err(|_| AiError::Invalid)?;
+                            audiolib_ai::config::validate_guidance(&guidance)?;
+                            // Validate the finite request before recording an attempt.
+                            if profile.protocol == Protocol::Jev {
+                                audiolib_ai::jev::request(
+                                    &profile.model,
+                                    &intent,
+                                    layers,
+                                    &guidance,
                                 )?;
                             }
-                            (key, saved.is_some())
-                        };
-                        // A real structured round trip, not the often-public model list.
-                        // Uses a fixed example, never the user's library or current prompt.
-                        let output = transport.generate(
-                            &profile,
-                            &key,
-                            "wind",
-                            false,
-                            DEFAULT_PROMPT,
-                            &format!("audiolib-{}-probe", std::process::id()),
-                            &cancel,
-                        )?;
-                        if tracked {
-                            let mut store = c.ai.store.lock().unwrap();
-                            if !c.closing.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire)
-                            {
+                            let key = {
+                                let mut store = c.ai.lock_store();
+                                let s = store.as_mut().unwrap();
+                                if cancel.load(Ordering::Acquire)
+                                    || c.closing.load(Ordering::Acquire)
+                                    || c.shutdown.load(Ordering::Acquire)
+                                {
+                                    return Err(AiError::Cancelled);
+                                }
+                                let key = s.key(&profile)?;
+                                s.record_request(
+                                    &profile,
+                                    &chrono::Utc::now().format("%Y-%m").to_string(),
+                                )?;
+                                key
+                            };
+                            let output = transport.generate(
+                                &profile,
+                                &key,
+                                &intent,
+                                layers,
+                                &guidance,
+                                &format!("audiolib-{}-{}", std::process::id(), context.source),
+                                &cancel,
+                            )?;
+                            let accounting = {
+                                let mut store = c.ai.lock_store();
+                                if cancel.load(Ordering::Acquire)
+                                    || c.closing.load(Ordering::Acquire)
+                                    || c.shutdown.load(Ordering::Acquire)
+                                {
+                                    return Err(AiError::Cancelled);
+                                }
                                 store.as_mut().unwrap().record_tokens(
                                     &profile.id,
                                     output.input_tokens,
                                     output.output_tokens,
-                                )?;
-                            }
-                        }
-                        Ok(Reply::Probed)
-                    }
-                    Job::Generate(profile, intent, layers, guidance) => {
-                        let guidance =
-                            c.ai.store
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .ok_or(AiError::Storage)?
-                                .generation_guidance(&guidance)?;
-                        profile.validate_request()?;
-                        let transport = c.ai_transport(&profile, &root, &relay_settings)?;
-                        audiolib_core::ai_search::validate_intent(&intent)
-                            .map_err(|_| AiError::Invalid)?;
-                        audiolib_ai::config::validate_guidance(&guidance)?;
-                        // Validate the finite request before recording an attempt.
-                        if profile.protocol == Protocol::Jev {
-                            audiolib_ai::jev::request(&profile.model, &intent, layers, &guidance)?;
-                        }
-                        let key = {
-                            let mut store = c.ai.store.lock().unwrap();
-                            let s = store.as_mut().unwrap();
-                            if cancel.load(Ordering::Acquire)
-                                || c.closing.load(Ordering::Acquire)
-                                || c.shutdown.load(Ordering::Acquire)
-                            {
-                                return Err(AiError::Cancelled);
-                            }
-                            let key = s.key(&profile)?;
-                            s.record_request(
-                                &profile,
-                                &chrono::Utc::now().format("%Y-%m").to_string(),
-                            )?;
-                            key
-                        };
-                        let output = transport.generate(
-                            &profile,
-                            &key,
-                            &intent,
-                            layers,
-                            &guidance,
-                            &format!("audiolib-{}-{}", std::process::id(), context.source),
-                            &cancel,
-                        )?;
-                        let accounting = {
-                            let mut store = c.ai.store.lock().unwrap();
-                            if cancel.load(Ordering::Acquire)
-                                || c.closing.load(Ordering::Acquire)
-                                || c.shutdown.load(Ordering::Acquire)
-                            {
-                                return Err(AiError::Cancelled);
-                            }
-                            store.as_mut().unwrap().record_tokens(
-                                &profile.id,
-                                output.input_tokens,
-                                output.output_tokens,
-                            )
-                        };
-                        let mut detail = output
+                                )
+                            };
+                            let mut detail = output
                             .decision
                             .map(|d| {
                                 format!(
@@ -1615,34 +1680,37 @@ impl Controller {
                                 )
                             })
                             .unwrap_or_default();
-                        if accounting.is_err() {
-                            detail.push_str(" · Token accounting could not be saved");
+                            if accounting.is_err() {
+                                detail.push_str(" · Token accounting could not be saved");
+                            }
+                            Ok(Reply::Plan(output.plan, detail))
                         }
-                        Ok(Reply::Plan(output.plan, detail))
+                    }?;
+                    if let Reply::Plan(mut plan, evidence) = reply {
+                        match c.verify_ai_plan(
+                            &probe_provider,
+                            &probe_request,
+                            &context,
+                            &cancel,
+                            &mut plan,
+                            allow_layers,
+                        ) {
+                            Ok(()) => Ok(Reply::Plan(plan, evidence)),
+                            Err(audiolib_core::Error::Cancelled) => Err(AiError::Cancelled),
+                            Err(_) => Ok(Reply::SearchFailed),
+                        }
+                    } else {
+                        Ok(reply)
                     }
-                }?;
-                if let Reply::Plan(mut plan, evidence) = reply {
-                    match c.verify_ai_plan(
-                        &probe_provider,
-                        &probe_request,
-                        &context,
-                        &cancel,
-                        &mut plan,
-                        allow_layers,
-                    ) {
-                        Ok(()) => Ok(Reply::Plan(plan, evidence)),
-                        Err(audiolib_core::Error::Cancelled) => Err(AiError::Cancelled),
-                        Err(_) => Ok(Reply::SearchFailed),
-                    }
-                } else {
-                    Ok(reply)
-                }
-            })();
+                },
+                || AiError::Storage,
+            );
+            drop(_dialog);
             if saving {
                 // Rejected input has not attempted a write: do not turn a bad import
                 // into a close blocker, or hide an earlier real persistence failure.
                 if !matches!(&result, Ok(Reply::SettingsRejected(_))) {
-                    if let Some(target) = settings_save_target {
+                    if let Some(target) = guard.settings_save_target.take() {
                         let mut errors = c.ai.settings_save_errors.lock().unwrap();
                         if let Err(error) = &result {
                             errors.insert(target, error.to_string());
@@ -1655,6 +1723,7 @@ impl Controller {
                     }
                 }
                 *c.ai.saves.lock().unwrap() = false;
+                guard.saves_cleared = true;
                 c.ai.save_wake.notify_all();
             }
             let weak = c.ui.clone();
@@ -1772,10 +1841,7 @@ impl Controller {
                     Ok(Reply::Saved) => {
                         c.ai.drafts.lock().unwrap().remove(ui.get_ai_profile_id().as_str());
                         let index = c
-                            .ai
-                            .store
-                            .lock()
-                            .unwrap()
+                            .ai.lock_store()
                             .as_ref()
                             .and_then(|s| {
                                 s.selected()
@@ -1793,7 +1859,7 @@ impl Controller {
                         ui.set_ai_status(c.localized("配置已删除", "Profile removed"));
                     }
                     Ok(Reply::Loaded) => {
-                        let index = if let Some(store) = c.ai.store.lock().unwrap().as_ref() {
+                        let index = if let Some(store) = c.ai.lock_store().as_ref() {
                             ui.set_ai_preset_index(i32::from(store.prompt().use_custom));
                             ui.set_ai_instruction(store.prompt().effective().into());
                             store.selected().and_then(|p| store.profiles().iter().position(|x| x.id == p.id)).map_or(0, |i| i as i32 + 1)
@@ -1846,6 +1912,7 @@ impl Controller {
             }) {
                 rejected.ai.busy.store(false, Ordering::Release);
             }
+            guard.busy_posted = true;
         });
     }
 }
@@ -2052,4 +2119,29 @@ fn draft(ui: &AppWindow, model_required: bool) -> audiolib_ai::Result<Profile> {
         p.validate_discovery_request()?;
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod store_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn panicking_store_write_allows_drain_and_reload() {
+        let runtime = Runtime::default();
+        let dir = tempfile::tempdir().unwrap();
+        let result = survive_panic(
+            || -> Result<(), AiError> {
+                let mut guard = runtime.store.lock().unwrap();
+                *guard = Some(ProfileStore::open(dir.path())?);
+                panic!("interrupted profile mutation");
+            },
+            || AiError::Storage,
+        );
+        *runtime.save_error.lock().unwrap() = result.err().map(|error| error.to_string());
+        assert!(runtime.wait_saves().is_err());
+        assert!(runtime.lock_store().is_none());
+        *runtime.lock_store() = Some(ProfileStore::open(dir.path()).unwrap());
+        *runtime.save_error.lock().unwrap() = None;
+        assert!(runtime.wait_saves().is_ok());
+    }
 }

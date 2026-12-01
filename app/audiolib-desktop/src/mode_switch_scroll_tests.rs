@@ -10,6 +10,7 @@ use std::{rc::Rc, time::Duration};
 fn folders(count: usize) -> Vec<FolderRow> {
     (0..count)
         .map(|index| FolderRow {
+            id: index.to_string().into(),
             name: format!("Folder {index:03}").into(),
             count: "1".into(),
             path: format!("C:/Sounds/{index:03}").into(),

@@ -510,18 +510,32 @@ async fn ready_library_migration_io_cannot_delay_ai_authentication_or_queries() 
         .unwrap();
     report_lock.lock().unwrap();
 
-    // Ordinary routes still read the report. Holding its real publication lease
-    // reproduces unavailable library I/O without touching permissions or real data.
-    let mut health = tokio::spawn(
+    // Public headers use the last published snapshot while an authenticated
+    // library search still waits for the actual cross-process publication.
+    let migration_header = audiolib_core::server_upgrade::MIGRATION_HEADER;
+    let health = tokio::time::timeout(
+        Duration::from_secs(1),
         router(service.clone())
             .oneshot(Request::get("/api/v1/health").body(Body::empty()).unwrap()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    assert!(!health.headers().contains_key(migration_header));
+    let mut search = tokio::spawn(
+        router(service.clone()).oneshot(
+            Request::get("/api/v1/search?q=wind")
+                .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut health)
+        tokio::time::timeout(Duration::from_millis(40), &mut search)
             .await
             .is_err()
     );
-    let migration_header = audiolib_core::server_upgrade::MIGRATION_HEADER;
     let body = models_body(&mock.base);
     for path in ["/api/v1/ai/models", "/api/v1/ai/generate"] {
         let response = tokio::time::timeout(
@@ -557,12 +571,12 @@ async fn ready_library_migration_io_cannot_delay_ai_authentication_or_queries() 
 
     report_lock.unlock().unwrap();
     drop(report_lock);
-    let health = tokio::time::timeout(Duration::from_secs(2), health)
+    let search = tokio::time::timeout(Duration::from_secs(2), search)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(health.status(), StatusCode::OK);
-    assert_eq!(health.headers().get(migration_header).unwrap(), "paused");
+    assert_eq!(search.status(), StatusCode::OK);
+    assert_eq!(search.headers().get(migration_header).unwrap(), "paused");
     mock.task.await.unwrap();
 }

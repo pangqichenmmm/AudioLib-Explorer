@@ -1,5 +1,6 @@
 // app/audiolib-desktop/src/vendor_import_ui.rs
 //! Library-bound vendor table preview, mapping, confirmation and durable batch actions.
+use super::super::{internal_error, survive_panic, try_post};
 use super::*;
 use audiolib_core::vendor_import::{
     VendorCandidatePage, VendorImportHistory, VendorImportOptions, VendorImportPreview,
@@ -7,6 +8,50 @@ use audiolib_core::vendor_import::{
 };
 use slint::{ModelRc, SharedString, VecModel};
 use std::io::Write;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+
+static NEXT_VENDOR_EXPORT_TMP: AtomicU64 = AtomicU64::new(1);
+
+struct VendorWorkerGuard {
+    controller: Arc<Controller>,
+    generation: u64,
+    request: u64,
+    previous: i32,
+    posted: bool,
+}
+
+impl Drop for VendorWorkerGuard {
+    fn drop(&mut self) {
+        if !self.posted {
+            let c = self.controller.clone();
+            let generation = self.generation;
+            let request = self.request;
+            let previous = self.previous;
+            if !try_post(self.controller.ui.clone(), move |ui| {
+                if c.vendor_context(generation, request) {
+                    ui.set_vi_state(previous);
+                    c.finish_vendor_job(&ui);
+                }
+            }) {
+                self.controller
+                    .release_unposted_vendor_job(generation, request);
+            }
+        }
+    }
+}
+
+struct TempExportFile {
+    path: Option<PathBuf>,
+}
+
+impl Drop for TempExportFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "vendor_import_ui_tests.rs"]
@@ -231,13 +276,52 @@ impl Controller {
             && !self.shutdown.load(Ordering::Acquire)
     }
 
+    fn run_vendor_request<T: Send + 'static>(
+        self: &Arc<Self>,
+        generation: u64,
+        request: u64,
+        work: impl FnOnce() -> audiolib_core::Result<T> + Send + 'static,
+        complete: impl FnOnce(&Arc<Self>, AppWindow, audiolib_core::Result<T>) + Send + 'static,
+    ) {
+        let c = self.clone();
+        std::thread::spawn(move || {
+            let result = survive_panic(work, || {
+                audiolib_core::Error::Validation(internal_error(
+                    c.chinese.load(Ordering::Acquire),
+                    "处理厂商资料表",
+                    "Processing vendor tables",
+                ))
+            });
+            let owner = c.clone();
+            if !try_post(c.ui.clone(), move |ui| {
+                if c.vendor_context(generation, request) {
+                    complete(&c, ui, result);
+                }
+            }) {
+                owner.release_unposted_vendor_job(generation, request);
+            }
+        });
+    }
+
+    fn release_unposted_vendor_job(&self, generation: u64, request: u64) {
+        let state = self.search_v2_ux.lock().unwrap();
+        if self.library_generation.load(Ordering::Acquire) == generation
+            && state.vendor.request == request
+        {
+            self.search_v2_busy.store(false, Ordering::Release);
+            if let Some(poll) = &state.vendor.poll {
+                poll.store(false, Ordering::Release);
+            }
+        }
+    }
+
     fn begin_vendor_job(&self, ui: &AppWindow) -> Option<(u64, u64)> {
         if !self.available() || ui.get_vi_state() == VI_HIDDEN {
             return None;
         }
-        self.search_v2_busy.store(true, Ordering::Release);
         let request = {
             let mut state = self.search_v2_ux.lock().unwrap();
+            self.search_v2_busy.store(true, Ordering::Release);
             state.vendor.request = state.vendor.request.wrapping_add(1);
             state.vendor.request
         };
@@ -519,30 +603,45 @@ impl Controller {
             "Checking and parsing tables…",
         ));
         let mut files = self.search_v2_ux.lock().unwrap().vendor.files.clone();
+        let dialog = self.begin_native_dialog();
         let c = self.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<_, String> {
-                let Some(path) = crate::dialogs::choose(
-                    false,
-                    crate::dialogs::FileKind::VendorTable,
-                    chinese,
-                    owner,
-                )?
-                else {
-                    return Ok(None);
-                };
-                audiolib_core::vendor_import::precheck(&path, limits)
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.text(chinese))?;
-                if !files.contains(&path) {
-                    files.push(path);
-                }
-                provider
-                    .vendor_import_preview_files(&files, &options)
-                    .map(|preview| Some((files, preview)))
-                    .map_err(|e| e.to_string())
-            })();
-            post(c.ui.clone(), move |ui| {
+            let mut guard = VendorWorkerGuard {
+                controller: c.clone(),
+                generation,
+                request,
+                previous,
+                posted: false,
+            };
+            let result = survive_panic(
+                || -> Result<_, String> {
+                    let chosen = {
+                        let _dialog = dialog;
+                        crate::dialogs::choose(
+                            false,
+                            crate::dialogs::FileKind::VendorTable,
+                            chinese,
+                            owner,
+                        )
+                    }?;
+                    let Some(path) = chosen else {
+                        return Ok(None);
+                    };
+                    audiolib_core::vendor_import::precheck(&path, limits)
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.text(chinese))?;
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                    provider
+                        .vendor_import_preview_files(&files, &options)
+                        .map(|preview| Some((files, preview)))
+                        .map_err(|e| e.to_string())
+                },
+                || internal_error(chinese, "读取厂商资料表", "Reading vendor tables"),
+            );
+            let weak = c.ui.clone();
+            if try_post(weak, move |ui| {
                 if !c.vendor_context(generation, request) {
                     return;
                 }
@@ -558,7 +657,9 @@ impl Controller {
                     }
                 }
                 c.finish_vendor_job(&ui);
-            });
+            }) {
+                guard.posted = true;
+            }
         });
     }
 
@@ -899,13 +1000,11 @@ impl Controller {
         let Some((generation, request)) = self.begin_vendor_job(&ui) else {
             return;
         };
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = provider.vendor_import_mapping(&id, &options);
-            post(c.ui.clone(), move |ui| {
-                if !c.vendor_context(generation, request) {
-                    return;
-                }
+        self.run_vendor_request(
+            generation,
+            request,
+            move || provider.vendor_import_mapping(&id, &options),
+            move |c, ui, result| {
                 match result {
                     Ok(preview) => c.publish_vendor_preview(&ui, preview, None),
                     Err(error) => {
@@ -914,8 +1013,8 @@ impl Controller {
                     }
                 }
                 c.finish_vendor_job(&ui);
-            });
-        });
+            },
+        );
     }
 
     fn publish_vendor_rows(&self, ui: &AppWindow) {
@@ -1112,13 +1211,7 @@ impl Controller {
         };
         ui.set_vi_candidates_visible(false);
         self.search_v2_ux.lock().unwrap().vendor.candidates = None;
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = provider.vendor_import_rows(&id, offset, PAGE_ROWS);
-            post(c.ui.clone(), move |ui| {
-                if !c.vendor_context(generation, request) {
-                    return;
-                }
+        self.run_vendor_request(generation, request, move || provider.vendor_import_rows(&id, offset, PAGE_ROWS), move |c, ui, result| {
                 match result {
                     Ok(rows) => {
                         if let Some(p) = c.search_v2_ux.lock().unwrap().vendor.pending.as_mut() {
@@ -1140,7 +1233,6 @@ impl Controller {
                 }
                 ui.set_vi_state(previous);
                 c.finish_vendor_job(&ui);
-            });
         });
     }
 
@@ -1223,13 +1315,11 @@ impl Controller {
         let Some((generation, request)) = self.begin_vendor_job(&ui) else {
             return;
         };
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = provider.vendor_import_candidates(&id, &row_id, offset, 32);
-            post(c.ui.clone(), move |ui| {
-                if !c.vendor_context(generation, request) {
-                    return;
-                }
+        self.run_vendor_request(
+            generation,
+            request,
+            move || provider.vendor_import_candidates(&id, &row_id, offset, 32),
+            move |c, ui, result| {
                 match result {
                     Ok(page)
                         if page.offset == offset
@@ -1256,8 +1346,8 @@ impl Controller {
                 }
                 ui.set_vi_state(previous);
                 c.finish_vendor_job(&ui);
-            });
-        });
+            },
+        );
     }
 
     fn publish_vendor_candidates(&self, ui: &AppWindow) {
@@ -1398,13 +1488,11 @@ impl Controller {
         let Some((generation, request)) = self.begin_vendor_job(&ui) else {
             return;
         };
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = provider.vendor_import_status(&id);
-            post(c.ui.clone(), move |ui| {
-                if !c.vendor_context(generation, request) {
-                    return;
-                }
+        self.run_vendor_request(
+            generation,
+            request,
+            move || provider.vendor_import_status(&id),
+            move |c, ui, result| {
                 match result {
                     Ok(status) => {
                         c.publish_vendor_preview(&ui, status.preview.clone(), Some(&status))
@@ -1415,8 +1503,8 @@ impl Controller {
                     }
                 }
                 c.finish_vendor_job(&ui);
-            });
-        });
+            },
+        );
     }
 
     fn save_vendor_template(self: &Arc<Self>) {
@@ -1458,21 +1546,19 @@ impl Controller {
         let Some((generation, request)) = self.begin_vendor_job(&ui) else {
             return;
         };
-        let c = self.clone();
-        std::thread::spawn(move || {
-            let result = provider.vendor_import_save_template(&template);
-            post(c.ui.clone(), move |ui| {
-                if !c.vendor_context(generation, request) {
-                    return;
-                }
+        self.run_vendor_request(
+            generation,
+            request,
+            move || provider.vendor_import_save_template(&template),
+            move |c, ui, result| {
                 if let Err(error) = result {
                     ui.set_vi_catalog_error(error.to_string().into());
                 }
                 ui.set_vi_state(previous);
                 c.finish_vendor_job(&ui);
                 c.load_vendor_catalog();
-            });
-        });
+            },
+        );
     }
 
     fn vendor_write(self: &Arc<Self>, commit: bool) {
@@ -1568,7 +1654,8 @@ impl Controller {
             );
             let (result, status, selected) =
                 outcome.unwrap_or_else(|error| (Err(error), None, None));
-            post(c.ui.clone(), move |ui| {
+            let owner = c.clone();
+            if !try_post(c.ui.clone(), move |ui| {
                 if !c.vendor_context(generation, request) {
                     return;
                 }
@@ -1619,7 +1706,9 @@ impl Controller {
                     c.request_search(&ui, true, false);
                 }
                 c.load_vendor_catalog();
-            });
+            }) {
+                owner.release_unposted_vendor_job(generation, request);
+            }
         });
     }
 
@@ -1658,62 +1747,113 @@ impl Controller {
         let Some((generation, request)) = self.begin_vendor_job(&ui) else {
             return;
         };
+        let dialog = self.begin_native_dialog();
         let c = self.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let Some(path) =
-                    crate::dialogs::choose(true, crate::dialogs::FileKind::Csv, chinese, owner)?
-                else {
-                    return Ok(());
-                };
-                let mut output = std::io::BufWriter::new(
-                    std::fs::File::create(path).map_err(|e| e.to_string())?,
-                );
-                writeln!(output, "source_file,sheet,row,status,values")
-                    .map_err(|e| e.to_string())?;
-                let mut offset = 0;
-                loop {
-                    let rows = provider
-                        .vendor_import_rows(&id, offset, 500)
-                        .map_err(|e| e.to_string())?;
-                    if rows.is_empty() {
-                        break;
-                    }
-                    offset += rows.len() as u64;
-                    for row in rows {
-                        if row.matched_id.is_some() && !row.suggested && candidate_total(&row) <= 1
+            let mut guard = VendorWorkerGuard {
+                controller: c.clone(),
+                generation,
+                request,
+                previous,
+                posted: false,
+            };
+            let result = survive_panic(
+                || -> Result<(), String> {
+                    let chosen = {
+                        let _dialog = dialog;
+                        crate::dialogs::choose(true, crate::dialogs::FileKind::Csv, chinese, owner)
+                    }?;
+                    let Some(path) = chosen else {
+                        return Ok(());
+                    };
+                    let parent = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."));
+                    let stem = path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("export");
+                    let (temp_path, file) = loop {
+                        let seq = NEXT_VENDOR_EXPORT_TMP.fetch_add(1, Ordering::Relaxed);
+                        let candidate =
+                            parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&candidate)
                         {
-                            continue;
-                        }
-                        let values =
-                            serde_json::to_string(&row.values).map_err(|e| e.to_string())?;
-                        let cells = [
-                            row.source_file,
-                            row.sheet,
-                            row.row.to_string(),
-                            if row.candidates.is_empty() {
-                                "unmatched"
-                            } else {
-                                "needs_confirmation"
+                            Ok(file) => break (candidate, file),
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                continue;
                             }
-                            .into(),
-                            values,
-                        ];
-                        writeln!(
-                            output,
-                            "{}",
-                            cells
-                                .iter()
-                                .map(|s| csv_cell(s))
-                                .collect::<Vec<_>>()
-                                .join(",")
-                        )
-                        .map_err(|e| e.to_string())?;
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    };
+                    let mut temp_guard = TempExportFile {
+                        path: Some(temp_path.clone()),
+                    };
+                    {
+                        let mut output = std::io::BufWriter::new(file);
+                        writeln!(output, "source_file,sheet,row,status,values")
+                            .map_err(|e| e.to_string())?;
+                        let mut offset = 0;
+                        loop {
+                            let rows = provider
+                                .vendor_import_rows(&id, offset, 500)
+                                .map_err(|e| e.to_string())?;
+                            if rows.is_empty() {
+                                break;
+                            }
+                            offset += rows.len() as u64;
+                            for row in rows {
+                                if row.matched_id.is_some()
+                                    && !row.suggested
+                                    && candidate_total(&row) <= 1
+                                {
+                                    continue;
+                                }
+                                let values = serde_json::to_string(&row.values)
+                                    .map_err(|e| e.to_string())?;
+                                let cells = [
+                                    row.source_file,
+                                    row.sheet,
+                                    row.row.to_string(),
+                                    if row.candidates.is_empty() {
+                                        "unmatched"
+                                    } else {
+                                        "needs_confirmation"
+                                    }
+                                    .into(),
+                                    values,
+                                ];
+                                writeln!(
+                                    output,
+                                    "{}",
+                                    cells
+                                        .iter()
+                                        .map(|s| csv_cell(s))
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        output.flush().map_err(|e| e.to_string())?;
+                        output
+                            .into_inner()
+                            .map_err(|e| e.to_string())?
+                            .sync_all()
+                            .map_err(|e| e.to_string())?;
                     }
-                }
-                output.flush().map_err(|e| e.to_string())
-            })();
-            post(c.ui.clone(), move |ui| {
+                    std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+                    temp_guard.path = None;
+                    Ok(())
+                },
+                || internal_error(chinese, "导出未匹配记录", "Exporting unmatched rows"),
+            );
+            let weak = c.ui.clone();
+            if try_post(weak, move |ui| {
                 if !c.vendor_context(generation, request) {
                     return;
                 }
@@ -1722,7 +1862,9 @@ impl Controller {
                 }
                 ui.set_vi_state(previous);
                 c.finish_vendor_job(&ui);
-            });
+            }) {
+                guard.posted = true;
+            }
         });
     }
 }

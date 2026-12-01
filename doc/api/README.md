@@ -993,7 +993,7 @@ X-AudioLib-Library-Id: <当前库身份>
 - **输出**：44 字节头的 `WAVE_FORMAT_PCM` WAV（`Content-Type: audio/wav`）。`out_frames = floor(src_frames / n)`，`Content-Length = 44 + out_frames × 声道数 × bits/8`，另有响应头 `X-Preview-Frames: <out_frames>`。源 `data` 块声明的长度超出文件时按文件实际长度计（不完整的末帧忽略）；长度为 0 或 0xFFFFFFFF（未写完或流式录音的占位值）时视为一直到文件末尾。数据超过 4 GiB 时头里的大小写 0xFFFFFFFF（`Content-Length` 仍准确）。
 - **抽取**：输出帧 k 对应源帧 k·n，由以源帧 k·n 为中心的 Kaiser 窗 sinc 低通 FIR（长度 48n+1，β = 7，截止 0.45 × 输出采样率）计算，文件两端之外按 0 处理；线性相位、无延迟，输出帧 k 与源时间 k·n / 源采样率对齐。通带平坦到约 0.40 × 输出采样率（48 kHz 输出约 19.4 kHz，误差 < 0.05 dB），输出奈奎斯特频率以上的成分衰减超过 60 dB（设计约 70 dB），有测试覆盖。n = 1 时不滤波。
 - **量化**：24-bit 四舍五入；16-bit 加 TPDF 抖动（±1 LSB 三角分布），噪声是（输出帧号, 声道）的哈希，**不用运行时随机数**；16-bit 源在 n = 1 且不折叠声道时不加抖动（逐字节等于源）。浮点源样本在抽取滤波之前钳到 ±1（满幅），NaN 按 0 处理，所以损坏文件里的 ±Inf 削波而不会让整段滤波窗口变成静音。
-- **确定性**：输出只由源文件字节和参数决定，因此**任意字节区间都与完整下载的同一段逐字节相同**（有测试）。`ETag` 为强 ETag：源文件的 `/stream` ETag + 参数 + 算法版本，形如 `"<源 ETag 内容>-pcm2-48000-16-2"`（算法改变时版本号递增，ETag 随之变化；`pcm2` 起浮点样本在滤波前钳位）。`Range`、`If-Range`、`If-None-Match`/304、416（附 `Content-Range: bytes */<总长>`）与 §8 完全相同；`Cache-Control: private, no-cache`。
+- **确定性**：输出只由源文件字节和参数决定，因此**任意字节区间都与完整下载的同一段逐字节相同**（有测试）。`ETag` 为强 ETag：源文件的 `/stream` ETag + 参数 + 算法版本，形如 `"<源 ETag 内容>-pcm3-48000-16-2"`（算法改变时版本号递增，ETag 随之变化；`pcm2` 起浮点样本在滤波前钳位，`pcm3` 保留已封装文件中的空音频块）。`Range`、`If-Range`、`If-None-Match`/304、416（附 `Content-Range: bytes */<总长>`）与 §8 完全相同；`Cache-Control: private, no-cache`。
 - **名额**：预览专用的 `max_previews`（服务端配置，默认 8，1..=1024；`pcm` 和 `flac` 共用，与 `/stream` 的 `max_streams` **互不影响**——`/stream` 名额被下载占满时预览照常 200）。满时 503 `BUSY` + `Retry-After: 1`（与 §8 形状相同）。名额一直占用到响应体发完或客户端断开；`pcm` 没有额外的转码名额。
 - 实现：文件头在阻塞线程池解析；正文由一个阻塞线程按约 64 KiB 输出块计算，经有界通道发送；客户端断开后下一次发送失败即停止并释放名额。源数据按 1 MiB 对齐块用 `pread` 读取，并在后台线程**预读后面 2 块**（96 kHz/24-bit 立体声约 3.6 秒音频），NAS 偶发的读取延迟被已缓冲的数据掩盖；输出字节不变（Range 仍与完整下载逐字节相同）。不把整个文件读入内存。
 
@@ -1168,6 +1168,13 @@ schema 8 使用共享专辑实体：优先按 WAV Metadata 的 `library` 归组�
 
 服务端设置 `pregenerate_list_waveforms`（bool，默认 `false`）。来源规则与 `manage_mode` 相同（§2.3、§6.9）：`config.toml` 给默认值，管理页或下面的 `PATCH /settings` 写入 `admin-settings.json` 覆盖（`null` = 删除覆盖、回到 `config.toml`），立即生效、无需重启。
 
+服务端数据库与后台读取策略也使用同一设置接口。以下两个布尔字段由 `GET /settings` 和 `GET /admin/api/status` 返回，并各带一个 `_source` 字段（`config` 包括配置文件未指定时的内置值，`admin` 表示已保存的覆盖值）。桌面通过受 `manage_mode` 约束的 `PATCH /settings` 修改，局域网管理页通过 `PUT /admin/api/settings` 修改。只更新提交的字段，`null` 恢复配置值，立即生效。旧服务端可以缺少这两个字段。
+
+| 字段 | 配置默认值 | 作用 |
+| --- | --- | --- |
+| `legacy_snapshot_enabled` | true | 允许 schema 9 源库提供派生的只读 schema 8 快照，见 §2 |
+| `list_waveform_pause_stats_on_playback` | false | 流或试听开始后的 3 秒预缓冲期内推迟列表波形的文件属性读取 |
+
 - **关闭**（默认）：只有 `POST /waveforms` 未命中的项进入按需队列；服务端不主动读取没人请求的文件。
 - **开启**：后台以最低优先级为库中所有非 missing 记录补齐缺失的列表缩略图（已有且键一致的跳过；判断键需要 `stat`，所以第一轮会对每个文件 `stat` 一次）。扫描（§6.6）发现的新增或内容变化的记录，在扫描结束后加入预生成队列。**没有每日巡检，没有定时重扫**：之后在磁盘上被直接修改的文件，只在下一次扫描或下一次被请求时（§9.1 惰性检测）重算。注意：开启后服务端会按限速读取所有文件的音频数据，补齐期间 NAS 会保持唤醒。
 
@@ -1254,7 +1261,7 @@ schema 8 使用共享专辑实体：优先按 WAV Metadata 的 `library` 归组�
 2. **`pending` 重试**：只对**仍可见**的行按 `retry_after`（1..=5 秒）重试，每个 id 最多重试 5 次；滚出视图的行不再请求；已发出的请求不取消（结果照常存入缓存）；每个客户端同时最多 1 个 `POST /waveforms`；503 `BUSY` 按 `Retry-After` 退避。
 3. **客户端缓存**：`cache/waveforms/server/<library_id 的哈希>/list/`，分片存储，客户端私有格式；上限 640 MB，按分片淘汰；按 `etag` 失效（回传 `known`）。`pending` 和 `root_offline` 时继续显示旧副本，`root_offline` 的行变暗显示。
 4. **显示**：`n < 128` 时横向拉伸填满列宽；`n = 0` 画一条中心线。
-5. **设置页**：服务器模式下在「服务器音效库」页显示 `pregenerate_list_waveforms` 开关和预生成进度；`GET /settings` 的 `can_change` 为假时只读显示。只在该页打开时每 5 秒轮询一次 `GET /waveforms/status`。
+5. **设置页**：服务器模式下在「数据库与后台」页显示 `pregenerate_list_waveforms` 开关和预生成进度；`GET /settings` 的 `can_change` 为假时只读显示。只在该页打开时每 5 秒轮询一次 `GET /waveforms/status`。
 6. **多声道**：各声道 min/max 包络的并集满足显示需求，不需要分声道。
 
 **实现与上文的已知差异**（都不影响接口约定）：

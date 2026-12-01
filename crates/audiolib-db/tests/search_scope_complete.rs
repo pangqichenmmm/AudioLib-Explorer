@@ -350,6 +350,98 @@ fn filtered_path_keyset_pages_preserve_order_and_reject_changed_requests_and_rev
 }
 
 #[test]
+fn first_all_page_retains_unseen_and_missing_hits_for_folder_navigation() {
+    use audiolib_core::FileVisibility;
+    let (temp, provider) = fixture();
+    let conn = Connection::open(temp.path().join("scope.db")).unwrap();
+    audiolib_db::register_library_functions(&conn).unwrap();
+    conn.execute("UPDATE audio_files SET missing=1 WHERE id=2", [])
+        .unwrap();
+    let mut selected = request(SearchScope::All, "shutter");
+    selected.limit = 1;
+    assert_eq!(provider.search(&selected).unwrap().results.len(), 1);
+    let counts = provider.search_folders(&selected).unwrap();
+    assert_eq!(counts.iter().find(|f| f.id == 4).unwrap().file_count, 2);
+    selected.folder_id = Some(4);
+    selected.limit = 200;
+    let page = provider.search(&selected).unwrap();
+    assert!(page.cache_hit);
+    assert_eq!(
+        page.results.iter().map(|f| f.id).collect::<BTreeSet<_>>(),
+        BTreeSet::from([4, 5])
+    );
+
+    selected.scope = SearchScope::Main;
+    selected.folder_id = None;
+    selected.filters.visibility = FileVisibility::Missing;
+    assert_eq!(ids(&provider, &selected), [2]);
+}
+
+#[test]
+fn completed_directory_counts_filter_the_ranked_hits_and_expire_on_writes() {
+    let (_temp, provider) = fixture();
+    for (scope, query) in [
+        (SearchScope::All, "corridor shutter"),
+        (SearchScope::Path, "corridor"),
+    ] {
+        for (order_by, descending) in [
+            (SortOrder::Relevance, false),
+            (SortOrder::Filename, true),
+            (SortOrder::Duration, false),
+        ] {
+            let mut selection = SearchRequest {
+                order_by,
+                descending,
+                ..request(scope, query)
+            };
+            let original = provider.search(&selection).unwrap();
+            provider.search_folders(&selection).unwrap();
+            selection.limit = 1;
+            for (folder, include_subfolders) in [(1, true), (2, false), (2, true), (3, false)] {
+                selection.folder_id = Some(folder);
+                selection.include_subfolders = include_subfolders;
+                let expected: Vec<_> = original
+                    .results
+                    .iter()
+                    .filter(|row| match folder {
+                        1 => row.folder_id.is_some(),
+                        2 if include_subfolders => matches!(row.folder_id, Some(2 | 3)),
+                        _ => row.folder_id == Some(folder),
+                    })
+                    .map(|row| row.id)
+                    .collect();
+                let mut actual = Vec::new();
+                loop {
+                    let page = provider.search(&selection).unwrap();
+                    assert!(page.cache_hit && page.total_count_exact);
+                    assert_eq!(page.total_count, expected.len() as u64);
+                    actual.extend(page.results.iter().map(|row| row.id));
+                    selection.cursor = page.next_cursor;
+                    if selection.cursor.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+    let mut selection = request(SearchScope::All, "noteword");
+    provider.search_folders(&selection).unwrap();
+    selection.folder_id = Some(3);
+    assert_eq!(ids(&provider, &selection), [1]);
+    provider
+        .update_metadata(
+            1,
+            &MetadataPatch {
+                notes: Some("different".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(ids(&provider, &selection).is_empty());
+}
+
+#[test]
 fn folder_and_album_facets_use_the_same_scoped_membership_as_result_rows() {
     let (_temp, provider) = fixture();
     for scope in [
@@ -430,6 +522,19 @@ fn sparse_ids_null_fields_and_missing_rows_keep_fast_all_generic_and_facets_cons
         });
     for selection in [&fast, &generic, &sorted] {
         let folders = provider.search_folders(selection).unwrap();
+        let revision = provider.search_revision().unwrap().unwrap();
+        assert_eq!(
+            provider.completed_search_total(selection, revision),
+            Some(expected.len() as u64),
+            "the global total includes unassigned matches"
+        );
+        let mut scoped = selection.clone();
+        scoped.folder_id = Some(3);
+        assert_eq!(provider.completed_search_total(&scoped, revision), None);
+        assert_eq!(
+            provider.completed_search_total(selection, revision.wrapping_add(1)),
+            None
+        );
         for (id, count) in &expected_folders {
             assert_eq!(
                 folders.iter().find(|f| f.id == *id).unwrap().file_count,
@@ -544,4 +649,24 @@ fn generic_scoped_duration_pages_keep_null_order_ties_and_cursor_position_in_bot
             assert!(exhausted.next_cursor.is_none());
         }
     }
+}
+
+#[test]
+fn global_main_cursor_uses_completed_folder_order_through_mixed_tail() {
+    let (_temp, provider) = fixture();
+    let mut query = request(SearchScope::All, "corridor shutter");
+    let expected = ids(&provider, &query);
+    query.limit = 1;
+    let mut page = provider.search(&query).unwrap();
+    let mut actual = vec![page.results[0].id];
+    provider.search_folders(&query).unwrap();
+    while let Some(cursor) = page.next_cursor {
+        query.cursor = Some(cursor);
+        // A cursor owns the next position even with an unrelated offset.
+        query.offset = 999;
+        page = provider.search(&query).unwrap();
+        assert!(page.cache_hit);
+        actual.extend(page.results.iter().map(|file| file.id));
+    }
+    assert_eq!(actual, expected);
 }

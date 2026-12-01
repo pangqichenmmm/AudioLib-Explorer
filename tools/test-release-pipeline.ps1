@@ -43,10 +43,11 @@ Invoke-FixtureGit @('commit','-qm','fixture')
 $taskRun=Join-Path $taskRoot '.rust-validation/release-pipeline/test'
 $taskRunner=Join-Path $PSScriptRoot 'release-pipeline.ps1'
 $taskPwsh=Join-Path $PSHOME ('pwsh'+$(if($IsWindows){'.exe'}else{''}))
-function Invoke-Pipeline([string]$Action='Run',[int]$ExpectedExit=0,[string[]]$ExtraArguments=@()) {
+function Invoke-Pipeline([string]$Action='Run',[int]$ExpectedExit=0,[string[]]$ExtraArguments=@(),[switch]$WithCleanup) {
     # These routing fixtures contain synthetic call logs in target, not a real
     # Cargo cache. Actual default cleanup/resume is covered by test-build-artifacts.
-    $taskOutput=& $taskPwsh -NoProfile -File $taskRunner -Root $taskRoot -PlanFile $taskPlanPath -RunDirectory $taskRun -Tag v0.0.1 -Action $Action '-CleanBuildArtifacts:$false' @ExtraArguments 2>&1
+    $taskCleanupArguments=@(if(!$WithCleanup){'-CleanBuildArtifacts:$false'})
+    $taskOutput=& $taskPwsh -NoProfile -File $taskRunner -Root $taskRoot -PlanFile $taskPlanPath -RunDirectory $taskRun -Tag v0.0.1 -Action $Action @taskCleanupArguments @ExtraArguments 2>&1
     if($LASTEXITCODE -ne $ExpectedExit){throw "Unexpected pipeline exit: $($taskOutput -join ' ')"}
     if(@($taskOutput).Count -gt (($taskPlan.stages.Count+2)*2+1)){throw ('Runner leaked stage output: ' + (($taskOutput | Select-Object -First 12) -join ' '))}
     return $taskOutput
@@ -204,11 +205,59 @@ if(Test-Path -LiteralPath target/move-head){
     $null=Invoke-Pipeline 'Run' 1
     if((Read-State).status -ne 'failed'){throw 'Nonzero PowerShell script exit was accepted.'}
     Write-Host 'PASS: accepted dependencies cannot be mutated; failed acceptance stops installation; PowerShell exit codes propagate.'
+
+    $taskCompilerProbe=@'
+$selection=@{
+    rustc=[Environment]::GetEnvironmentVariable('RUSTC')
+    wrapper=[Environment]::GetEnvironmentVariable('RUSTC_WRAPPER')
+    workspace_wrapper=[Environment]::GetEnvironmentVariable('RUSTC_WORKSPACE_WRAPPER')
+}
+$selection | ConvertTo-Json -Compress | Set-Content -LiteralPath target/compiler-selection.json -Encoding utf8
+'@
+    [IO.File]::WriteAllText((Join-Path $taskRoot 'compiler-probe.ps1'),$taskCompilerProbe)
+    $taskPlan.environment_tools=@()
+    $taskPlan.stages=@(@{id='compiler';script='compiler-probe.ps1';outputs=@('target/compiler-selection.json')})
+    $taskPlan | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $taskPlanPath -Encoding utf8
+    Invoke-FixtureGit @('add','.'); Invoke-FixtureGit @('commit','-qm','compiler pin fixture')
+    $taskPinnedCompiler=Join-Path $taskRoot 'target/rustc fixture'
+    $taskOtherCompiler=Join-Path $taskRoot 'target/other rustc fixture'
+    [IO.File]::WriteAllText($taskPinnedCompiler,'fixture executable identity')
+    [IO.File]::WriteAllText($taskOtherCompiler,'another executable identity')
+    $taskCompilerVariables=@('RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER')
+    $taskSavedCompilerVariables=@{}
+    foreach($name in $taskCompilerVariables){
+        $taskSavedCompilerVariables[$name]=[Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name,'ambient compiler fixture')
+    }
+    try {
+        $null=Invoke-Pipeline 'Run' 0 @('-PinnedRustc',$taskPinnedCompiler)
+        $selection=Get-Content -LiteralPath (Join-Path $taskRoot 'target/compiler-selection.json') -Raw | ConvertFrom-Json
+        if($selection.rustc -cne $taskPinnedCompiler -or $selection.wrapper -cne '' -or $selection.workspace_wrapper -cne ''){
+            throw 'The stage did not receive the pinned compiler and explicitly disabled wrappers.'
+        }
+        $null=Invoke-Pipeline 'Run' 0 @('-PinnedRustc',$taskPinnedCompiler)
+        if((Read-State).stages.compiler.status -ne 'reused'){throw 'Identical compiler selection did not reuse stage evidence.'}
+        $null=Invoke-Pipeline 'Run' 0 @('-PinnedRustc',$taskOtherCompiler)
+        $selection=Get-Content -LiteralPath (Join-Path $taskRoot 'target/compiler-selection.json') -Raw | ConvertFrom-Json
+        if((Read-State).stages.compiler.status -ne 'passed' -or $selection.rustc -cne $taskOtherCompiler){
+            throw 'Changed compiler selection reused stale stage evidence.'
+        }
+        if(@($taskCompilerVariables | Where-Object { [Environment]::GetEnvironmentVariable($_) -cne 'ambient compiler fixture' }).Count){
+            throw 'Compiler pin modified the caller environment.'
+        }
+    } finally {
+        foreach($name in $taskCompilerVariables){
+            if($null -eq $taskSavedCompilerVariables[$name]){[Environment]::SetEnvironmentVariable($name,[NullString]::Value)}
+            else {[Environment]::SetEnvironmentVariable($name,$taskSavedCompilerVariables[$name])}
+        }
+    }
+    Write-Host 'PASS: pinned compiler and explicitly empty wrappers reach stage children; changing the pin invalidates reuse.'
     }
     New-Item -ItemType Directory -Path (Join-Path $taskRoot 'target') -Force | Out-Null
     $taskStub=@'
 param($Tag,$Profile,[switch]$WithoutAsio,[switch]$SkipBuild,[switch]$SkipArchive,$BinaryDirectory,$Source,$Destination='local_release',$VersionManifest='Cargo.toml',[string[]]$Package,[switch]$Asio,
-    $ExpectedCommit,$ReportPath,$BuildReport,[switch]$ValidateRuntime,$SigningIdentity,$OutputDirectory)
+    $ExpectedCommit,$ReportPath,$BuildReport,[switch]$ValidateRuntime,$SigningIdentity,$OutputDirectory,[switch]$RecordCargoFingerprint,
+    $Target,[switch]$BuildValidationFixture,$Action,$Mode,$MaxGiB,$Root,$TargetDirectory)
 $ErrorActionPreference='Stop'
 $fixtureRoot=[IO.Path]::GetFullPath((Get-Location).ProviderPath)
 . (Join-Path $PSScriptRoot 'build-cache.ps1')
@@ -224,19 +273,22 @@ function Write-FixtureFile([string]$Relative,[string]$Contents) {
     [IO.File]::WriteAllText($path,$Contents)
 }
 $scriptName=[IO.Path]::GetFileName($MyInvocation.MyCommand.Path)
-@{script=$scriptName;profile=$Profile;without_asio=[bool]$WithoutAsio;asio=[bool]$Asio;skip_archive=[bool]$SkipArchive;packages=@($Package);destination=$Destination;version_manifest=$VersionManifest} | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $fixtureTarget 'profile-calls.jsonl')
+@{script=$scriptName;profile=$Profile;without_asio=[bool]$WithoutAsio;asio=[bool]$Asio;skip_archive=[bool]$SkipArchive;packages=@($Package);destination=$Destination;version_manifest=$VersionManifest;
+  cargo_fingerprint_logging=[bool]$RecordCargoFingerprint;max_gib=$MaxGiB} | ConvertTo-Json -Compress | Add-Content -LiteralPath (Join-Path $fixtureTarget 'profile-calls.jsonl')
 # Model what each real tool produces, independently of the plan's declarations.
 switch -Exact ($scriptName) {
     'check-release-licenses.ps1' {
         $requiredProfile = if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'macos-profile')) { 'MacosClient' } else { 'WindowsClient' }
-        if ($Profile -cne $requiredProfile) { throw 'Wrong license preflight profile.' }
+        if ($Profile -cne $requiredProfile -and !($requiredProfile -ceq 'MacosClient' -and $Profile -ceq 'Server' -and $Target -ceq 'aarch64-apple-darwin')) {
+            throw 'Wrong license preflight profile.'
+        }
         if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'missing-license')) { throw 'Synthetic external notice missing.' }
     }
     'build-release.ps1' {
         Write-FixtureFile 'target/x86_64-pc-windows-msvc/release/AudioLibExplorer.exe' "desktop without_asio=$WithoutAsio"
         Write-FixtureFile 'target/x86_64-pc-windows-msvc/release/AudioLibCli.exe' "cli without_asio=$WithoutAsio"
     }
-    'build-macos-client-pipeline.ps1' {
+    'build-macos-client.ps1' {
         $head = & git -C $fixtureRoot rev-parse HEAD
         if ($LASTEXITCODE -ne 0 -or $ExpectedCommit -cne $head) { throw 'Wrong Mac build commit.' }
         $warmMarker = Join-Path $fixtureTarget 'macos-warm-cache'
@@ -253,7 +305,28 @@ switch -Exact ($scriptName) {
         if ($Tag -cne 'v0.0.1' -or !$ValidateRuntime -or $SigningIdentity -cne '-' -or $proof.commit -cne $ExpectedCommit -or !$proof.warmed) {
             throw 'Formal Mac packaging did not request native acceptance with fresh proof on the warmed target.'
         }
+        if (Test-Path -LiteralPath (Join-Path $fixtureTarget 'fail-macos-package')) { throw 'Synthetic Mac client acceptance failure.' }
         Write-FixtureFile (Join-Path $OutputDirectory 'accepted.fixture') $ExpectedCommit
+    }
+    'build-server-release.ps1' {
+        if ($Target -cne 'aarch64-apple-darwin' -or !$BuildValidationFixture) { throw 'Wrong Mac server build route.' }
+        foreach ($binary in 'audiolib-server','audiolib-migrate','search-benchmark') {
+            Write-FixtureFile "target/aarch64-apple-darwin/release/$binary" "synthetic Mac binary $binary"
+        }
+    }
+    'package-server.ps1' {
+        if ($Tag -cne 'v0.0.1' -or $Target -cne 'aarch64-apple-darwin') { throw 'Wrong Mac server package route.' }
+        Write-FixtureFile 'dist/latest/server-macos-arm64/audiolib-server' 'synthetic server'
+        foreach ($suffix in '.tar.gz','.tar.gz.sha256','-report.json') {
+            Write-FixtureFile "dist/latest/AudioLibServer-v0.0.1-macos-arm64$suffix" 'synthetic server archive evidence'
+        }
+    }
+    'clean-build-artifacts.ps1' {
+        if ($Action -cne 'Run' -or $Mode -cne 'Intermediate' -or $TargetDirectory -cne $fixtureTarget -or $Root -cne $fixtureRoot) {
+            throw 'Wrong Mac cache cleanup route.'
+        }
+        $exclusive = Enter-AudioLibBuildLease $Root -Exclusive
+        $exclusive.Dispose()
     }
     'package-portable.ps1' {
         if (!$SkipBuild) { throw 'Profile packaging must reuse its build.' }
@@ -418,6 +491,10 @@ $reports=Join-Path (Get-Location).ProviderPath '.rust-validation/release-pipelin
 if (!$ReportPath.StartsWith($reports+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase) -or
     [IO.Path]::GetFileName($ReportPath) -cne 'server-validation.json') { throw 'Mock server receipt escaped fixture run.' }
 Write-Host 'Synthetic compatibility diagnostics precede the JSON receipt.'
+if (Test-Path -LiteralPath target/macos-profile) {
+    if ($Target -cne 'aarch64-apple-darwin' -or !$UseReleaseFixture) { throw 'Wrong Mac server acceptance route.' }
+    '{"script":"validate-server-package.ps1"}' | Add-Content -LiteralPath target/profile-calls.jsonl
+}
 if (Test-Path -LiteralPath target/fail-server-accept) { throw 'Synthetic server acceptance failure.' }
 $proof=@{success=$true;tag=$Tag;target=$Target;release_fixture=$UseReleaseFixture.IsPresent}
 $proof | ConvertTo-Json -Compress | Set-Content -LiteralPath $ReportPath -Encoding utf8
@@ -472,15 +549,16 @@ $proof | ConvertTo-Json -Compress
     }
     Write-Host 'PASS: native server plans write JSON independently of logs, reuse verified receipts, and recover failed or changed receipts without repeating upstream work.'
 
-    foreach ($taskMacScript in 'build-macos-client-pipeline.ps1','package-macos-client.ps1') {
+    foreach ($taskMacScript in 'build-macos-client.ps1','package-macos-client.ps1','build-server-release.ps1','package-server.ps1','clean-build-artifacts.ps1') {
         [IO.File]::WriteAllText((Join-Path $taskRoot "tools/$taskMacScript"),$taskStub)
     }
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'build-macos-client-pipeline.ps1') -Destination (Join-Path $taskRoot 'tools/build-macos-client-pipeline.ps1')
     $taskMacTarget = Join-Path $taskRoot 'target'
     [IO.File]::WriteAllText((Join-Path $taskMacTarget 'macos-profile'),'Mac client fixture')
     $taskMacPlans = @{}
-    foreach ($taskMacProfile in 'macos-client-beta','macos-client') {
+    foreach ($taskMacProfile in 'macos-client-beta','macos-client','macos-release') {
         $taskPlan = Get-Content -LiteralPath (Join-Path $PSScriptRoot "release-plans/$taskMacProfile.json") -Raw | ConvertFrom-Json -AsHashtable
-        if ($taskPlan.host -cne 'macos' -or $taskPlan.require_tag -ne ($taskMacProfile -ceq 'macos-client')) {
+        if ($taskPlan.host -cne 'macos' -or $taskPlan.require_tag -ne ($taskMacProfile -cne 'macos-client-beta')) {
             throw 'Mac plan lost the native host or tagged formal gate.'
         }
         $taskPlan.host = 'any'
@@ -523,6 +601,57 @@ $proof | ConvertTo-Json -Compress
         throw 'Tagged formal plan lost its separate build proof or package acceptance on the warmed target.'
     }
     Write-Host 'PASS: native Mac Beta prewarming retains its target and proof; the same-tree formal tag gets fresh build proof and package acceptance.'
+
+    $taskRun = Join-Path $taskRoot '.rust-validation/release-pipeline/macos-release'
+    $taskPlanPath = Join-Path $taskMacTarget 'macos-release.json'
+    $taskPlan = $taskMacPlans['macos-release']
+    $taskCallsPath = Join-Path $taskMacTarget 'profile-calls.jsonl'
+    [IO.File]::WriteAllText($taskCallsPath, '')
+    $taskPreview = Invoke-Pipeline 'Plan' -WithCleanup | ConvertFrom-Json
+    if (($taskPreview.stages.id -join ',') -cne 'preflight,license-preflight,build,package-accept,server-license-preflight,server-build,server-package,server-accept,build-cache-cleanup' -or
+        (Test-Path -LiteralPath $taskRun)) { throw 'Mac release preview lost the formal order or started work.' }
+    $taskClientFailure = Join-Path $taskMacTarget 'fail-macos-package'
+    $taskServerFailure = Join-Path $taskMacTarget 'fail-server-accept'
+    [IO.File]::WriteAllText($taskClientFailure, 'synthetic failure')
+    $null = Invoke-Pipeline 'Run' 1 -WithCleanup
+    $taskCalls = Get-Content -LiteralPath $taskCallsPath | ForEach-Object { $_ | ConvertFrom-Json }
+    if (($taskCalls.script -join ',') -cne 'check-release.ps1,check-release-licenses.ps1,build-macos-client.ps1,package-macos-client.ps1' -or
+        !$taskCalls[2].cargo_fingerprint_logging -or
+        (Read-State).stages.'package-accept'.status -cne 'failed') {
+        throw 'Failed client acceptance reached the server/cleanup or dropped fingerprint logging.'
+    }
+    Remove-Item -LiteralPath $taskClientFailure
+    [IO.File]::WriteAllText($taskServerFailure, 'synthetic failure')
+    [IO.File]::WriteAllText($taskCallsPath, '')
+    $null = Invoke-Pipeline 'Run' 1 -WithCleanup
+    $taskCalls = Get-Content -LiteralPath $taskCallsPath | ForEach-Object { $_ | ConvertFrom-Json }
+    if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,package-macos-client.ps1,check-release-licenses.ps1,build-server-release.ps1,package-server.ps1,validate-server-package.ps1' -or
+        $taskCalls[0].profile -cne 'MacosClient' -or $taskCalls[2].profile -cne 'Server' -or
+        (Read-State).stages.'server-accept'.status -cne 'failed') {
+        throw 'Mac retry rebuilt the client, changed delivery order, or cleaned after failed server acceptance.'
+    }
+    $taskMacBuildProofHash = (Get-FileHash -LiteralPath (Join-Path $taskRun 'build.json')).Hash
+    Remove-Item -LiteralPath $taskServerFailure
+    [IO.File]::WriteAllText($taskCallsPath, '')
+    $null = Invoke-Pipeline 'Run' -WithCleanup
+    $taskCalls = Get-Content -LiteralPath $taskCallsPath | ForEach-Object { $_ | ConvertFrom-Json }
+    if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,check-release-licenses.ps1,validate-server-package.ps1,clean-build-artifacts.ps1' -or
+        $taskCalls[-1].max_gib -ne 8 -or (Read-State).stages.'build-cache-cleanup'.status -cne 'passed' -or
+        (Get-FileHash -LiteralPath (Join-Path $taskRun 'build.json')).Hash -cne $taskMacBuildProofHash) {
+        throw 'Mac server retry repeated an accepted stage, or changed the final 8 GiB maintenance.'
+    }
+    [IO.File]::WriteAllText($taskCallsPath, '')
+    $null = Invoke-Pipeline 'Run' -WithCleanup
+    $taskCalls = Get-Content -LiteralPath $taskCallsPath | ForEach-Object { $_ | ConvertFrom-Json }
+    if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,check-release-licenses.ps1' -or
+        (Read-State).stages.'build-cache-cleanup'.status -cne 'reused') { throw 'Unchanged Mac retry repeated delivery or cleanup.' }
+
+    [IO.File]::WriteAllText($taskCallsPath, '')
+    $null = Invoke-Pipeline 'Run' 0 @('-BuildCacheLimitGiB','6.5') -WithCleanup
+    $taskCalls = Get-Content -LiteralPath $taskCallsPath | ForEach-Object { $_ | ConvertFrom-Json }
+    if (($taskCalls.script -join ',') -cne 'check-release-licenses.ps1,check-release-licenses.ps1,clean-build-artifacts.ps1' -or
+        $taskCalls[-1].max_gib -ne 6.5) { throw 'Explicit CLI cache budget did not override only the plan default.' }
+    Write-Host 'PASS: formal Mac client acceptance gates server work, native fingerprint logging is forwarded, and resumed delivery cleans once at the selected budget.'
 } finally {
     [Environment]::SetEnvironmentVariable('AUDIOLIB_PIPELINE_TEST',$taskSaved)
     $env:GH_TOKEN=$taskSavedGhToken

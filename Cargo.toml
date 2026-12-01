@@ -4,7 +4,7 @@ members = ["crates/audiolib-core", "crates/audiolib-ai", "crates/audiolib-db", "
 exclude = ["vendor/libsqlite3-sys"]
 
 [workspace.package]
-version = "1.0.8"
+version = "1.1.7"
 edition = "2024"
 rust-version = "1.97"
 license = "GPL-3.0-only"

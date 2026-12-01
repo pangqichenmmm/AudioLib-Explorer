@@ -10,7 +10,7 @@
 //! describe ([`DataSourceSettings::legacy_profile_id`]), so older clients keep working;
 //! see [`RemoteSecrets::reconcile`] and [`RemoteSecrets::mirror`].
 use crate::error::{RemoteError, Result};
-use crate::util::write_atomic;
+use crate::util::write_atomic_private;
 use audiolib_core::config::DataSourceSettings;
 use audiolib_core::server_url::ServerAddress;
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,11 @@ fn server_binding(value: &str) -> Result<String> {
     Ok(address.api_url())
 }
 
+/// Compare complete API endpoints, preserving case-sensitive reverse-proxy prefixes.
+pub fn same_api_endpoint(left: &str, right: &str) -> bool {
+    matches!((server_binding(left), server_binding(right)), (Ok(left), Ok(right)) if left == right)
+}
+
 fn binding_error() -> RemoteError {
     RemoteError::Validation(
         "Stored server credentials do not match the configured address; re-enter the access token"
@@ -101,6 +106,29 @@ impl RemoteSecrets {
             .filter(|secret| !secret.unavailable)
             .map(|secret| secret.token.as_str())
             .unwrap_or_default()
+    }
+
+    /// Select credentials for a temporary endpoint override after loading committed
+    /// profiles. Preserve global WebDAV credentials only for the configured server.
+    pub fn for_endpoint(&self, settings: &DataSourceSettings, url: &str) -> Result<Self> {
+        let target = server_binding(url)?;
+        let token = settings
+            .active_profile()
+            .into_iter()
+            .chain(&settings.profiles)
+            .find(|profile| server_binding(&profile.server_url).ok().as_ref() == Some(&target))
+            .map(|profile| self.token_for(&profile.id))
+            .unwrap_or_default();
+        let configured = server_binding(&settings.server_url).ok().as_ref() == Some(&target);
+        Ok(Self {
+            token: token.to_owned(),
+            webdav_password: if configured {
+                self.webdav_password.clone()
+            } else {
+                String::new()
+            },
+            ..Self::default()
+        })
     }
 
     /// Save (or clear, when empty after trimming) a profile's token.
@@ -301,12 +329,7 @@ pub fn save_secrets(data_root: &Path, secrets: &RemoteSecrets) -> Result<()> {
         data.extend_from_slice(PLAIN_MAGIC);
         data.extend(json);
     }
-    write_atomic(&path, &data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    write_atomic_private(&path, &data)?;
     Ok(())
 }
 
@@ -639,6 +662,48 @@ mod profile_tests {
             save_secrets(directory.path(), &invalid_binding).unwrap();
             assert!(load_profile_secrets(directory.path(), &committed).is_err());
         }
+    }
+
+    #[test]
+    fn overrides_only_use_credentials_for_the_exact_endpoint() {
+        let mut settings = server_settings("https://host.test/One");
+        let second = settings
+            .add_profile("Second", "https://other.test/Two")
+            .unwrap();
+        let mut secrets = RemoteSecrets::default();
+        secrets.set_token(DEFAULT_PROFILE_ID, "first");
+        secrets.set_token(&second, "second");
+        secrets.bind_profiles(&settings).unwrap();
+        secrets.webdav_password = "dav".into();
+        assert_eq!(
+            secrets
+                .for_endpoint(&settings, "https://HOST.test:443/One/api/v1")
+                .unwrap()
+                .token,
+            "first"
+        );
+        let other = secrets
+            .for_endpoint(&settings, "https://other.test/Two")
+            .unwrap();
+        assert_eq!(other.token, "second");
+        assert!(other.webdav_password.is_empty());
+        // Legacy profile grouping folds prefix case even when an admin edited only the
+        // top-level URL. The mirrored token still belongs to its original profile.
+        settings.server_url = "https://host.test/one".into();
+        assert!(
+            secrets
+                .for_endpoint(&settings, &settings.server_url)
+                .unwrap()
+                .token
+                .is_empty()
+        );
+        settings.server_url = "https://host.test/One".into();
+        assert!(
+            secrets
+                .for_endpoint(&settings, "https://host.test/one")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

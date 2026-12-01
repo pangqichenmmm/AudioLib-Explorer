@@ -1,47 +1,8 @@
 // app/audiolib-desktop/src/search_v2_ui_tests.rs
-//! Migration/import modal and refresh-notice interaction tests on Slint's test backend.
-use crate::{AppWindow, theme::apply_theme, ui_tests::click_label};
+//! Migration and import modal interaction tests on Slint's test backend.
+use crate::{AppWindow, ui_tests::click_label};
 use slint::ComponentHandle;
 use std::{cell::RefCell, rc::Rc};
-
-#[test]
-fn refresh_notice_text_and_button_share_the_action_and_busy_gate() {
-    i_slint_backend_testing::init_no_event_loop();
-    for theme in ["default", "studio"] {
-        for chinese in [false, true] {
-            let ui = AppWindow::new().unwrap();
-            apply_theme(&ui, theme);
-            ui.window()
-                .set_size(slint::LogicalSize::new(1400.0, 1000.0));
-            ui.set_chinese(chinese);
-            ui.set_remote_mode(true);
-            ui.set_remote_notice_kind(1);
-            ui.set_remote_notice_refresh(true);
-            let text = if chinese {
-                "服务器音效库已更新，点击刷新"
-            } else {
-                "Server library updated, click to refresh"
-            };
-            ui.set_remote_notice(text.into());
-            let clicks = Rc::new(RefCell::new(0));
-            let seen = clicks.clone();
-            ui.on_remote_notice_action(move || *seen.borrow_mut() += 1);
-            ui.show().unwrap();
-            click_label(&ui, text);
-            click_label(&ui, if chinese { "刷新" } else { "Refresh" });
-            assert_eq!(*clicks.borrow(), 2);
-            ui.set_ds_syncing(true);
-            click_label(&ui, text);
-            assert_eq!(*clicks.borrow(), 2);
-            ui.set_ds_syncing(false);
-            ui.set_vi_state(1);
-            assert!(ui.get_background_blocked());
-            click_label(&ui, text);
-            assert_eq!(*clicks.borrow(), 2);
-            ui.hide().unwrap();
-        }
-    }
-}
 
 #[test]
 fn migration_cancel_and_rollback_require_confirmation_and_manage_permission() {

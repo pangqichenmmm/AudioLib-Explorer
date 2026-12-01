@@ -33,6 +33,19 @@ pub fn validate_guidance(value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Bounded ASCII session identifier safe for provider HTTP request headers.
+pub fn validate_session(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 80
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+    {
+        return Err(AiError::Invalid);
+    }
+    Ok(())
+}
+
 /// Global prompt choice. The last custom draft survives switching back to the default.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,9 +312,28 @@ fn validate_endpoint_url(value: &str, allow_private_http: bool) -> Result<()> {
     Ok(())
 }
 
+/// Overwrite sensitive bytes in place before deallocation.
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    // SAFETY: `bytes` is an exclusively borrowed, initialized mutable byte slice.
+    unsafe {
+        std::ptr::write_bytes(bytes.as_mut_ptr(), 0, bytes.len());
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Secret bytes have a redacted Debug implementation and are never serializable.
 #[derive(Clone, Default)]
 pub struct ApiKey(String);
+impl Drop for ApiKey {
+    fn drop(&mut self) {
+        // SAFETY: Writing NUL bytes (`0u8`) across the buffer preserves valid UTF-8
+        // before the owned `String` is dropped.
+        zeroize_bytes(unsafe { self.0.as_bytes_mut() });
+    }
+}
 impl std::fmt::Debug for ApiKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApiKey([redacted])")
@@ -309,13 +341,19 @@ impl std::fmt::Debug for ApiKey {
 }
 impl ApiKey {
     /// Trim surrounding clipboard whitespace and reject embedded header controls.
-    pub fn new(value: String) -> Result<Self> {
-        let trimmed = value.trim();
-        if value.len() > 4096 || trimmed.chars().any(char::is_control) {
-            Err(AiError::InvalidConfig(ConfigField::Key))
-        } else {
-            Ok(Self(trimmed.to_owned()))
-        }
+    pub fn new(mut value: String) -> Result<Self> {
+        let result = {
+            let trimmed = value.trim();
+            if value.len() > 4096 || trimmed.chars().any(char::is_control) {
+                Err(AiError::InvalidConfig(ConfigField::Key))
+            } else {
+                Ok(Self(trimmed.to_owned()))
+            }
+        };
+        // SAFETY: Writing NUL bytes (`0u8`) across the buffer preserves valid UTF-8
+        // before the temporary input `String` is dropped.
+        zeroize_bytes(unsafe { value.as_bytes_mut() });
+        result
     }
     /// Whether the profile has a session or stored credential.
     pub fn is_empty(&self) -> bool {

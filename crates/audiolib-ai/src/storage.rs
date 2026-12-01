@@ -185,7 +185,15 @@ impl ProfileStore {
             return Err(AiError::SessionOnly);
         }
         let plain = audiolib_windows::unprotect_user_secret(bytes).map_err(|_| AiError::Storage)?;
-        ApiKey::new(String::from_utf8(plain).map_err(|_| AiError::Storage)?)
+        let text = match String::from_utf8(plain) {
+            Ok(text) => text,
+            Err(error) => {
+                let mut raw = error.into_bytes();
+                crate::config::zeroize_bytes(&mut raw);
+                return Err(AiError::Storage);
+            }
+        };
+        ApiKey::new(text)
     }
     /// Resolve an unsaved discovery draft without storing it. A stored key is only
     /// reused for the same saved profile, protocol and endpoint; supplied keys win.

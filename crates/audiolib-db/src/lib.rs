@@ -12,6 +12,8 @@ mod id_membership;
 mod import_lease;
 mod list_waveforms;
 pub mod local_play_history;
+mod local_relocation;
+pub use local_relocation::LocalRelocationGuard;
 mod management;
 #[cfg(test)]
 mod metadata_plain_tests;
@@ -20,6 +22,8 @@ pub mod migration;
 pub mod migration9;
 mod owned_cancellation;
 mod path_identity;
+#[cfg(feature = "scanner")]
+mod path_repair;
 #[cfg(feature = "scanner")]
 pub mod scanner;
 mod schema;
@@ -296,6 +300,8 @@ pub struct SqliteProvider {
     /// Session state of local list Waveforms (computed file versions, decode failures).
     list_waveform_memory: list_waveforms::ListWaveformMemory,
     dir_index: dir_search::DirIndexCache,
+    pending_main: Mutex<Option<scoped_search::PendingMain>>,
+    scoped_folders: Mutex<Option<Arc<scoped_search::FolderIndex>>>,
     // Declared last so every SQLite connection closes before the owned directory is removed.
     _owned_snapshot_directory: Option<tempfile::TempDir>,
 }
@@ -679,6 +685,29 @@ impl SqliteProvider {
             None => migration::prepare_writable(path, cancel, &mut progress)?,
         }
         let _isolation = management::AdministrationLease::shared(path)?;
+        let provider = Self::open_prepared_writable(path)?;
+        // Identity admission obtains the exclusive administration lease itself;
+        // never retain startup's shared lease while asking for that exclusion.
+        drop(_isolation);
+        // Only a completed local/p1 provider can retire the durable import owner.
+        // Keep its lock inode; contention during shared-to-exclusive cleanup
+        // leaves the receipt available for the next matching local open.
+        if let Some(intent) = &import_intent {
+            let namespace = intent.admission_namespace()?;
+            provider.admit_import_identity(Some(&namespace))?;
+            if let Some(owner) = import_owner {
+                owner.clear_completed_intent(intent)?;
+            } else if let Some(lease) = &creation_lease {
+                lease.clear_completed_intent(intent)?;
+            } else if let Some(lease) = &existing_import_lease {
+                lease.try_clear_completed_intent(intent)?;
+            }
+        }
+        Ok(provider)
+    }
+
+    /// Open a prepared library at its final path while the caller holds the administration lease.
+    fn open_prepared_writable(path: &Path) -> Result<Self> {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
             .map_err(db_error)?;
         // An administrator may replace a file between preparation and lease acquisition.
@@ -698,8 +727,9 @@ impl SqliteProvider {
         conn.pragma_update(None, "mmap_size", 0).map_err(db_error)?;
         let tokenizer = load_tokenizer();
         schema::register_tokenizer(&conn, tokenizer.clone())?;
+        dir_search::upgrade_published_tracking(&conn)?;
         let derived = schema::source_tags_ready(&conn)?;
-        let provider = Self {
+        Ok(Self {
             album_namespace: RwLock::new(albums::namespace(&conn)?),
             legacy_album_scope: RwLock::new(albums::legacy_scope(&conn)?),
             path: path.to_path_buf(),
@@ -720,26 +750,10 @@ impl SqliteProvider {
             derived_tags: AtomicBool::new(derived),
             list_waveform_memory: Default::default(),
             dir_index: Default::default(),
+            pending_main: Default::default(),
+            scoped_folders: Default::default(),
             _owned_snapshot_directory: None,
-        };
-        // Identity admission obtains the exclusive administration lease itself;
-        // never retain startup's shared lease while asking for that exclusion.
-        drop(_isolation);
-        // Only a completed local/p1 provider can retire the durable import owner.
-        // Keep its lock inode; contention during shared-to-exclusive cleanup
-        // leaves the receipt available for the next matching local open.
-        if let Some(intent) = &import_intent {
-            let namespace = intent.admission_namespace()?;
-            provider.admit_import_identity(Some(&namespace))?;
-            if let Some(owner) = import_owner {
-                owner.clear_completed_intent(intent)?;
-            } else if let Some(lease) = &creation_lease {
-                lease.clear_completed_intent(intent)?;
-            } else if let Some(lease) = &existing_import_lease {
-                lease.try_clear_completed_intent(intent)?;
-            }
-        }
-        Ok(provider)
+        })
     }
 
     /// Upgrade older source-keyword text through checked maintenance. Idempotent;
@@ -775,13 +789,19 @@ impl SqliteProvider {
     /// File backing this provider; older read-only inputs may use an owned upgraded copy.
     /// Cached identity of this local library; no database access on the event loop.
     pub fn album_namespace(&self) -> String {
-        self.album_namespace.read().unwrap().clone()
+        self.album_namespace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Captured pre-entity local database identity for one-time preference migration.
     /// Only an explicit local-client upgrade records this; new-library imports clear it.
     pub fn legacy_album_scope(&self) -> Option<String> {
-        self.legacy_album_scope.read().unwrap().clone()
+        self.legacy_album_scope
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn admit_import_identity(&self, desired_namespace: Option<&str>) -> Result<()> {
@@ -1068,6 +1088,8 @@ impl SqliteProvider {
             derived_tags: AtomicBool::new(derived),
             list_waveform_memory: Default::default(),
             dir_index: Default::default(),
+            pending_main: Default::default(),
+            scoped_folders: Default::default(),
             _owned_snapshot_directory: owned_directory,
         })
     }
@@ -1363,9 +1385,19 @@ impl SqliteProvider {
     /// its configured root instead of becoming a separate top-level folder.
     #[cfg(feature = "scanner")]
     pub fn ensure_scan_folder(&self, folder: &Path, root: &Path) -> Result<()> {
+        self.ensure_scan_folder_with(folder, root, &mut path_identity::folder_id)
+    }
+
+    #[cfg(feature = "scanner")]
+    fn ensure_scan_folder_with(
+        &self,
+        folder: &Path,
+        root: &Path,
+        lookup: &mut impl FnMut(&Connection, &str) -> Result<Option<i64>>,
+    ) -> Result<()> {
         let mut conn = self.writer()?;
         let tx = conn.transaction().map_err(db_error)?;
-        ensure_folder(&tx, folder, root)?;
+        ensure_folder_with(&tx, folder, root, lookup)?;
         tx.commit().map_err(db_error)
     }
 
@@ -1422,6 +1454,7 @@ impl SqliteProvider {
             }
             let file_size = i64::try_from(item.size)
                 .map_err(|_| Error::Validation("Audio file exceeds SQLite size range".into()))?;
+            path_identity::validate_source_path(&item.path)?;
             let text = display_path(&item.path);
             let key = path_key(&text);
             let candidates = find_existing
@@ -1838,7 +1871,10 @@ impl SqliteProvider {
     }
 
     fn observe_search_revision(&self) -> Result<u64> {
-        let mut observer = self.revision_reader.lock().unwrap();
+        let mut observer = self
+            .revision_reader
+            .lock()
+            .map_err(|_| Error::Database("Search revision observer lock was poisoned".into()))?;
         if observer.is_none() {
             // Every observer access holds revision_reader; no connection or
             // statement escapes this mutex guard.
@@ -1851,9 +1887,10 @@ impl SqliteProvider {
                 .map_err(db_error)?;
             *observer = Some(conn);
         }
-        let mut statement = observer
+        let conn = observer
             .as_ref()
-            .unwrap()
+            .ok_or_else(|| Error::Database("Search revision observer is unavailable".into()))?;
+        let mut statement = conn
             .prepare_cached("PRAGMA data_version")
             .map_err(db_error)?;
         statement
@@ -1891,7 +1928,7 @@ impl SqliteProvider {
             .then(|| {
                 self.ranking_cache
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .get(&cache_revision, &query)
             })
             .flatten();
@@ -1931,7 +1968,7 @@ impl SqliteProvider {
             {
                 self.ranking_cache
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .insert(cache_revision, query, ids.clone());
             }
             ids
@@ -2046,26 +2083,7 @@ impl SqliteProvider {
             total_count += 1;
         }
         check_cancel()?;
-        let json = serde_json::to_string(&page_ids).map_err(|e| Error::Database(e.to_string()))?;
-        let projection = audio_projection(tx)?;
-        let mut statement = tx.prepare(&format!("SELECT {projection} FROM audio_files af WHERE af.id IN (SELECT value FROM json_each(?1))"))
-            .map_err(db_error)?;
-        let mut files = statement
-            .query_map([json], audio_from_row)
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?
-            .into_iter()
-            .map(|file| (file.id, file))
-            .collect::<std::collections::HashMap<_, _>>();
-        let results = page_ids
-            .into_iter()
-            .map(|id| {
-                files.remove(&id).ok_or_else(|| {
-                    Error::Database("Ranking and Metadata snapshots disagree".into())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let results = hydrate_ranked_ids(tx, &page_ids)?;
         Ok(Some(SearchPage {
             total_count_exact: true,
             returned_count: results.len(),
@@ -2348,7 +2366,7 @@ impl SqliteProvider {
         }
         let start = Instant::now();
         let before = self.observe_search_revision()?;
-        let mut conn = self.search_reader(cancel)?;
+        let mut conn = self.search_reader(cancel.clone())?;
         let tx = conn.transaction().map_err(db_error)?;
         tx.query_row("SELECT COUNT(*) FROM library_meta", [], |row| {
             row.get::<_, i64>(0)
@@ -2361,45 +2379,57 @@ impl SqliteProvider {
             ));
         }
         let cursor = scoped_search::native_cursor(self, request, revision)?;
+        if let Some(anchor) = &cursor
+            && let Some(page) = scoped_search::indexed_native_continuation(
+                self, &tx, request, revision, anchor, start,
+            )?
+        {
+            return Ok(page);
+        }
         let position = cursor
             .as_ref()
             .map_or(request.offset as u64, |(_, position)| *position);
-        let page = dir_search::search(&dir_search::DirSearch {
-            conn: &tx,
-            cache: &self.dir_index,
-            jieba: &self.tokenizer,
-            query: &request.query,
-            scope: request.scope,
-            visibility: request.filters.visibility,
-            cursor: cursor.as_ref().map(|(inner, _)| inner.as_str()),
-            offset: request.offset,
-            limit: request.limit,
-        })?;
+        let page = dir_search::search_with_ranking(
+            &dir_search::DirSearch {
+                conn: &tx,
+                cache: &self.dir_index,
+                jieba: &self.tokenizer,
+                query: &request.query,
+                scope: request.scope,
+                visibility: request.filters.visibility,
+                cursor: cursor.as_ref().map(|(inner, _)| inner.as_str()),
+                offset: request.offset,
+                limit: request.limit,
+            },
+            |query| {
+                search_rank_parallel::collect(
+                    self,
+                    &tx,
+                    query.to_owned(),
+                    search_rank_parallel::Snapshot {
+                        revision,
+                        cache_eligible: true,
+                        cancel: cancel.as_ref(),
+                    },
+                )
+            },
+            |query, scores| {
+                if self.observe_search_revision()? == revision {
+                    *self
+                        .pending_main
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                        Some(scoped_search::PendingMain {
+                            revision,
+                            query,
+                            scores,
+                        });
+                }
+                Ok(())
+            },
+        )?;
         let ids = page.hits.iter().map(|hit| hit.id).collect::<Vec<_>>();
-        let json =
-            serde_json::to_string(&ids).map_err(|error| Error::Database(error.to_string()))?;
-        let projection = audio_projection(&tx)?;
-        let mut statement = tx
-            .prepare(&format!(
-                "SELECT {projection} FROM audio_files af WHERE af.id IN (SELECT value FROM json_each(?1))"
-            ))
-            .map_err(db_error)?;
-        let mut files = statement
-            .query_map(params![json], audio_from_row)
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db_error)?
-            .into_iter()
-            .map(|file| (file.id, file))
-            .collect::<std::collections::HashMap<_, _>>();
-        let results = ids
-            .into_iter()
-            .map(|id| {
-                files.remove(&id).ok_or_else(|| {
-                    Error::Database("Path search and Metadata snapshots disagree".into())
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let results = hydrate_ranked_ids(&tx, &ids)?;
         let next_position = position.saturating_add(results.len() as u64);
         let next_cursor = page
             .has_more
@@ -2680,7 +2710,7 @@ impl SqliteProvider {
                 (
                     self.ranking_cache
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&cache_revision, &query),
                     Some(cache_revision),
                 )
@@ -3040,7 +3070,10 @@ impl DataProvider for SqliteProvider {
     }
 
     fn search_revision(&self) -> Result<Option<u64>> {
-        let _gate = self.read_gate.read().unwrap();
+        let _gate = self
+            .read_gate
+            .read()
+            .map_err(|_| Error::Database("Library reader gate was poisoned".into()))?;
         // data_version is comparable only on the SAME connection. A dedicated observer
         // sees commits from our writer as well as other processes and snapshot overlays.
         self.observe_search_revision().map(Some)
@@ -3059,6 +3092,9 @@ impl DataProvider for SqliteProvider {
             return Err(Error::Cancelled);
         }
         result
+    }
+    fn completed_search_total(&self, request: &SearchRequest, revision: u64) -> Option<u64> {
+        scoped_search::completed_total(self, request, revision)
     }
     fn search_folders(&self, request: &SearchRequest) -> Result<Vec<Folder>> {
         self.search_folders_impl(request, None)
@@ -3214,6 +3250,7 @@ impl DataProvider for SqliteProvider {
         } else {
             path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
         };
+        path_identity::validate_source_path(&resolved)?;
         let reader = self.reader()?;
         // Pin candidate selection and row projection to one SQLite snapshot so
         // a concurrent scan cannot reuse the chosen numeric ID between reads.
@@ -3232,6 +3269,26 @@ impl DataProvider for SqliteProvider {
         ).optional().map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
         Ok(folder)
+    }
+    #[cfg(feature = "scanner")]
+    fn preview_path_repair(
+        &self,
+        request: &audiolib_core::path_repair::RepairRequest,
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+    ) -> Result<audiolib_core::path_repair::RepairPreview> {
+        self.preview_replacements(request, roots, cancel)
+    }
+    #[cfg(feature = "scanner")]
+    fn apply_path_repair(
+        &self,
+        preview: &audiolib_core::path_repair::RepairPreview,
+        choices: &[(usize, usize)],
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<BackupReport> {
+        self.commit_replacements(preview, choices, roots, cancel, progress)
     }
     fn relink_audio(&self, id: i64, path: &Path) -> Result<AudioFile> {
         self.management_relink(id, path)
@@ -3616,6 +3673,30 @@ fn snapshot_modified_at(file: &AudioFile) -> Result<&str> {
     })
 }
 
+/// Hydrate only the requested page, preserving its previously resolved search order.
+fn hydrate_ranked_ids(tx: &Connection, page_ids: &[i64]) -> Result<Vec<AudioFile>> {
+    let json = serde_json::to_string(page_ids).map_err(|e| Error::Database(e.to_string()))?;
+    let projection = audio_projection(tx)?;
+    let mut statement = tx.prepare(&format!("SELECT {projection} FROM audio_files af WHERE af.id IN (SELECT value FROM json_each(?1))"))
+            .map_err(db_error)?;
+    let mut files = statement
+        .query_map([json], audio_from_row)
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db_error)?
+        .into_iter()
+        .map(|file| (file.id, file))
+        .collect::<std::collections::HashMap<_, _>>();
+    page_ids
+        .iter()
+        .map(|id| {
+            files
+                .remove(id)
+                .ok_or_else(|| Error::Database("Ranking and Metadata snapshots disagree".into()))
+        })
+        .collect()
+}
+
 fn audio_from_row(row: &Row<'_>) -> rusqlite::Result<AudioFile> {
     let raw = metadata_storage::decode_view(row.get_ref(14)?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Blob, Box::new(error))
@@ -3722,10 +3803,32 @@ fn compile_request_query(jieba: &Jieba, request: &SearchRequest) -> Result<Strin
     }
 }
 
+/// Attach relocated files to an existing directory tree when the selected root is nested in it.
+#[cfg(feature = "scanner")]
+fn indexed_ancestor_or_self<'a>(conn: &Connection, root: &'a Path) -> Result<&'a Path> {
+    for ancestor in root.ancestors() {
+        if path_identity::folder_id(conn, &folder_path_text(ancestor))?.is_some() {
+            return Ok(ancestor);
+        }
+    }
+    Ok(root)
+}
+
 #[cfg(feature = "scanner")]
 fn ensure_folder(conn: &Connection, folder: &Path, root: &Path) -> Result<i64> {
+    ensure_folder_with(conn, folder, root, &mut path_identity::folder_id)
+}
+
+#[cfg(feature = "scanner")]
+fn ensure_folder_with(
+    conn: &Connection,
+    folder: &Path,
+    root: &Path,
+    lookup: &mut impl FnMut(&Connection, &str) -> Result<Option<i64>>,
+) -> Result<i64> {
+    path_identity::validate_source_path(folder)?;
     let display = folder_path_text(folder);
-    let existing = path_identity::folder_id(conn, &display)?
+    let existing = lookup(conn, &display)?
         .map(|id| {
             conn.query_row(
                 "SELECT id,parent_id FROM folders WHERE id=?1",
@@ -3741,7 +3844,7 @@ fn ensure_folder(conn: &Connection, folder: &Path, root: &Path) -> Result<i64> {
         folder
             .parent()
             .filter(|p| p.starts_with(root))
-            .map(|p| ensure_folder(conn, p, root))
+            .map(|p| ensure_folder_with(conn, p, root, lookup))
             .transpose()?
     };
     if let Some((id, old_parent)) = existing {

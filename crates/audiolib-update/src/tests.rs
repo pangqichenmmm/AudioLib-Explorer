@@ -1036,3 +1036,99 @@ fn full_pages_continue_to_the_next_page() {
         ]
     );
 }
+
+#[test]
+fn packaged_dependency_notices_pass_the_update_boundary() {
+    for product in [Product::Server, Product::Desktop] {
+        for name in [
+            "dependencies.json",
+            "inventory.json",
+            "crate-1/LICENSE.Apache2",
+            "crate-1/LICENSE.MIT",
+            "crate-1/license-apache-2.0",
+            "crate-1/LICENSES/Apache-2.0_WITH_LLVM-exception",
+        ] {
+            assert!(
+                package::allowed(product, &format!("licenses/{name}")),
+                "{name}"
+            );
+        }
+        for name in ["LICENSE.exe", "tokens.json", "crate-1/LICENSES/private.db"] {
+            assert!(!package::allowed(product, &format!("licenses/{name}")));
+        }
+    }
+}
+
+#[test]
+fn mac_tar_discards_only_regular_appledouble_metadata() {
+    let magic = [0, 5, 22, 7, 0, 2, 0, 0];
+    for (kind, bytes, valid) in [
+        (tar::EntryType::Regular, magic, true),
+        (tar::EntryType::Regular, [0; 8], false),
+        (tar::EntryType::Symlink, magic, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("server.tar.gz");
+        let encoder = flate2::write::GzEncoder::new(
+            std::fs::File::create(&archive).unwrap(),
+            Default::default(),
+        );
+        let mut writer = tar::Builder::new(encoder);
+        for (name, entry_type, data) in [
+            ("._LICENSE", kind, &bytes[..]),
+            ("audiolib-server", tar::EntryType::Regular, &b"server"[..]),
+            ("audiolib-migrate", tar::EntryType::Regular, &b"tool"[..]),
+            ("LICENSE", tar::EntryType::Regular, &b"license"[..]),
+            ("THIRD_PARTY.md", tar::EntryType::Regular, &b"notices"[..]),
+        ] {
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(entry_type);
+            header.set_mode(0o644);
+            header.set_size(data.len() as u64);
+            writer.append_data(&mut header, name, data).unwrap();
+        }
+        writer.into_inner().unwrap().finish().unwrap();
+        let payload = tempfile::tempdir().unwrap();
+        let result = package::extract_for_platform(
+            &archive,
+            payload.path(),
+            Product::Server,
+            "server.tar.gz",
+            Platform::MacArm64,
+        );
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        assert!(!payload.path().join("._LICENSE").exists());
+    }
+}
+
+/// Verify the contents of published automatic-update archives without starting a binary.
+#[test]
+#[ignore = "requires the published automatic-update archives"]
+fn extract_published_update_archives() {
+    let assets = std::path::PathBuf::from(
+        std::env::var_os("AUDIOLIB_TEST_RELEASE_ASSETS").expect("release assets directory"),
+    );
+    let tag = std::env::var("AUDIOLIB_TEST_RELEASE_TAG").expect("release tag");
+    for (product, platform) in [
+        (Product::Desktop, Platform::WindowsX64),
+        (Product::Server, Platform::WindowsX64),
+        (Product::Server, Platform::MacArm64),
+        (Product::Server, Platform::LinuxX64),
+    ] {
+        let name = asset_names_for_platform(product, &tag, platform)
+            .unwrap()
+            .remove(0);
+        let payload = tempfile::tempdir().unwrap();
+        package::extract_for_platform(
+            &assets.join(&name),
+            payload.path(),
+            product,
+            &name,
+            platform,
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        assert!(payload.path().join("licenses/dependencies.json").is_file());
+        assert!(payload.path().join("licenses/inventory.json").is_file());
+        assert!(!payload.path().join("._LICENSE").exists());
+    }
+}

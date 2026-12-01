@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$ExpectedCommit,
-    [string]$ReportPath
+    [string]$ReportPath,
+    [switch]$RecordCargoFingerprint
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -61,6 +62,8 @@ Assert-Unlinked $ReportPath
 if (Test-Path -LiteralPath $ReportPath) { throw 'Build proof already exists; use a fresh report path.' }
 $taskProofRoot = Split-Path -Parent $ReportPath
 New-Item -ItemType Directory -Path $taskProofRoot -Force | Out-Null
+$taskBuildLog = if ($RecordCargoFingerprint) { $ReportPath + '.cargo.log' } else { Join-Path $taskProofRoot 'build.log' }
+Assert-Unlinked $taskBuildLog
 $taskSaved = @{}
 foreach ($key in @('CARGO_ENCODED_RUSTFLAGS', 'CXXFLAGS_aarch64-apple-darwin', 'CC_SHELL_ESCAPED_FLAGS', 'MACOSX_DEPLOYMENT_TARGET')) {
     $taskSaved[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -89,6 +92,7 @@ $taskProof = [ordered]@{
     success=$false; commit=$ExpectedCommit; version=$taskVersion; target=$taskTarget; minimum_macos='11.0'; asio=$false
     rustc=$taskCompiler; sdk=$taskSdk; arguments=$taskArguments; source=$taskRoot; target_directory=$taskBuildRoot
     private_prefixes=@($taskMappings.Keys); metadata=(Join-Path $taskProofRoot 'cargo-metadata.json'); binaries=[ordered]@{}
+    build_log=$taskBuildLog; cargo_fingerprint_logging=[bool]$RecordCargoFingerprint
 }
 $taskEntered = $false
 $taskLock = $null
@@ -103,8 +107,14 @@ try {
     [Environment]::SetEnvironmentVariable('CXXFLAGS_aarch64-apple-darwin', (($taskSaved['CXXFLAGS_aarch64-apple-darwin'] + ' ' + (($taskNativeFlags | ForEach-Object { Quote-NativeFlag $_ }) -join ' ')).Trim()))
     $env:CC_SHELL_ESCAPED_FLAGS = '1'
     $env:MACOSX_DEPLOYMENT_TARGET = '11.0'
-    & cargo @taskArguments 2>&1 | Tee-Object -FilePath (Join-Path $taskProofRoot 'build.log') | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw 'macOS desktop/CLI release build failed.' }
+    $taskSavedCargoLog = [Environment]::GetEnvironmentVariable('CARGO_LOG')
+    try {
+        if ($RecordCargoFingerprint) { $env:CARGO_LOG = 'cargo::core::compiler::fingerprint=info' }
+        & cargo @taskArguments 2>&1 | Tee-Object -FilePath $taskBuildLog | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw 'macOS desktop/CLI release build failed.' }
+    } finally {
+        if ($RecordCargoFingerprint) { [Environment]::SetEnvironmentVariable('CARGO_LOG', $taskSavedCargoLog) }
+    }
     $metadata = Read-Tool cargo @('metadata', '--format-version', '1', '--locked', '--no-default-features', '--filter-platform', $taskTarget)
     [IO.File]::WriteAllText($taskProof.metadata, $metadata, [Text.UTF8Encoding]::new($false))
     foreach ($name in @('AudioLibExplorer', 'AudioLibCli')) {

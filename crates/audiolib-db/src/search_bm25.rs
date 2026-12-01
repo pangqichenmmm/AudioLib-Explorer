@@ -21,6 +21,7 @@ const COLUMNS: usize = 12;
 const MAX_ROWS: usize = 2_097_152;
 const MAX_SLOTS: usize = 16 * 1024 * 1024 / std::mem::size_of::<u32>();
 const MIN_SPLIT_ROWS: usize = 65_536;
+const MIN_PARALLEL_ROWS: i64 = 262_144;
 const MAX_NATIVE_LENGTH_MATCHES: u64 = 65_536;
 const MISSING: u32 = u32::MAX;
 const LENGTH_BLOCK_SLOTS: usize = 4096;
@@ -394,6 +395,21 @@ pub(crate) struct PartialStats {
     exact_phrase_hit_sum: Option<u64>,
 }
 
+impl PartialStats {
+    /// A single completed group can already rule out the sparse plan. Other
+    /// groups only add hits, even when their phrase alternatives overlap.
+    pub(crate) fn requires_full_lengths(&self) -> bool {
+        self.common_phrase
+            || self
+                .exact_phrase_hit_sum
+                .is_none_or(|hits| hits > sparse_hit_limit(self.layout.row_count))
+    }
+}
+
+fn sparse_hit_limit(rows: i64) -> u64 {
+    (u64::try_from(rows).unwrap_or(0) / 8).min(MAX_NATIVE_LENGTH_MATCHES)
+}
+
 #[derive(Clone)]
 enum PrepareMode {
     Layout,
@@ -460,7 +476,7 @@ impl Prepared {
     pub(crate) fn is_large(&self) -> bool {
         self.layout
             .get()
-            .is_some_and(|layout| layout.row_count >= 262_144)
+            .is_some_and(|layout| layout.row_count >= MIN_PARALLEL_ROWS)
     }
 
     /// Only positional multi-token phrases consider deferring a cold length
@@ -477,12 +493,9 @@ impl Prepared {
     /// from floating-point IDF or an early-stopped phrase count.
     pub(crate) fn sparse_native_lengths(&self) -> bool {
         self.stats.get().is_some_and(|stats| {
-            let Ok(rows) = u64::try_from(stats.layout.row_count) else {
-                return false;
-            };
             !stats.common_phrase
                 && stats.exact_phrase_hit_sum.is_some_and(|hits| {
-                    hits > 0 && hits <= (rows / 8).min(MAX_NATIVE_LENGTH_MATCHES)
+                    hits > 0 && hits <= sparse_hit_limit(stats.layout.row_count)
                 })
         })
     }
@@ -581,12 +594,18 @@ impl Prepared {
         self.lengths.lock().unwrap().is_some()
     }
 
-    /// A scoring-only scheduling hint: a large snapshot and a globally common
-    /// phrase may justify partitioning. This never changes matches or scores.
+    /// Split scoring on large snapshots for a clamped common phrase or a
+    /// compound positional query with many postings to traverse. A single
+    /// compiled term has at most two alternatives. Small summed phrase
+    /// frequencies keep scoring on the root even with cached document lengths.
     pub(crate) fn parallel_worthy(&self) -> bool {
-        self.stats
-            .get()
-            .is_some_and(|stats| stats.layout.row_count >= 262_144 && stats.common_phrase)
+        self.stats.get().is_some_and(|stats| {
+            stats.layout.row_count >= MIN_PARALLEL_ROWS
+                && (stats.common_phrase
+                    || (stats.layout.phrase_count > 2
+                        && self.has_complex_phrase()
+                        && !self.sparse_native_lengths()))
+        })
     }
 }
 
@@ -1805,6 +1824,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compound_positional_scoring_uses_workers_only_for_large_posting_sets() {
+        let should_split = |rows, sizes: &[usize], hits| {
+            let layout = Arc::new(Layout {
+                avgdl: 2.0,
+                phrase_count: sizes.len() as c_int,
+                column_count: COLUMNS as c_int,
+                row_count: rows,
+                phrase_sizes: sizes.to_vec(),
+            });
+            let plan = Prepared::empty(String::new());
+            plan.layout.set(layout.clone()).unwrap();
+            plan.complete_preparation(vec![PartialStats {
+                layout,
+                entries: (0..sizes.len()).map(|i| (i, 1.0)).collect(),
+                common_phrase: false,
+                exact_phrase_hit_sum: Some(hits),
+            }])
+            .unwrap();
+            plan.parallel_worthy()
+        };
+        let compound = [1, 4, 1, 5];
+        assert!(should_split(1_000_000, &compound, 100_000));
+        assert!(!should_split(1_000_000, &compound, 100));
+        assert!(!should_split(10_000, &compound, 5_000));
+        assert!(!should_split(1_000_000, &[1, 5], 100_000));
+        assert!(!should_split(1_000_000, &[1, 1, 1], 100_000));
+    }
+
+    #[test]
     fn sparse_length_hint_requires_exact_bounded_global_counts() {
         let hint = |rows, hits, common_phrase| {
             let plan = Prepared::empty("\"rare token\"".into());
@@ -1815,6 +1863,12 @@ pub(crate) mod tests {
                 row_count: rows,
                 phrase_sizes: vec![2],
             });
+            let partial = PartialStats {
+                layout: layout.clone(),
+                entries: Vec::new(),
+                common_phrase,
+                exact_phrase_hit_sum: hits,
+            };
             assert!(
                 plan.stats
                     .set(Arc::new(Stats {
@@ -1825,16 +1879,20 @@ pub(crate) mod tests {
                     }))
                     .is_ok()
             );
-            plan.sparse_native_lengths()
+            (
+                plan.sparse_native_lengths(),
+                partial.requires_full_lengths(),
+            )
         };
-        assert!(hint(512, Some(64), false));
-        assert!(!hint(512, Some(65), false));
-        assert!(hint(1_000_000, Some(65_536), false));
-        assert!(!hint(1_000_000, Some(65_537), false));
-        assert!(!hint(512, None, false));
-        assert!(!hint(512, Some(1), true));
-        assert!(!hint(512, Some(0), false));
-        assert!(!hint(-1, Some(1), false));
+        assert_eq!(hint(512, Some(64), false), (true, false));
+        assert_eq!(hint(512, Some(65), false), (false, true));
+        assert_eq!(hint(1_000_000, Some(65_536), false), (true, false));
+        assert_eq!(hint(1_000_000, Some(65_537), false), (false, true));
+        assert_eq!(hint(512, None, false), (false, true));
+        assert_eq!(hint(512, Some(1), true), (false, true));
+        // An empty group contributes zero and gives no evidence about the rest.
+        assert_eq!(hint(512, Some(0), false), (false, false));
+        assert_eq!(hint(-1, Some(1), false), (false, true));
         assert_eq!(add_exact_hits(Some(u64::MAX), Some(1)), None);
         assert_eq!(add_exact_hits(Some(1), None), None);
         assert_eq!(add_exact_hits(None, Some(1)), None);

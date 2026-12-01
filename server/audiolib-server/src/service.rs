@@ -12,7 +12,7 @@ use crate::{
 };
 use std::{
     sync::{
-        Arc, PoisonError, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -40,6 +40,7 @@ struct ServiceInner {
     progress: RwLock<Option<audiolib_db::SnapshotUpgradeProgress>>,
     updates: crate::update::UpdateManager,
     stopping: Arc<AtomicBool>,
+    migration_workers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// Router state: authentication and admin settings ([`Security`], known before the
@@ -89,6 +90,7 @@ impl Service {
                 progress: RwLock::new(None),
                 updates: crate::update::UpdateManager::default(),
                 stopping: Arc::new(AtomicBool::new(false)),
+                migration_workers: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -109,6 +111,64 @@ impl Service {
 
     pub(crate) fn migration_cancellation(&self) -> Arc<AtomicBool> {
         self.inner.stopping.clone()
+    }
+
+    pub(crate) fn track_migration_worker(&self, handle: tokio::task::JoinHandle<()>) {
+        let mut workers = self
+            .inner
+            .migration_workers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        workers.retain(|worker| !worker.is_finished());
+        workers.push(handle);
+    }
+
+    /// Wait up to `timeout` for any tracked schema-9 migration workers to exit after
+    /// [`Service::request_stop`]. Returns `true` when all tracked workers finished cleanly.
+    pub async fn drain_shutdown(&self, timeout: Duration) -> bool {
+        let workers = {
+            let mut guard = self
+                .inner
+                .migration_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if workers.is_empty() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut all_clean = true;
+        let mut remaining = Vec::new();
+        for mut handle in workers {
+            if handle.is_finished() {
+                if let Err(error) = handle.await {
+                    tracing::warn!(%error, "Schema-9 migration worker panicked during shutdown");
+                    all_clean = false;
+                }
+                continue;
+            }
+            let wait = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(wait, &mut handle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "Schema-9 migration worker panicked during shutdown");
+                    all_clean = false;
+                }
+                Err(_) => {
+                    remaining.push(handle);
+                    all_clean = false;
+                }
+            }
+        }
+        if !remaining.is_empty() {
+            self.inner
+                .migration_workers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(remaining);
+        }
+        all_clean
     }
 
     /// Last upgrade phase; contains only stage names and committed row counts.

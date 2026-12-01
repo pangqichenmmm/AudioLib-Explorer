@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-ai"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "audiolib-core",
  "audiolib-windows",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-audio"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "audioadapter-buffers",
  "audiolib-core",
@@ -515,7 +515,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-cli"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "anyhow",
  "audiolib-audio",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-core"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "schemars",
  "semver",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-db"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "audiolib-audio",
  "audiolib-core",
@@ -575,7 +575,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-desktop"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "anyhow",
  "audiolib-ai",
@@ -604,17 +604,18 @@ dependencies = [
 
 [[package]]
 name = "audiolib-ipc"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "audiolib-core",
  "serde_json",
+ "sha2",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "audiolib-remote"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "audiolib-ai",
  "audiolib-core",
@@ -637,7 +638,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-server"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "anyhow",
  "audiolib-ai",
@@ -675,7 +676,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-update"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "anyhow",
  "flate2",
@@ -692,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "audiolib-windows"
-version = "1.0.8"
+version = "1.1.7"
 dependencies = [
  "asio-sys",
  "audiolib-core",
@@ -702,6 +703,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "serde",
+ "tempfile",
  "windows",
  "windows-core",
  "winreg",

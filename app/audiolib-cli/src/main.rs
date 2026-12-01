@@ -183,7 +183,7 @@ enum Command {
     },
     /// Remove library records and references; source WAV files are never removed.
     Remove {
-        #[arg(value_delimiter = ',')]
+        #[arg(value_delimiter = ',', required = true)]
         ids: Vec<i64>,
         #[arg(long)]
         confirm: bool,
@@ -267,7 +267,7 @@ enum RemoteCommand {
     /// stream and preview sample and each root's WebDAV URL.
     Test {
         /// Test this server address (e.g. https://audiolib.example.com:8443) instead of
-        /// the saved one; not saved. The saved token is still sent.
+        /// the saved one; only credentials bound to the target endpoint are used.
         #[arg(long)]
         url: Option<String>,
     },
@@ -494,8 +494,8 @@ fn require_closed_desktop(settings: &std::path::Path) -> anyhow::Result<std::fs:
     }
     // Older desktops do not acquire the sidecar. Current desktops identify their
     // settings path so a separate validation/user-data profile is not blocked.
-    let same_profile_is_running = audiolib_ipc::request(json!({"command":"status"}))
-        .is_ok_and(|reply| desktop_profile_running(&reply, settings));
+    let same_profile_is_running =
+        audiolib_ipc::legacy_status().is_ok_and(|reply| desktop_profile_running(&reply, settings));
     if same_profile_is_running {
         anyhow::bail!(running_message);
     }
@@ -1012,13 +1012,22 @@ fn remote_operation(config: &AppConfig, command: &RemoteCommand) -> anyhow::Resu
     if let Some(url) = override_url {
         overridden.server_url = audiolib_core::server_url::normalize_server_url(url)
             .map_err(|error| anyhow::anyhow!("Invalid --url: {error}"))?;
+        if !audiolib_remote::same_api_endpoint(
+            &config.data_source.server_url,
+            &overridden.server_url,
+        ) {
+            overridden.webdav = Default::default();
+        }
         overridden.mode = audiolib_core::config::DataSourceMode::Server;
     }
     let settings = &overridden;
     let data_root = config.data_root();
-    // Per-profile tokens; the saved token belongs to the active (or last used) profile
-    // and is also sent to a `--url` override, as before.
-    let secrets = audiolib_remote::load_profile_secrets(&data_root, &config.data_source)?;
+    let saved = audiolib_remote::load_profile_secrets(&data_root, &config.data_source)?;
+    let secrets = if override_url.is_some() {
+        saved.for_endpoint(&config.data_source, &settings.server_url)?
+    } else {
+        saved
+    };
     let cache = audiolib_remote::RemoteCache::new(&data_root);
     let require_server = || {
         anyhow::ensure!(
@@ -1028,9 +1037,15 @@ fn remote_operation(config: &AppConfig, command: &RemoteCommand) -> anyhow::Resu
         // The access token is optional: without one, requests carry no Authorization header.
         Ok(())
     };
+    let endpoint_cache = || {
+        cache.active().filter(|state| {
+            override_url.is_none()
+                || audiolib_remote::same_api_endpoint(&state.server_url, &settings.server_url)
+        })
+    };
     match command {
         RemoteCommand::Status { .. } => {
-            let active = cache.active();
+            let active = endpoint_cache();
             let address = if settings.server_url.trim().is_empty() {
                 Value::Null
             } else {
@@ -1089,9 +1104,17 @@ fn remote_operation(config: &AppConfig, command: &RemoteCommand) -> anyhow::Resu
         }
         RemoteCommand::Test { .. } => {
             require_server()?;
-            let cached = cache.active().map(|state| state.roots).unwrap_or_default();
-            let report =
-                audiolib_remote::test_connection(settings, &secrets, &cached, Some(&cache), false);
+            let state = endpoint_cache();
+            let roots = state
+                .as_ref()
+                .map_or(&[][..], |state| state.roots.as_slice());
+            let report = audiolib_remote::test_connection(
+                settings,
+                &secrets,
+                roots,
+                state.as_ref().map(|_| &cache),
+                false,
+            );
             let mut reply = audiolib_core::success(json!(report));
             // Optional checks (WebDAV) that failed: reported, but the test still succeeds.
             let mut warnings = report.warnings(false);
@@ -1314,18 +1337,8 @@ fn remote_writer_parts(
     let state = cache
         .active()
         .ok_or_else(|| anyhow::anyhow!("No synced server snapshot; run `remote sync` first"))?;
-    let cached_address = audiolib_core::server_url::ServerAddress::parse(&state.server_url)
-        .map_err(|_| {
-            anyhow::anyhow!("Cached server address is invalid; run `remote sync` first")
-        })?;
-    let configured_address = audiolib_core::server_url::ServerAddress::parse(client.api_url())?;
     anyhow::ensure!(
-        cached_address.scheme == configured_address.scheme
-            && cached_address
-                .host
-                .eq_ignore_ascii_case(&configured_address.host)
-            && cached_address.effective_port() == configured_address.effective_port()
-            && cached_address.prefix == configured_address.prefix,
+        audiolib_remote::same_api_endpoint(&state.server_url, client.api_url()),
         "Cached snapshot belongs to another server; run `remote sync` for the configured server first"
     );
     // IDs belong to this snapshot's library, not merely to its server address. A server
@@ -1338,7 +1351,7 @@ fn remote_writer_parts(
     // Legacy caches acquire persistent shared entities in an owned replacement
     // before an annotation reply can be applied. The original download stays intact.
     let state = cache.prepare_cached_state(&state)?;
-    Ok((client, state))
+    Ok((client.with_library_id(&state.library_id)?, state))
 }
 
 type WriteResult = Result<

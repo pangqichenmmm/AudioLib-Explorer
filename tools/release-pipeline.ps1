@@ -23,7 +23,8 @@ param(
     [switch]$CleanBuildArtifacts = $true,
     [ValidateRange(0,100000)][double]$BuildCacheLimitGiB = 0,
     [string]$Root = (Split-Path -Parent $PSScriptRoot),
-    [string]$SharedStageLockPath
+    [string]$SharedStageLockPath,
+    [string]$PinnedRustc
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -137,6 +138,17 @@ $rustWorkPerformed = $false
 try {
     $plan = Get-Content -LiteralPath (Resolve-PathValue $PlanFile) -Raw | ConvertFrom-Json -AsHashtable
     if ($plan.schema_version -ne 1 -or $plan.name -notmatch '^[a-z0-9-]+$') { throw 'Unsupported release plan.' }
+    if ($PinnedRustc -and (![IO.Path]::IsPathFullyQualified($PinnedRustc) -or !(Test-Path -LiteralPath $PinnedRustc -PathType Leaf))) {
+        throw 'PinnedRustc must point to the absolute path of the verified Rust compiler.'
+    }
+    if ($plan.Contains('build_cache_limit_gib')) {
+        $planCacheLimit = $plan.build_cache_limit_gib
+        if (($planCacheLimit -isnot [long] -and $planCacheLimit -isnot [double]) -or
+            ![double]::IsFinite($planCacheLimit) -or $planCacheLimit -lt 0 -or $planCacheLimit -gt 100000) {
+            throw 'Plan build_cache_limit_gib must be a number from 0 to 100000.'
+        }
+        if (!$PSBoundParameters.ContainsKey('BuildCacheLimitGiB')) { $BuildCacheLimitGiB = $planCacheLimit }
+    }
     if (!$RunDirectory) {
         if (!$Tag) { throw 'Provide -Tag or an existing -RunDirectory.' }
         $RunDirectory = Join-Path $Root ('.rust-validation/release-pipeline/' + $Tag + '/' + $plan.name)
@@ -246,6 +258,7 @@ try {
     # transient early failure must not erase later, still-valid payload receipts.
     $state = [ordered]@{schema_version=2;status='running';commit=$commit;source_checks=$(if ($ChecksFile) {'selected'} else {'not-requested'});stages=[ordered]@{};cache=$cache}
     $environment = [ordered]@{host=$hostName;architecture=[Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString();powershell=$PSVersionTable.PSVersion.ToString()}
+    if ($PinnedRustc) { $environment.pinned_rustc = $PinnedRustc }
     $nativeEnvironment = @([Environment]::GetEnvironmentVariables().Keys | Where-Object { $_ -match '^(CARGO_(BUILD_|TARGET_|PROFILE_|ENCODED_|HOME$)|RUST(UP_|FLAGS$|C($|_)|DOC($|FLAGS$|_))|SLINT_|CXX($|FLAGS|_)|CC($|_)|(HOST|TARGET)_(CC|CXX|CFLAGS|CXXFLAGS|AR)|AR($|_)|CFLAGS($|_)|CPPFLAGS($|_)|LDFLAGS($|_)|BINDGEN_|PKG_CONFIG|LIBCLANG|CPAL_ASIO|SDKROOT$|MACOSX_DEPLOYMENT_TARGET$|LIB(PATH)?$|LINK$|CL$|_CL_$|INCLUDE$|VCINSTALLDIR$|VCToolsInstallDir$|WindowsSdkDir$)' })
     foreach ($name in (@('PATH','RUSTUP_TOOLCHAIN','CARGO_HOME','RUSTUP_HOME','CARGO_TARGET_DIR','TEMP','TMP','CARGO_BUILD_TARGET','CARGO_ENCODED_RUSTFLAGS','RUSTFLAGS','CXXFLAGS','LIBCLANG_PATH','CPAL_ASIO_DIR') + $nativeEnvironment + @($plan.environment_variables) | Sort-Object -Unique)) {
         $environment[$name] = [Environment]::GetEnvironmentVariable($name)
@@ -309,6 +322,12 @@ try {
         $start = [Diagnostics.ProcessStartInfo]::new()
         $start.FileName = Join-Path $PSHOME ('pwsh' + $(if ($IsWindows) {'.exe'} else {''}))
         $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.RedirectStandardOutput=$true; $start.RedirectStandardError=$true
+        if ($PinnedRustc) {
+            # Cargo's empty wrapper overrides must be present, including on pwsh 7.3.
+            $start.Environment['RUSTC'] = $PinnedRustc
+            $start.Environment['RUSTC_WRAPPER'] = ''
+            $start.Environment['RUSTC_WORKSPACE_WRAPPER'] = ''
+        }
         foreach ($argument in @('-NoProfile','-File',(Join-Path $PSScriptRoot 'release-stage.ps1'),'-CommandFile',$commandFile)) { $start.ArgumentList.Add($argument) }
         $streams = @()
         try {

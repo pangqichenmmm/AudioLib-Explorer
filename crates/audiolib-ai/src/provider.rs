@@ -2,7 +2,7 @@
 //! Bounded blocking transport, called only from a desktop background worker.
 use crate::{
     AiError, Result, check_cancel,
-    config::{ApiKey, Profile, Protocol, valid_model_id, validate_guidance},
+    config::{ApiKey, Profile, Protocol, valid_model_id, validate_guidance, validate_session},
     jev,
     reference::ReferenceIndex,
 };
@@ -280,6 +280,7 @@ pub fn generate(
     profile.validate_request()?;
     validate_intent(intent).map_err(|_| AiError::Invalid)?;
     validate_guidance(guidance)?;
+    validate_session(session)?;
     check_cancel(cancel)?;
     let (suffix, body, ids) = generation_payload(profile, intent, layers, guidance)?;
     let url = request_url(profile, &suffix);

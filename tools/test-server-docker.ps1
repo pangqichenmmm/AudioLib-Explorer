@@ -1,5 +1,5 @@
 # tools/test-server-docker.ps1
-# Offline regression tests for the actual archive readers and pre-Docker proof gate.
+# Offline regression tests for archive readers, proof gates and container lifecycle.
 # Creates only synthetic files below .rust-validation; never invokes a Docker daemon.
 [CmdletBinding()]
 param()
@@ -231,4 +231,93 @@ foreach ($case in @('extra-data','source-hash','recorded-path')) {
     if (!$caught -or (Test-Path -LiteralPath $sentinel) -or $caught -notmatch 'Fixture must contain only|fixture size/hash mismatch|fixture manifest') { throw "Pre-Docker fixture rejection failed: $case ($caught)" }
     $passed++; Write-Host "PASS pre-Docker fixture: $case"
 }
-Write-Host "$passed Docker/native boundary cases passed; Docker build/load/run not invoked."
+
+# Run the actual validation entry point with a valid offline fixture and simulated
+# Docker failures. The fake engine accepts cleanup commands only for the exact
+# resource and run label expected by the scenario.
+$fixture.recorded_path = '/music/synthetic.wav'
+$fixture | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $fixtureDirectory 'fixture.json') -Encoding utf8NoBOM
+function Invoke-FakeValidationDocker {
+    $global:LASTEXITCODE = 0
+    $operation = "$($args[0]) $($args[1])"
+    $reference = $args[-1]
+    switch ($operation) {
+        'info --format' { return 'linux|x86_64|test' }
+        'image load' { return }
+        'image inspect' {
+            if ($args[3] -ceq '{{.Id}}') { return $imageId }
+            return "$imageId|linux|amd64|10001:10001|$fullVersion|$commit|[""/opt/audiolibserver/audiolib-server""]|disabled"
+        }
+        'run --rm' {
+            $fake.nonce = ($args[[array]::IndexOf($args,'--label')+1] -split '=')[1]
+            if ($args[3] -ceq "audiolib-validation-$($fake.nonce)-binaries") {
+                if ($fake.case -ceq 'failed-probe') { $global:LASTEXITCODE = 42; return 'simulated probe output' }
+                return "$($dockerProof.binary_sha256)  /opt/audiolibserver/audiolib-server", "$($dockerProof.migrator_sha256)  /opt/audiolibserver/audiolib-migrate"
+            }
+            if ($args[3] -ceq "audiolib-validation-$($fake.nonce)-seed") { return }
+        }
+        'volume create' {
+            $fake.volume = $reference
+            if ($fake.case -ceq 'lost-volume-response') { $global:LASTEXITCODE = 1 }
+            return $reference
+        }
+        'volume inspect' { if ($reference -ceq $fake.volume) { return $fake.nonce } }
+        'container create' {
+            $fake.container = 'c' * 64
+            if ($fake.case -ceq 'lost-container-response') { $global:LASTEXITCODE = 1; return }
+            return $fake.container
+        }
+        'container inspect' {
+            if ($reference -ceq $fake.container) {
+                if ($args[3] -clike '*|{{.State.Running}}') { return "$($fake.nonce)|$($fake.running)" }
+                return $fake.nonce
+            }
+        }
+        'container start' {
+            if ($reference -ceq $fake.container) { $fake.running = 'true'; $global:LASTEXITCODE = 1; return }
+        }
+        'container logs' {
+            if ($reference -ceq $fake.container) { return 'synthetic failed container log' }
+        }
+        'container stop' {
+            if ($reference -ceq $fake.container) { $fake.stopAttempted = $true; $global:LASTEXITCODE = 1; return }
+        }
+        'container rm' {
+            if ($reference -ceq $fake.container) {
+                if ($args -ccontains '--force') { $fake.forced = $true }
+                if ($fake.running -ceq 'true' -and (!$fake.forced -or $fake.case -ceq 'failed-removal')) { $global:LASTEXITCODE = 1; return }
+                $fake.container = $null; return
+            }
+        }
+        'volume rm' {
+            if ($reference -ceq $fake.volume) {
+                if ($fake.container) { $global:LASTEXITCODE = 1; return }
+                $fake.volume = $null; return
+            }
+        }
+        { $_ -in @('container ls','volume ls') } {
+            if ($args -ccontains "label=io.audiolib.validation=$($fake.nonce)") { return $fake[$args[0]] }
+        }
+    }
+    $fake.unexpected = $operation
+    throw "Unexpected fake Docker operation: $operation"
+}
+foreach ($case in @('failed-probe','lost-volume-response','lost-container-response','failed-stop','failed-removal')) {
+    $fake = @{ case=$case; nonce=$null; container=$null; volume=$null; running='false'; stopAttempted=$false; forced=$false; unexpected=$null }
+    $failure = $null
+    try {
+        & (Join-Path $PSScriptRoot 'validate-server-docker.ps1') -Tag $Tag -ExpectedCommit $commit -Platform linux/amd64 `
+            -DockerArchive $archive -PackageReport $dockerReport -FixtureDirectory $fixtureDirectory -DockerCommand Invoke-FakeValidationDocker *> $null
+    } catch { $failure = $_.Exception.Message }
+    if (!$fake.nonce -or $fake.unexpected) { throw "Fake Docker case did not run as expected: $case ($failure / $($fake.unexpected))" }
+    $validationRoot = Join-Path $taskRoot ('.rust-validation/server-docker-validation/' + $fake.nonce)
+    $result = Get-Content -LiteralPath (Join-Path $validationRoot 'validation-report.json') -Raw | ConvertFrom-Json -AsHashtable
+    if (!$failure -or $result.success -or $result.runtime_validation -cne 'failed' -or (Test-Path -LiteralPath (Join-Path $validationRoot 'token.env'))) { throw "Invalid failure proof: $case" }
+    if ($case -ceq 'failed-removal') {
+        if (!$fake.container -or !$fake.volume -or $result.cleanup_errors.Count -ne 2) { throw 'A retained validation resource was not reported.' }
+    } elseif ($fake.container -or $fake.volume -or $result.cleanup_errors.Count) { throw "Owned validation resources remained: $case" }
+    if ($case -cin @('failed-stop','failed-removal') -and (!$fake.stopAttempted -or !$fake.forced)) { throw 'Cleanup omitted stop/removal fallback.' }
+    if ($case -ceq 'failed-probe' -and (Get-Content -LiteralPath (Join-Path $validationRoot 'binaries.private.log')) -cne 'simulated probe output') { throw 'Failed probe output was not retained before auto-removal.' }
+    $passed++; Write-Host "PASS simulated Docker cleanup: $case"
+}
+Write-Host "$passed Docker/native boundary and lifecycle cases passed; no Docker daemon invoked."

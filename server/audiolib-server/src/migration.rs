@@ -15,6 +15,79 @@ use std::{sync::PoisonError, time::Duration};
 
 pub(crate) const HEADER: &str = audiolib_core::server_upgrade::MIGRATION_HEADER;
 
+const STEADY_REPORT_TTL: Duration = Duration::from_secs(5);
+const ACTIVE_REPORT_TTL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidecarStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn sidecar_stamp(db: &std::path::Path) -> Option<SidecarStamp> {
+    let mut name = db.as_os_str().to_os_string();
+    name.push(".migration9.json");
+    let metadata = std::fs::metadata(std::path::PathBuf::from(name)).ok()?;
+    Some(SidecarStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+    })
+}
+
+/// Cached `migration9::Report` keyed by sidecar metadata and refresh time.
+#[derive(Clone)]
+pub(crate) struct CachedMigrationReport {
+    report: Report,
+    sidecar_stamp: Option<SidecarStamp>,
+    refreshed_at: std::time::Instant,
+}
+
+impl CachedMigrationReport {
+    pub(crate) fn load(db: &std::path::Path) -> audiolib_core::Result<Self> {
+        // Sample before the read: a concurrent publication then invalidates the cache
+        // on the next admission, even if it happens during the status query.
+        let stamp = sidecar_stamp(db);
+        Ok(Self {
+            report: migration9::status(db)?,
+            sidecar_stamp: stamp,
+            refreshed_at: std::time::Instant::now(),
+        })
+    }
+
+    pub(crate) fn report(&self) -> &Report {
+        &self.report
+    }
+
+    pub(crate) fn is_fresh(&self, db: &std::path::Path) -> bool {
+        let ttl = if matches!(
+            self.report.state,
+            MigrationState::Preflight
+                | MigrationState::BackingUp
+                | MigrationState::Running
+                | MigrationState::Switching
+        ) {
+            ACTIVE_REPORT_TTL
+        } else {
+            STEADY_REPORT_TTL
+        };
+        self.refreshed_at.elapsed() < ttl && self.sidecar_stamp == sidecar_stamp(db)
+    }
+}
+
 /// A single canonical main response, including its original query diagnostics.
 pub(crate) struct CachedSearch {
     revision: u64,
@@ -108,12 +181,15 @@ pub(crate) async fn status(
     let state = service.app_state()?;
     let cancel = service.migration_cancellation();
     let report = tokio::task::spawn_blocking(move || {
-        migration9::execute(
-            state.provider().database_path(),
-            Action::Status,
-            &Options::default(),
-            &cancel,
-        )
+        state.refresh_migration_report().unwrap_or_else(|_| {
+            // Preserve the migration API's structured failure report on an unreadable library.
+            migration9::execute(
+                state.provider().database_path(),
+                Action::Status,
+                &Options::default(),
+                &cancel,
+            )
+        })
     })
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -135,18 +211,28 @@ pub(crate) async fn action(
         return Err(ApiError::validation("Unsupported admin action"));
     }
     let state = service.app_state()?;
-    let path = state.provider().database_path().to_path_buf();
-    let work_path = path.clone();
+    let work_path = state.provider().database_path().to_path_buf();
     let cancel = service.migration_cancellation();
+    let worker_state = state.clone();
     let mut worker = tokio::task::spawn_blocking(move || {
-        migration9::execute(&work_path, action, &Options::default(), &cancel)
+        let result = migration9::execute(&work_path, action, &Options::default(), &cancel);
+        // A rejected command describes that command, not the durable migration state.
+        let _ = worker_state.refresh_migration_report();
+        result
     });
     let report = if matches!(action, Action::Start | Action::Resume) {
         match tokio::time::timeout(Duration::from_millis(100), &mut worker).await {
             Ok(result) => result.map_err(|e| ApiError::internal(e.to_string()))?,
-            Err(_) => tokio::task::spawn_blocking(move || migration9::status(&path))
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))??,
+            Err(_) => {
+                let tracked = tokio::spawn(async move {
+                    let _ = worker.await;
+                });
+                service.track_migration_worker(tracked);
+                let status_state = state.clone();
+                tokio::task::spawn_blocking(move || status_state.refresh_migration_report())
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))??
+            }
         }
     } else {
         worker
@@ -170,7 +256,7 @@ fn report_response(code: StatusCode, report: Report) -> Response {
     response
 }
 
-/// Read status on the blocking pool and attach the canonical header even to errors.
+/// Attach in-memory migration status to responses, including errors.
 pub(crate) async fn headers(
     State(service): State<Service>,
     mut request: Request,
@@ -186,48 +272,45 @@ pub(crate) async fn headers(
     ) {
         return next.run(request).await;
     }
-    let report = match service.app_state() {
-        Ok(state) => tokio::task::spawn_blocking(move || {
-            migration9::status(state.provider().database_path())
-        })
-        .await
-        .ok()
-        .and_then(Result::ok),
-        Err(_) => None,
-    };
-    if let Some(report) = &report {
-        request.extensions_mut().insert(report.clone());
+    let state = service.app_state().ok();
+    if let Some(state) = &state {
+        request
+            .extensions_mut()
+            .insert(MigrationAdmission(state.clone()));
     }
-    // Reserve the documented vendor-import write boundary during publication,
-    // including before an importer route is installed. Normal routing owns all
-    // other states. Authentication and management policy still precede rejection.
+    // Uninstalled vendor write routes still reserve the switching response. Let
+    // normal routes enforce origin and authentication once, before their handler.
     let vendor = request.uri().path() == "/api/vendor-import"
         || request.uri().path().starts_with("/api/vendor-import/");
-    let mut response = if vendor && let Some(response) = switching_write(&request) {
-        let connection = request.extensions().get::<crate::ConnectionInfo>().copied();
-        match crate::routes::authorize_token(
-            service.security().clone(),
+    let reserved = (vendor && is_write(&request)).then(|| {
+        (
             request.headers().clone(),
-            connection,
-            false,
+            request.extensions().get::<crate::ConnectionInfo>().copied(),
         )
-        .await
-        .and_then(|()| {
-            service
-                .security()
-                .authorize_manage(request.headers(), connection.as_ref())
-        }) {
-            Ok(()) => response,
-            Err(error) => error.into_response(),
+    });
+    let mut response = next.run(request).await;
+    if matches!(
+        response.status(),
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+    ) && let Some((headers, connection)) = reserved
+        && let Some(state) = &state
+    {
+        match crate::routes::authorize_managed(service.security().clone(), headers, connection)
+            .await
+        {
+            Err(error) => response = error.into_response(),
+            Ok(()) => {
+                if let Some(blocked) = switching_response(state.clone()).await {
+                    response = blocked;
+                }
+            }
         }
-    } else {
-        next.run(request).await
-    };
+    }
     if let Some(state) = response
         .extensions()
         .get::<MigrationState>()
         .copied()
-        .or_else(|| report.map(|r| r.state))
+        .or_else(|| state.and_then(|s| s.cached_migration_state()))
         && !matches!(state, MigrationState::Idle | MigrationState::Done)
     {
         response
@@ -236,21 +319,36 @@ pub(crate) async fn headers(
     }
     response
 }
-pub(crate) fn switching_write(request: &Request) -> Option<Response> {
+#[derive(Clone)]
+struct MigrationAdmission(AppState);
+
+fn is_write(request: &Request) -> bool {
     let path = request.uri().path();
-    let read_post = path.ends_with("/search") || path.ends_with("/waveforms");
-    if !matches!(
+    !matches!(
         *request.method(),
         Method::GET | Method::HEAD | Method::OPTIONS
-    ) && !read_post
-        && request
-            .extensions()
-            .get::<Report>()
-            .is_some_and(|r| r.state == MigrationState::Switching)
-    {
-        Some(unavailable("migration_switching", "30"))
-    } else {
-        None
+    ) && !path.ends_with("/search")
+        && !path.ends_with("/waveforms")
+}
+
+pub(crate) async fn switching_write(request: &mut Request) -> Option<Response> {
+    if !is_write(request) {
+        return None;
+    }
+    let state = request.extensions().get::<MigrationAdmission>()?.0.clone();
+    switching_response(state).await
+}
+
+async fn switching_response(state: AppState) -> Option<Response> {
+    match tokio::task::spawn_blocking(move || state.cached_or_refresh_migration_report()).await {
+        Ok(Ok(report)) if report.state == MigrationState::Switching => {
+            let mut response = unavailable("migration_switching", "30");
+            response.extensions_mut().insert(report.state);
+            Some(response)
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(error)) => Some(ApiError::from(error).into_response()),
+        Err(error) => Some(ApiError::internal(error.to_string()).into_response()),
     }
 }
 fn unavailable(code: &'static str, retry: &'static str) -> Response {
@@ -265,34 +363,42 @@ pub(crate) async fn search(
     state: AppState,
     mut request: SearchRequest,
 ) -> Result<Response, ApiError> {
-    let (report, page) = tokio::task::spawn_blocking(move || -> audiolib_core::Result<_> {
-        let report = migration9::status(state.provider().database_path())?;
-        let unavailable = report.switch.as_ref().is_none_or(|s| s.user_version != 9);
-        if unavailable && request.scope == SearchScope::Path {
-            return Ok((true, None));
-        }
-        let fallback = unavailable && request.scope == SearchScope::All;
-        if fallback {
-            request.scope = SearchScope::Main;
-        }
-        let cache = unavailable
-            && matches!(
+    let (migration, fallback, page) =
+        tokio::task::spawn_blocking(move || -> audiolib_core::Result<_> {
+            let report = state.cached_or_refresh_migration_report()?;
+            let unavailable = report.switch.as_ref().is_none_or(|s| s.user_version != 9);
+            if unavailable && request.scope == SearchScope::Path {
+                return Ok((report.state, true, None));
+            }
+            let fallback = unavailable && request.scope == SearchScope::All;
+            if fallback {
+                request.scope = SearchScope::Main;
+            }
+            let cache = unavailable
+                && matches!(
+                    report.state,
+                    MigrationState::Preflight
+                        | MigrationState::BackingUp
+                        | MigrationState::Running
+                        | MigrationState::Paused
+                        | MigrationState::Switching
+                );
+            Ok((
                 report.state,
-                MigrationState::Preflight
-                    | MigrationState::BackingUp
-                    | MigrationState::Running
-                    | MigrationState::Paused
-                    | MigrationState::Switching
-            );
-        Ok((fallback, Some(search_body(&state, &request, cache)?)))
-    })
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))??;
+                fallback,
+                Some(search_body(&state, &request, cache)?),
+            ))
+        })
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))??;
     let Some(page) = page else {
-        return Ok(unavailable("migration_in_progress", "30"));
+        let mut response = unavailable("migration_in_progress", "30");
+        response.extensions_mut().insert(migration);
+        return Ok(response);
     };
     let mut response = ([("content-type", "application/json")], page).into_response();
-    if report {
+    response.extensions_mut().insert(migration);
+    if fallback {
         response.headers_mut().insert(
             "x-audiolib-path-search",
             HeaderValue::from_static("unavailable"),

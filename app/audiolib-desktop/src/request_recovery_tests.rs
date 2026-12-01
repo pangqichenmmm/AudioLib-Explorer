@@ -134,6 +134,60 @@ fn release_metadata_barrier(controller: &Controller) {
 }
 
 #[test]
+fn tree_navigation_keeps_root_status_until_library_refresh() {
+    isolated("child_root_status_refresh");
+}
+
+#[test]
+#[ignore = "isolated Slint navigation and root availability helper"]
+fn child_root_status_refresh() {
+    let (_provider, _engine, ui, controller) = fixture();
+    let root = PathBuf::from(std::env::var_os(ROOT_ENV).unwrap());
+    let online = root.join("sounds");
+    let offline = root.join("offline");
+    let c = controller.clone();
+    let window = ui.as_weak();
+    let observed = std::cell::RefCell::new(None);
+    run_until(&ui, move || {
+        let ui = window.upgrade().unwrap();
+        let roots = ui.get_local_scan_roots();
+        let Some(row) = roots.row_data(0) else {
+            return false;
+        };
+        let mut state = observed.borrow_mut();
+        match &*state {
+            None if page_published(&c) && ui.get_folders().row_count() > 0 => {
+                assert!(!row.invalid);
+                ui.set_local_scan_root_selected(0);
+                std::fs::rename(&online, &offline).unwrap();
+                *state = Some((0, ui.get_folders(), roots));
+                c.reload_tree();
+            }
+            Some((0, folders, initial_roots)) if ui.get_folders() != *folders => {
+                assert_eq!(roots, *initial_roots);
+                assert!(!row.invalid);
+                *state = Some((1, ui.get_folders(), roots));
+                c.refresh_library_info();
+            }
+            Some((1, _, _)) if row.invalid => {
+                assert_eq!(ui.get_local_scan_root_selected(), 0);
+                std::fs::rename(&offline, &online).unwrap();
+                *state = Some((2, ui.get_folders(), roots));
+                c.refresh_library_info();
+            }
+            Some((2, _, _)) if !row.invalid => {
+                assert_eq!(ui.get_local_scan_root_selected(), 0);
+                return true;
+            }
+            _ => {}
+        }
+        false
+    });
+    controller.shutdown();
+    ui.hide().unwrap();
+}
+
+#[test]
 fn a_lone_letter_cancels_searches_and_rejects_late_publications() {
     isolated("child_a_lone_letter_cancels_searches");
 }
@@ -149,13 +203,14 @@ fn child_a_lone_letter_cancels_searches() {
         ..Default::default()
     }]);
     controller.tree.lock().unwrap().matches = retained_folders.clone();
-    publish_audio_rows(
+    controller.publish_result_records(
         &ui,
-        vec![audio_row(&AudioFile::from(audiolib_core::AudioFileData {
+        vec![AudioFile::from(audiolib_core::AudioFileData {
             id: 999,
             filename: "Retained.wav".into(),
             ..Default::default()
-        }))],
+        })],
+        false,
     );
     for (query, chinese, immediate) in [("e", true, false), (" (e\u{301}) ", false, true)] {
         ui.set_query("A.wav".into());
@@ -395,7 +450,7 @@ fn child_server_history_routes_provider() {
     let files = provider.search(&SearchRequest::default()).unwrap().results;
     assert!(controller.played_this_session.lock().unwrap().is_empty());
     assert_eq!(controller.history_identity_cache.resolution_count(), 0);
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     assert_eq!(
         controller.history_identity_cache.resolution_count(),
         0,
@@ -404,11 +459,11 @@ fn child_server_history_routes_provider() {
     controller
         .record_local_history(Path::new(&files[0].file_path))
         .unwrap();
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[1])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[1]))[0].played);
     let identity_resolutions = controller.history_identity_cache.resolution_count();
     controller.library_generation.fetch_add(1, Ordering::AcqRel);
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     assert_eq!(
         controller.history_identity_cache.resolution_count(),
         identity_resolutions
@@ -423,11 +478,11 @@ fn child_server_history_routes_provider() {
         .join("library.db");
     let replacement = Arc::new(SqliteProvider::open_read_only(&alias).unwrap());
     *controller.sqlite.write().unwrap() = replacement.clone();
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     controller.prepare_session_history_scope(&replacement);
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     *controller.sqlite.write().unwrap() = provider.clone();
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     let data_root = controller.config.lock().unwrap().data_root();
     let local_id = local_library_id(provider.database_path()).unwrap();
     let local = LocalPlayHistory::open(&data_root, &local_id, 5000).unwrap();
@@ -446,17 +501,17 @@ fn child_server_history_routes_provider() {
         ..Default::default()
     });
     controller.remote_mode.store(true, Ordering::Release);
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
     controller
         .record_local_history(Path::new(&files[1].file_path))
         .unwrap();
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[1])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[1]))[0].played);
     controller.remote_mode.store(false, Ordering::Release);
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[1])])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[1]))[0].played);
     controller.remote_mode.store(true, Ordering::Release);
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&files[0])])[0].played);
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&files[1])])[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&files[0]))[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&files[1]))[0].played);
     let remote = LocalPlayHistory::open(&data_root, &remote_scope, 5000).unwrap();
     assert_eq!(remote.page(50, 0).unwrap().len(), 1);
     // Old-source rows must be replaced even though no server history API is called.
@@ -753,7 +808,7 @@ fn child_history_write_failure() {
         controller.record_history_for_generation(Path::new(&file.file_path), library, source),
         Err(audiolib_core::Error::Cancelled)
     ));
-    assert!(!controller.decorate_list_waveforms(vec![audio_row(&file)])[0].played);
+    assert!(!controller.present_result_rows(&ui, std::slice::from_ref(&file))[0].played);
     // A filesystem object blocks creation of the owned history directory. This
     // failure must consume one queued session instead of retrying every status tick.
     std::fs::write(
@@ -771,7 +826,7 @@ fn child_history_write_failure() {
         })
         .unwrap();
     assert!(tracker.pending.is_empty());
-    assert!(controller.decorate_list_waveforms(vec![audio_row(&file)])[0].played);
+    assert!(controller.present_result_rows(&ui, std::slice::from_ref(&file))[0].played);
     let after = controller.audio.status();
     assert_eq!(after.generation, before.generation);
     assert_eq!(after.play_session_id, before.play_session_id);

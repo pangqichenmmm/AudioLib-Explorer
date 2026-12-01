@@ -26,7 +26,8 @@ RUN case "$WITH_FFMPEG" in true|false) ;; *) echo 'WITH_FFMPEG must be true or f
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --system --gid 10001 audiolib \
  && useradd --system --uid 10001 --gid 10001 --home-dir /data --no-create-home --shell /usr/sbin/nologin audiolib \
- && install -d -m 755 -o audiolib -g audiolib /data /config /music
+ && install -d -m 755 -o audiolib -g audiolib /data /music \
+ && install -d -m 755 -o root -g root /config
 
 # This includes LICENSE, THIRD_PARTY.md, licenses/ and update-version metadata;
 # the wrapper has already rejected private files, links and an unrelated binary.

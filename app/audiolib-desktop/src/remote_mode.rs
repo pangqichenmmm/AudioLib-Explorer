@@ -276,6 +276,73 @@ pub(super) struct RemoteDragSource {
     cache_directory: PathBuf,
 }
 
+impl RemoteDragSource {
+    /// Fetch only a short PCM selection of a cold original. Both ranges use the
+    /// displayed version; a full-file cache hit or unsupported WAV uses the existing exporter.
+    pub(super) fn short_pcm_slice(
+        &self,
+        file: &AudioFile,
+        version: &audiolib_remote::OriginalVersion,
+        range: audiolib_core::AudioFrameRange,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        const PREFIX: u64 = 64 * 1024;
+        if version.offline
+            || version.length < 4 * PREFIX
+            || !Path::new(&file.filename)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "wav" | "wave" | "bwf" | "rf64" | "bw64"
+                    )
+                })
+            || (range.end_frame - range.start_frame) as f64 * 2.0
+                >= file.duration * f64::from(range.sample_rate)
+        {
+            return Ok(None);
+        }
+
+        let item = DownloadItem {
+            file: file.clone(),
+            source: self.client.download_source(file.id),
+        };
+        let cache = DownloadCache::new(self.cache_directory.clone(), DEFAULT_DOWNLOAD_CACHE_BYTES);
+        if cache.has_slice_original(&item, version, MemoryCache::global()) {
+            return Ok(None);
+        }
+        let read =
+            |bytes| audiolib_remote::read_original_range(&item.source, version, bytes, cancel);
+        let Some(prefix) = read(0..PREFIX)? else {
+            return Ok(None);
+        };
+        let Some(plan) = audiolib_audio::pcm_wave_slice(&prefix, version.length, range) else {
+            return Ok(None);
+        };
+        let span = plan.source_bytes;
+        if span.end - span.start > audiolib_remote::MAX_SLICE_RANGE_BYTES {
+            return Ok(None);
+        }
+        let mut wav = plan.header;
+        if span.end <= PREFIX {
+            wav.extend_from_slice(&prefix[span.start as usize..span.end as usize]);
+        } else {
+            if span.start < PREFIX {
+                wav.extend_from_slice(&prefix[span.start as usize..]);
+            }
+            let Some(data) = read(span.start.max(PREFIX)..span.end)? else {
+                return Ok(None);
+            };
+            wav.extend_from_slice(&data);
+        }
+        if !wav.len().is_multiple_of(2) {
+            wav.push(0);
+        }
+        Ok(Some(wav))
+    }
+}
+
 /// Mutable server-mode state shared by the dialog, sync and playback.
 #[derive(Default)]
 pub(super) struct RemoteRuntime {
@@ -3238,28 +3305,28 @@ impl Controller {
     /// the server cannot answer is it computed from the audition stream.
     pub(super) fn remote_waveform(
         &self,
-        file_id: i64,
-        sample_rate: u32,
+        file: &AudioFile,
         request: WaveformRequest,
         cancel: &AtomicBool,
         version: &audiolib_remote::OriginalVersion,
-        publish: impl FnMut(&WaveformData, f64),
+        progress: impl FnMut(&WaveformData, f64),
     ) -> Result<WaveformData, String> {
         let mut deferred_audio = false;
         crate::progressive_waveform::load(
             request,
-            sample_rate,
+            file.sample_rate,
+            8192.min(32768 / usize::from(file.channels.max(1))),
             cancel,
             |part, buckets| {
                 self.remote_waveform_versioned_segment(
-                    (file_id, sample_rate),
+                    (file.id, file.sample_rate),
                     (part, buckets),
                     cancel,
                     &mut deferred_audio,
                     version,
                 )
             },
-            publish,
+            progress,
         )
     }
 
@@ -5516,7 +5583,11 @@ mod tests {
         for action in [2, 4, 5, 6, 7, 10, 11] {
             controller.library_action(action);
         }
-        ui.invoke_folder_action_requested(root.join("sounds").display().to_string().into(), 1);
+        ui.invoke_folder_action_requested(
+            "1".into(),
+            root.join("sounds").display().to_string().into(),
+            1,
+        );
         controller.apply_batch();
         assert!(
             !ui.get_confirmation_visible(),

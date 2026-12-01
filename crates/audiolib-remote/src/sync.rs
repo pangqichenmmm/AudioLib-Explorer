@@ -12,11 +12,11 @@
 //!   now streams into memory); [`RemoteCache::remove_audition_caches`] deletes it once.
 use crate::client::{RemoteClient, RemoteLibrary, RemoteRoot, SnapshotMeta};
 use crate::error::{RemoteError, Result};
+use crate::same_api_endpoint;
 use crate::util::{fnv64, unix_now, write_atomic};
 #[cfg(test)]
 use audiolib_core::DataProvider;
 use audiolib_core::compatibility::{LibraryAccess, LibraryFormat};
-use audiolib_core::server_url::ServerAddress;
 use audiolib_db::{
     MAX_SNAPSHOT_SCHEMA, MIN_SNAPSHOT_SCHEMA, SnapshotUpgradeProgress, SqliteProvider,
     snapshot_schema_supported,
@@ -192,18 +192,6 @@ pub fn refresh_cached_roots(
         }
     }
     Some(roots)
-}
-
-fn same_api_endpoint(cached: &str, current: &str) -> bool {
-    match (ServerAddress::parse(cached), ServerAddress::parse(current)) {
-        (Ok(cached), Ok(current)) => {
-            cached.scheme == current.scheme
-                && cached.host.eq_ignore_ascii_case(&current.host)
-                && cached.effective_port() == current.effective_port()
-                && cached.prefix == current.prefix
-        }
-        _ => false,
-    }
 }
 
 /// Persisted description of one cached server library.

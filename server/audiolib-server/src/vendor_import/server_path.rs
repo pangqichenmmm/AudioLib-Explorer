@@ -205,6 +205,7 @@ pub(super) async fn preview(
     state: AppState,
     mut input: ServerPathPreview,
 ) -> Result<VendorImportPreview, ApiError> {
+    let permit = super::acquire_preview_permit(&state)?;
     let relative = relative(&input.root_relative_dir)?;
     let monitor = state.root_monitor();
     let configured = monitor
@@ -215,6 +216,7 @@ pub(super) async fn preview(
         .server_path
         .clone();
     tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let root = configured
             .canonicalize()
             .map_err(audiolib_core::Error::from)?;

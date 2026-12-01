@@ -8,7 +8,8 @@ language updates the displayed theme names; the saved identifier stays the same.
 
 | Identifier | English / Chinese | Presentation |
 | --- | --- | --- |
-| `default` | Default / 默认 | Graphite Classic workbench with amber search and focus accents, neutral selected rows and green playback feedback, bookmark icons for saved searches and stars for favorite sounds. Separate Play and Pause controls, Pitch/Rate fields and Waveform ruler. |
+| `default-2` | Default / 默认 | Formerly Default 2. Layered graphite Classic workbench with warm amber controls and selection. |
+| `default` | Old / 旧版 | Original graphite Classic workbench with amber search and focus accents, neutral selected rows and green playback feedback. |
 | `studio` | Studio / 工作室 | Redesigned player from PR #182, retaining the subsequent overview keyboard fix: animated transport controls, editable values with feedback, status display and overview navigation |
 | `default-v2` | Graphite / 石墨 | Studio workbench and Classic player with cool graphite and mist-silver controls |
 | `obsidian` | Obsidian / 护眼黑曜 | Studio workbench and Classic player with pure black surfaces and soft white text |
@@ -51,10 +52,9 @@ Playback, transforms, volume, zoom, selection, interface scale and font preferen
 remain in the shared application state when the presentation changes.
 Transient input rejection events are cleared before creating a new presentation.
 
-Settings created before theme selection existed, missing theme values and unknown
-identifiers use `default`. Existing `default` selections use the Classic player
-layout. Users who prefer the Studio player can select `studio`; no library
-migration is required.
+First launch and missing or invalid theme settings use `default-2`. Existing
+settings and saved appearance presets keep their selected palette. A saved
+`default` selection now appears as **Old**, and `default-2` appears as **Default**.
 
 ## Implementation and extension
 

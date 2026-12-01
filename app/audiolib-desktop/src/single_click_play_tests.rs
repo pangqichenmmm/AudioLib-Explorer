@@ -2,8 +2,7 @@
 //! Exercise preference callbacks against a contended configuration writer and shutdown,
 //! and keyboard audition in single-click playback mode.
 use super::*;
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
-use slint::platform::WindowEvent;
+use crate::ui_tests::{click_at, try_result_row_position};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -282,6 +281,8 @@ fn child_keyboard_selection_audition() {
             |_| {},
         )
         .unwrap();
+    // Audition from a prepared library; the index setup dialog owns clicks otherwise.
+    provider.rebuild_directory_search().unwrap();
     let records = provider.search(&SearchRequest::default()).unwrap().results;
     assert_eq!(records.len(), 2);
     let path_of = |name: &str| {
@@ -349,7 +350,7 @@ fn child_keyboard_selection_audition() {
                             ));
                         }
                         // Clicking focuses the result list and auditions the first row.
-                        click_at(&ui, result_row_position(&ui, FIRST_SOUND)?);
+                        click_at(&ui, try_result_row_position(&ui, FIRST_SOUND)?);
                         Ok(KeyboardPhase::AwaitFirstPlayback)
                     }
                     KeyboardPhase::AwaitFirstPlayback if playing(&first_path) => {
@@ -462,33 +463,6 @@ fn result_names(ui: &AppWindow) -> [String; 2] {
         names.first().cloned().unwrap_or_default(),
         names.get(1).cloned().unwrap_or_default(),
     ]
-}
-
-fn result_row_position(
-    ui: &AppWindow,
-    label: &str,
-) -> std::result::Result<slint::LogicalPosition, String> {
-    let row = ElementHandle::find_by_accessible_label(ui, label)
-        .find(|element| element.accessible_role() == Some(AccessibleRole::ListItem))
-        .ok_or_else(|| format!("Missing result row: {label}"))?;
-    let origin = row.absolute_position();
-    Ok(slint::LogicalPosition::new(
-        origin.x + 8.0,
-        origin.y + row.size().height / 2.0,
-    ))
-}
-
-fn click_at(ui: &AppWindow, position: slint::LogicalPosition) {
-    ui.window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    ui.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: slint::platform::PointerEventButton::Left,
-    });
-    ui.window().dispatch_event(WindowEvent::PointerReleased {
-        position,
-        button: slint::platform::PointerEventButton::Left,
-    });
 }
 
 fn write_silent_wav(path: &Path) {

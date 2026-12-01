@@ -326,18 +326,12 @@ impl Controller {
                 {
                     return;
                 }
-                let rows = ui.get_rows();
-                let Some(model) = rows.as_any().downcast_ref::<VecModel<AudioRow>>() else {
-                    return;
-                };
-                for index in 0..model.row_count() {
-                    if let Some(mut row) = model.row_data(index)
-                        && row.id.parse::<i64>().ok() == Some(id)
-                        && row.file_path.as_str() == played_path
-                    {
-                        row.played = true;
-                        model.set_row_data(index, row);
-                    }
+                if let Some(index) = controller.result_row_index(id) {
+                    update_result_row(&ui.get_rows(), index, id, |row| {
+                        if row.file_path.as_str() == played_path {
+                            row.played = true;
+                        }
+                    });
                 }
             });
         }

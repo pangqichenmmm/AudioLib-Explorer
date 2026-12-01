@@ -410,6 +410,11 @@ mod dpapi {
                 std::slice::from_raw_parts(output.data, output.size as usize).to_vec()
             };
             if !output.data.is_null() {
+                if !protect && output.size > 0 {
+                    // Wipe decrypted plaintext from the Win32-allocated buffer before freeing.
+                    std::ptr::write_bytes(output.data, 0, output.size as usize);
+                    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                }
                 LocalFree(output.data.cast());
             }
             Ok(result)

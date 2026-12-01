@@ -352,7 +352,7 @@ async fn require_bearer(
     if let Err(error) = authorized {
         return error.into_response();
     }
-    if let Some(response) = crate::migration::switching_write(&request) {
+    if let Some(response) = crate::migration::switching_write(&mut request).await {
         return response;
     }
     if !matches!(
@@ -496,7 +496,7 @@ fn managed_route(method: &Method, path: &str) -> bool {
 /// Managed API admission owns the settings lease only while reloading and checking
 /// bearer then management policy. The settings file and secret headers stay on the
 /// blocking worker; admitted operations need not be revoked by later policy changes.
-async fn authorize_managed(
+pub(crate) async fn authorize_managed(
     security: Arc<crate::Security>,
     headers: HeaderMap,
     connection: Option<ConnectionInfo>,
@@ -567,7 +567,11 @@ async fn guard_api_mutation(request: Request, next: Next) -> Response {
 }
 
 /// Authorize the request per the authentication mode only (no library needed).
-async fn require_token(State(service): State<Service>, request: Request, next: Next) -> Response {
+async fn require_token(
+    State(service): State<Service>,
+    mut request: Request,
+    next: Next,
+) -> Response {
     let connection = request.extensions().get::<ConnectionInfo>().copied();
     match authorize_token(
         service.security().clone(),
@@ -577,7 +581,7 @@ async fn require_token(State(service): State<Service>, request: Request, next: N
     )
     .await
     {
-        Ok(()) => match crate::migration::switching_write(&request) {
+        Ok(()) => match crate::migration::switching_write(&mut request).await {
             Some(response) => response,
             None => next.run(request).await,
         },
@@ -645,18 +649,35 @@ async fn capabilities(
         Readiness::Ready(state) => Some(state),
         _ => None,
     };
-    let format = if let Some(state) = &ready {
+    let (format, jobs_available) = if let Some(state) = &ready {
+        // Both probes can wait on disk. Clients reconnect together after a stall,
+        // so keep the blocking work bounded even when an HTTP request times out.
+        static PROBE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let permit = PROBE_SLOTS.acquire().await.expect("never closed");
         let state = state.clone();
-        blocking(move || state.snapshot_format()).await.ok()
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            (
+                state.snapshot_format().ok(),
+                state.list_waveforms().jobs_available(),
+            )
+        })
+        .await
+        .unwrap_or((None, false))
     } else {
-        None
+        (None, true)
     };
     if let Some(format) = &format {
         compatibility.database_write_formats = vec![format.id.clone()];
     }
     let served = ready
         .as_ref()
-        .and_then(|state| state.read_format_for_peer(request.headers(), true).ok());
+        .zip(format.as_ref())
+        .and_then(|(state, actual)| {
+            state
+                .read_format_for_peer_with_actual(request.headers(), actual, true)
+                .ok()
+        });
     let library_schema = format.as_ref().map(|format| {
         let mut formats = vec![format.id.clone()];
         if format.format.schema_version == 9
@@ -738,10 +759,7 @@ async fn capabilities(
         // Not advertised once the library is open without a usable waveforms.db (the job
         // endpoints answer 503 UNAVAILABLE then); while it opens they answer 503 too
         // (retry), as for the bundle.
-        list_waveform_jobs: match service.readiness() {
-            Readiness::Ready(state) if !state.list_waveforms().jobs_available() => None,
-            _ => Some(crate::wf_job::ListWaveformJobsCapability::default()),
-        },
+        list_waveform_jobs: jobs_available.then(crate::wf_job::ListWaveformJobsCapability::default),
     })
 }
 
@@ -752,11 +770,19 @@ fn settings_response(
 ) -> SettingsResponse {
     let (pregenerate_list_waveforms, pregenerate_list_waveforms_source) =
         security.pregenerate_list_waveforms_with_source();
+    let (legacy_snapshot_enabled, legacy_snapshot_enabled_source) =
+        security.legacy_snapshot_enabled();
+    let (list_waveform_pause_stats_on_playback, list_waveform_pause_stats_on_playback_source) =
+        security.list_waveform_pause_stats_on_playback();
     let (list_waveform_rate, list_waveform_rate_source) = security.list_waveform_rate_with_source();
     SettingsResponse {
         pregenerate_list_waveforms,
         pregenerate_list_waveforms_source,
         list_waveform_rate,
+        legacy_snapshot_enabled,
+        legacy_snapshot_enabled_source,
+        list_waveform_pause_stats_on_playback,
+        list_waveform_pause_stats_on_playback_source,
         list_waveform_rate_source,
         can_change: security
             .manage_mode()
@@ -782,6 +808,10 @@ async fn get_settings(
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsPatch {
+    #[serde(default, deserialize_with = "present_value")]
+    legacy_snapshot_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present_value")]
+    list_waveform_pause_stats_on_playback: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present_value")]
     pregenerate_list_waveforms: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present_value")]
@@ -828,11 +858,21 @@ async fn patch_settings(
                 "list_waveform_rate must be an integer in 1..=1000 or null",
             ));
         }
-        // One write of admin-settings.json for both fields: a failure changes neither.
-        if patch.list_waveform_rate.is_some() || patch.pregenerate_list_waveforms.is_some() {
+        // Persist the supplied overrides in a single settings transaction.
+        if patch.list_waveform_rate.is_some()
+            || patch.pregenerate_list_waveforms.is_some()
+            || patch.legacy_snapshot_enabled.is_some()
+            || patch.list_waveform_pause_stats_on_playback.is_some()
+        {
             security.update_settings_locked(&lease, |settings| {
                 if let Some(value) = patch.list_waveform_rate {
                     settings.list_waveform_rate = value;
+                }
+                if let Some(value) = patch.legacy_snapshot_enabled {
+                    settings.legacy_snapshot_enabled = value;
+                }
+                if let Some(value) = patch.list_waveform_pause_stats_on_playback {
+                    settings.list_waveform_pause_stats_on_playback = value;
                 }
                 if let Some(value) = patch.pregenerate_list_waveforms {
                     settings.pregenerate_list_waveforms = value;

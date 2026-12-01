@@ -267,6 +267,15 @@ impl Controller {
         }
     }
 
+    /// A server removal can hide folder rows while the snapshot's facets still match.
+    pub(in crate::controller) fn has_hidden_folders(&self) -> bool {
+        self.remote_read_only() && !self.remote.lock().unwrap().hidden.folders.is_empty()
+    }
+
+    pub(in crate::controller) fn has_hidden_records(&self) -> bool {
+        self.remote_read_only() && !self.remote.lock().unwrap().hidden.is_empty()
+    }
+
     /// Records removed on the server but still counted by the open snapshot.
     pub(crate) fn hidden_record_count(&self) -> u64 {
         if !self.remote_read_only() {
@@ -484,10 +493,7 @@ impl Controller {
         } else {
             self.provider().vendor_import_available().unwrap_or(false)
         });
-        ui.set_path_search_available(
-            self.provider().path_search_ready().unwrap_or(false)
-                || (self.remote_read_only() && self.server_path_search_offered()),
-        );
+        self.publish_path_availability(ui);
         ui.set_server_can_manage(manage.can_manage);
         ui.set_server_manage_note(manage.note.into());
     }

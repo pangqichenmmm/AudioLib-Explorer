@@ -37,7 +37,8 @@ RUN apt-get update \
  && if [ "$WITH_FFMPEG" = "true" ]; then apt-get install -y --no-install-recommends ffmpeg; fi \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin audiolib \
- && install -d -o audiolib -g audiolib /data /config /music
+ && install -d -o audiolib -g audiolib /data /music \
+ && install -d -m 755 -o root -g root /config
 COPY --from=builder /out/audiolib-server /usr/local/bin/audiolib-server
 COPY --from=builder /out/audiolib-migrate /usr/local/bin/audiolib-migrate
 COPY server/deploy/docker/config.docker.toml /config/config.toml
@@ -48,5 +49,5 @@ EXPOSE 8790
 ENV AUDIOLIB_SERVER_CONFIG=/config/config.toml \
     AUDIOLIB_UPDATE_DISABLE=1
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8790/api/v1/health | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' || exit 1
+  CMD curl -fsS --max-time 4 http://127.0.0.1:8790/api/v1/health | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' || exit 1
 ENTRYPOINT ["audiolib-server"]

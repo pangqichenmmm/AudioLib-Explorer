@@ -3,7 +3,6 @@
 use super::status_feedback::AudioActivity;
 use super::*;
 use audiolib_core::AudioFrameRange;
-use std::io::{Read, Write};
 #[cfg(test)]
 #[path = "waveform_selection_tests.rs"]
 mod integration_tests;
@@ -11,7 +10,7 @@ mod integration_tests;
 /// Captured with the displayed image, independent of inspector/task selection.
 #[derive(Clone)]
 pub(super) struct WaveSource {
-    file: AudioFile,
+    pub(super) file: AudioFile,
     key: String,
     source_generation: u64,
     library_generation: u64,
@@ -67,6 +66,15 @@ impl WaveSource {
             remote_version: None,
             key,
         }
+    }
+
+    /// Identity before the worker binds the original version.
+    pub(super) fn request_key(&self) -> &str {
+        &self.key
+    }
+
+    pub(super) fn peak_request(&self) -> WaveformRequest {
+        crate::waveform_peaks::source_request(self.total_frames(), self.file.channels)
     }
 
     fn total_frames(&self) -> u64 {
@@ -187,7 +195,6 @@ struct Selection {
     cancel: Arc<AtomicBool>,
     render_cancel: Arc<AtomicBool>,
     preview_cancel: Arc<AtomicBool>,
-    preview_ready: Arc<AtomicBool>,
 }
 
 impl Selection {
@@ -216,11 +223,65 @@ impl SourceStamp {
 }
 
 struct PreparedSlice {
+    // Release the original's Windows read lease before cleaning its staging directory.
+    original: SliceOriginal,
     _directory: crate::slice_staging::SliceStaging,
     path: PathBuf,
     export_directory: PathBuf,
     stem: String,
-    local_source: Option<(PathBuf, SourceStamp)>,
+}
+
+enum SliceOriginal {
+    Local(PathBuf, SourceStamp),
+    Remote(audiolib_remote::OwnedOriginal),
+    RemotePcm(Vec<u8>),
+}
+
+impl SliceOriginal {
+    fn render(
+        &self,
+        destination: &Path,
+        selection: &Selection,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(), String> {
+        let path = match self {
+            Self::Local(path, _) => path,
+            Self::Remote(original) => &original.path,
+            Self::RemotePcm(wav) => {
+                // Keep independent, immutable selection bytes for later drags. A cancelled
+                // rewrite cannot leave a partial slice.wav for the next attempt to reuse.
+                use std::io::Write;
+                let save = || -> std::io::Result<()> {
+                    let directory = destination
+                        .parent()
+                        .ok_or_else(|| std::io::Error::other("Missing slice staging directory"))?;
+                    let mut tmp = tempfile::NamedTempFile::new_in(directory)?;
+                    for part in wav.chunks(256 * 1024) {
+                        if selection.render_cancel.load(Ordering::Acquire) {
+                            return Err(std::io::Error::other("Cancelled"));
+                        }
+                        tmp.write_all(part)?;
+                    }
+                    tmp.as_file().sync_all()?;
+                    tmp.persist_noclobber(destination)?;
+                    Ok(())
+                };
+                return save().map_err(|e| e.to_string());
+            }
+        };
+        audiolib_audio::export_audio_slice(
+            path,
+            destination,
+            selection.range,
+            &selection.render_cancel,
+            progress,
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    fn changed(&self) -> bool {
+        matches!(self, Self::Local(path, stamp) if SourceStamp::read(path).ok().as_ref() != Some(stamp))
+    }
 }
 
 #[derive(Default)]
@@ -272,6 +333,7 @@ enum ExportFeedback {
     NativeDrag = 3,
     Cancelled = 4,
     Error = 5,
+    Exported = 6,
 }
 
 fn show_export_feedback(ui: &AppWindow, phase: ExportFeedback) {
@@ -309,24 +371,26 @@ impl Controller {
     pub(super) fn bind_wave_selection(self: &Arc<Self>, ui: &AppWindow) {
         for preview in [true, false] {
             let c = self.clone();
-            std::thread::Builder::new()
-                .name(
-                    if preview {
-                        "audiolib-slice-preview"
-                    } else {
-                        "audiolib-slice-render"
-                    }
-                    .into(),
-                )
-                .spawn(move || {
-                    let queue = if preview {
-                        &c.slice_preview_jobs
-                    } else {
-                        &c.slice_render_jobs
-                    };
-                    queue.run(&c.shutdown);
-                })
-                .expect("spawn bounded Waveform worker");
+            self.register_worker(
+                std::thread::Builder::new()
+                    .name(
+                        if preview {
+                            "audiolib-slice-preview"
+                        } else {
+                            "audiolib-slice-render"
+                        }
+                        .into(),
+                    )
+                    .spawn(move || {
+                        let queue = if preview {
+                            &c.slice_preview_jobs
+                        } else {
+                            &c.slice_render_jobs
+                        };
+                        queue.run(&c.shutdown);
+                    })
+                    .expect("spawn bounded Waveform worker"),
+            );
         }
         let c = self.clone();
         ui.on_wave_selection_committed(move |start, end| {
@@ -461,15 +525,25 @@ impl Controller {
     }
 
     fn browse_slice_directory(self: &Arc<Self>) {
-        if !self.available() {
+        if !self.available() || self.slice_browse_busy.swap(true, Ordering::AcqRel) {
             return;
         }
+        struct SliceBrowseGuard(Arc<AtomicBool>);
+        impl Drop for SliceBrowseGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let dialog = self.begin_native_dialog();
+        let browse_guard = SliceBrowseGuard(self.slice_browse_busy.clone());
         let owner = self
             .ui
             .upgrade()
             .map_or(0, |ui| crate::dialogs::owner_handle(ui.window()));
         let c = self.clone();
         std::thread::spawn(move || {
+            let _dialog = dialog;
+            let _browse_guard = browse_guard;
             match crate::dialogs::choose_folder(c.chinese.load(Ordering::Acquire), owner) {
                 Ok(Some(path)) => {
                     let c2 = c.clone();
@@ -553,7 +627,6 @@ impl Controller {
                 cancel,
                 render_cancel: Arc::new(AtomicBool::new(false)),
                 preview_cancel,
-                preview_ready: Arc::new(AtomicBool::new(false)),
             };
             state.selection = Some(selection.clone());
             selection
@@ -595,7 +668,6 @@ impl Controller {
                 return;
             }
             if let Err(error) = selection.source.check_local_version() {
-                selection.preview_ready.store(true, Ordering::Release);
                 c.report_wave_preview_error(&selection, error);
                 return;
             }
@@ -603,7 +675,6 @@ impl Controller {
                 .source
                 .check_remote_version(&c, &selection.preview_cancel)
             {
-                selection.preview_ready.store(true, Ordering::Release);
                 c.report_wave_preview_error(&selection, error);
                 return;
             }
@@ -619,7 +690,6 @@ impl Controller {
             let path = match prepared {
                 Ok(path) => path,
                 Err(error) => {
-                    selection.preview_ready.store(true, Ordering::Release);
                     c.report_wave_preview_error(&selection, error);
                     return;
                 }
@@ -685,7 +755,6 @@ impl Controller {
                 c.clear_audio_reload(selection.source.file.id);
                 Ok(())
             })();
-            selection.preview_ready.store(true, Ordering::Release);
             if let Err(error) = result {
                 if !matches!(error, audiolib_core::Error::Cancelled) && !error.is_read_interrupted()
                 {
@@ -998,6 +1067,60 @@ impl Controller {
         });
     }
 
+    fn prepare_selection_original(
+        self: &Arc<Self>,
+        remote: &super::remote_mode::RemoteDragSource,
+        selection: &Selection,
+        destination: &Path,
+    ) -> Result<SliceOriginal, String> {
+        let expected = selection.source.remote_version.as_ref().ok_or_else(|| {
+            self.localized(
+                "该波形没有已验证的原素材版本，请重新载入音频",
+                "This Waveform has no verified original version; reload the sound",
+            )
+            .to_string()
+        })?;
+        if let Some(wav) = remote
+            .short_pcm_slice(
+                &selection.source.file,
+                expected,
+                selection.range,
+                &selection.render_cancel,
+            )
+            .map_err(|e| e.localized(self.chinese.load(Ordering::Acquire)))?
+        {
+            return Ok(SliceOriginal::RemotePcm(wav));
+        }
+        let mut last = Instant::now() - Duration::from_secs(1);
+        let original = self.prepare_remote_slice(
+            remote,
+            &selection.source.file,
+            destination,
+            Some(expected),
+            &mut |progress| {
+                if last.elapsed() >= Duration::from_millis(100)
+                    || progress.total == Some(progress.received)
+                {
+                    last = Instant::now();
+                    let percent = progress
+                        .total
+                        .filter(|n| *n > 0)
+                        .map_or(0, |n| progress.received.saturating_mul(100) / n);
+                    self.slice_progress(
+                        selection,
+                        if self.chinese.load(Ordering::Acquire) {
+                            format!("下载原素材 {percent}%")
+                        } else {
+                            format!("Downloading original {percent}%")
+                        },
+                    );
+                }
+            },
+            &selection.render_cancel,
+        )?;
+        Ok(SliceOriginal::Remote(original))
+    }
+
     fn prepare_wave_slice(self: &Arc<Self>, selection: Selection) {
         let remote = if selection.source.remote {
             self.remote_drag_source().map(Some)
@@ -1009,16 +1132,6 @@ impl Controller {
         self.slice_render_jobs.submit(Box::new(move || {
             let _guard = guard;
             let result = (|| -> Result<Arc<PreparedSlice>, String> {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while !selection.preview_ready.load(Ordering::Acquire) && Instant::now() < deadline
-                {
-                    if !c.selection_current(&selection)
-                        || selection.render_cancel.load(Ordering::Acquire)
-                    {
-                        return Err("Cancelled".into());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
                 if !c.selection_current(&selection)
                     || selection.render_cancel.load(Ordering::Acquire)
                 {
@@ -1032,84 +1145,43 @@ impl Controller {
                     export_directory.canonicalize().map_err(|e| e.to_string())?;
                 let directory = crate::slice_staging::prepare_staging(&export_directory)
                     .map_err(|e| e.to_string())?;
-                let original = if let Some(remote) = remote? {
-                    let mut last = Instant::now() - Duration::from_secs(1);
-                    Some(c.prepare_remote_slice(
+                let source = if let Some(remote) = remote? {
+                    c.prepare_selection_original(
                         &remote,
-                        &selection.source.file,
+                        &selection,
                         &directory.directory.path().join("original.audio"),
-                        selection.source.remote_version.as_ref(),
-                        &mut |progress| {
-                            if last.elapsed() >= Duration::from_millis(100)
-                                || progress.total == Some(progress.received)
-                            {
-                                last = Instant::now();
-                                let percent = progress
-                                    .total
-                                    .filter(|n| *n > 0)
-                                    .map_or(0, |n| progress.received.saturating_mul(100) / n);
-                                c.slice_progress(
-                                    &selection,
-                                    if c.chinese.load(Ordering::Acquire) {
-                                        format!("下载原素材 {percent}%")
-                                    } else {
-                                        format!("Downloading original {percent}%")
-                                    },
-                                );
-                            }
-                        },
-                        &selection.render_cancel,
-                    )?)
-                } else {
-                    None
-                };
-                let source = if let Some(original) = original.as_ref() {
-                    let expected = selection.source.remote_version.as_ref()
-                        .ok_or_else(|| c.localized("该波形没有已验证的原素材版本，请重新载入音频", "This Waveform has no verified original version; reload the sound").to_string())?;
-                    if original.etag.as_deref() != Some(expected.etag.as_str()) || original.length != expected.length {
-                        return Err(c.localized("原素材已在波形绘制后改变，请重新载入音频", "The original changed since this Waveform was rendered; reload the sound").into());
-                    }
-                    original.path.clone()
+                    )?
                 } else {
                     let roots = c.config.lock().unwrap().allowed_scan_roots.clone();
-                    audiolib_core::validate_audio_path(
+                    let path = audiolib_core::validate_audio_path(
                         Path::new(&selection.source.file.file_path),
                         &roots,
                     )
-                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e.to_string())?;
+                    let stamp = SourceStamp::read(&path).map_err(|e| e.to_string())?;
+                    SliceOriginal::Local(path, stamp)
                 };
                 if !c.selection_current(&selection)
                     || selection.render_cancel.load(Ordering::Acquire)
                 {
                     return Err("Cancelled".into());
                 }
-                let local_source = (!selection.source.remote)
-                    .then(|| SourceStamp::read(&source).map(|stamp| (source.clone(), stamp)))
-                    .transpose()
-                    .map_err(|e| e.to_string())?;
                 let path = directory.directory.path().join("slice.wav");
                 let mut last = Instant::now() - Duration::from_secs(1);
-                audiolib_audio::export_audio_slice(
-                    &source,
-                    &path,
-                    selection.range,
-                    &selection.render_cancel,
-                    &mut |done, total| {
-                        if last.elapsed() >= Duration::from_millis(100) || done == total {
-                            last = Instant::now();
-                            let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-                            c.slice_progress(
-                                &selection,
-                                if c.chinese.load(Ordering::Acquire) {
-                                    format!("裁剪 WAV {percent}%")
-                                } else {
-                                    format!("Rendering WAV {percent}%")
-                                },
-                            );
-                        }
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                source.render(&path, &selection, &mut |done, total| {
+                    if last.elapsed() >= Duration::from_millis(100) || done == total {
+                        last = Instant::now();
+                        let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
+                        c.slice_progress(
+                            &selection,
+                            if c.chinese.load(Ordering::Acquire) {
+                                format!("裁剪 WAV {percent}%")
+                            } else {
+                                format!("Rendering WAV {percent}%")
+                            },
+                        );
+                    }
+                })?;
                 selection.source.check_local_version()?;
                 if !c.selection_current(&selection)
                     || selection.render_cancel.load(Ordering::Acquire)
@@ -1117,11 +1189,11 @@ impl Controller {
                     return Err("Cancelled".into());
                 }
                 Ok(Arc::new(PreparedSlice {
+                    original: source,
                     _directory: directory,
                     path,
                     export_directory,
                     stem: slice_stem(&selection.source.file.filename),
-                    local_source,
                 }))
             })();
             let c2 = c.clone();
@@ -1226,25 +1298,17 @@ impl Controller {
         let c = self.clone();
         std::thread::spawn(move || {
             let _guard = guard;
-            let result =
-                if ready.local_source.as_ref().is_some_and(|(path, stamp)| {
-                    SourceStamp::read(path).ok().as_ref() != Some(stamp)
-                }) {
-                    Err(if c.chinese.load(Ordering::Acquire) {
-                        "原素材已更改，请重新框选".into()
-                    } else {
-                        "The original changed; select the range again".into()
-                    })
-                } else if let Some(published) = published {
-                    Ok(published)
+            let result = if ready.original.changed() {
+                Err(if c.chinese.load(Ordering::Acquire) {
+                    "原素材已更改，请重新框选".into()
                 } else {
-                    publish_numbered_slice(
-                        &ready.path,
-                        &ready.export_directory,
-                        &ready.stem,
-                        &selection.render_cancel,
-                    )
-                };
+                    "The original changed; select the range again".into()
+                })
+            } else if let Some(published) = published {
+                Ok(published)
+            } else {
+                ready.publish(&selection)
+            };
             let c2 = c.clone();
             post(c.ui.clone(), move |ui| {
                 let _busy = busy;
@@ -1289,7 +1353,7 @@ impl Controller {
                             Ok(audiolib_windows::DragOutcome::Copied) => {
                                 published.keep = true;
                                 if c2.selection_current(&selection) {
-                                    show_export_feedback(&ui, ExportFeedback::Ready);
+                                    show_export_feedback(&ui, ExportFeedback::Exported);
                                     ui.set_wave_selection_progress(
                                         if c2.chinese.load(Ordering::Acquire) {
                                             "已导出 · 可再次拖出 WAV"
@@ -1393,45 +1457,45 @@ fn slice_stem(name: &str) -> String {
     }
 }
 
+impl PreparedSlice {
+    fn publish(&self, selection: &Selection) -> Result<PublishedSlice, String> {
+        // The first drag consumes the already flushed staging WAV. Later drags render
+        // independent bytes from the pinned original, even if a DAW edited its copy.
+        if !self.path.try_exists().map_err(|e| e.to_string())? {
+            self.original
+                .render(&self.path, selection, &mut |_, _| {})?;
+            selection.source.check_local_version()?;
+        }
+        publish_numbered_slice(
+            &self.path,
+            &self.export_directory,
+            &self.stem,
+            &selection.render_cancel,
+        )
+    }
+}
+
 fn publish_numbered_slice(
     source: &Path,
     directory: &Path,
     stem: &str,
     cancel: &AtomicBool,
 ) -> Result<PublishedSlice, String> {
+    // Both paths are on the export volume. Transfer the completed file without a
+    // byte copy, preserving other apps' files if they win a sequence-number race.
+    let mut staged = tempfile::TempPath::try_from_path(source).map_err(|e| e.to_string())?;
     for sequence in 1..=999_999_u32 {
         if cancel.load(Ordering::Acquire) {
             return Err("Cancelled".into());
         }
         let path = directory.join(format!("{stem}_slice_{sequence:03}.wav"));
-        // Each durable file owns its bytes: a DAW may edit it in place without
-        // changing the prepared slice reused by a subsequent export.
-        let mut output = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(format!("{}: {error}", path.display())),
-        };
-        let published = PublishedSlice { path, keep: false };
-        let mut input = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                return Err("Cancelled".into());
+        match staged.persist_noclobber(&path) {
+            Ok(()) => return Ok(PublishedSlice { path, keep: false }),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.path;
             }
-            let read = input.read(&mut buffer).map_err(|e| e.to_string())?;
-            if read == 0 {
-                break;
-            }
-            output
-                .write_all(&buffer[..read])
-                .map_err(|e| e.to_string())?;
+            Err(error) => return Err(format!("{}: {}", path.display(), error.error)),
         }
-        output.sync_all().map_err(|e| e.to_string())?;
-        return Ok(published);
     }
     Err("No available slice sequence number".into())
 }
@@ -1448,6 +1512,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut first = publish_numbered_slice(&source, root.path(), "音效", &cancel).unwrap();
         first.keep = true;
+        assert!(!source.exists());
+        std::fs::write(&source, b"second WAV").unwrap();
         let second = publish_numbered_slice(&source, root.path(), "音效", &cancel).unwrap();
         assert!(first.path.ends_with("音效_slice_001.wav"));
         assert!(second.path.ends_with("音效_slice_002.wav"));
@@ -1455,7 +1521,7 @@ mod tests {
         drop(second);
         assert!(!cancelled.exists());
         assert_eq!(std::fs::read(&first.path).unwrap(), b"complete WAV fixture");
-        assert_eq!(std::fs::read(&source).unwrap(), b"complete WAV fixture");
+        assert!(!source.exists());
         cancel.store(true, Ordering::Release);
         assert!(publish_numbered_slice(&source, root.path(), "音效", &cancel).is_err());
     }

@@ -156,6 +156,10 @@ impl PreparedUpdate {
                 }
                 Err(error) => return Err(error),
             };
+            // Mark the stage as completed so `cleanup_successful_update()` removes it on
+            // the next launch (both launchd exit and `exec()` bypass `TempDir::drop`).
+            let result_marker = stage.join("update-result.txt");
+            let _ = std::fs::write(&result_marker, SUCCESS_RESULT);
             if restart_action(
                 cfg!(target_os = "macos"),
                 std::env::var_os("AUDIOLIB_LAUNCHD_LABEL"),
@@ -169,6 +173,9 @@ impl PreparedUpdate {
                 std::process::exit(LAUNCHD_RESTART_EXIT_CODE);
             }
             let error = restart_command(&plan).exec();
+            // `exec()` failed and we are rolling back: remove the success marker so a
+            // retained recovery stage is never mistaken for a completed update.
+            let _ = std::fs::remove_file(&result_marker);
             if let Err(rollback_error) = rollback(&plan, stage, &changed) {
                 let retained = self.stage.keep();
                 return Err(rollback_error.context(format!(

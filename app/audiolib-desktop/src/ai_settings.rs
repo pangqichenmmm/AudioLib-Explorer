@@ -89,9 +89,7 @@ impl Controller {
     pub(super) fn publish_ai_customization(&self, ui: &AppWindow, restore: bool) {
         let settings = self
             .ai
-            .store
-            .lock()
-            .unwrap()
+            .lock_store()
             .as_ref()
             .map(|s| (s.customization().clone(), s.has_customization()));
         let Some((settings, saved)) = settings else {
@@ -158,7 +156,7 @@ impl Controller {
             let draft = self.ai.skill_drafts.lock().unwrap().get(&id).cloned();
             let dirty = draft.is_some();
             let skill = draft.or_else(|| {
-                self.ai.store.lock().unwrap().as_ref().and_then(|s| {
+                self.ai.lock_store().as_ref().and_then(|s| {
                     s.customization()
                         .skills
                         .iter()
@@ -196,9 +194,7 @@ impl Controller {
         }
         let Some(mut settings) = self
             .ai
-            .store
-            .lock()
-            .unwrap()
+            .lock_store()
             .as_ref()
             .map(|s| s.customization().clone())
         else {
@@ -358,7 +354,7 @@ impl Controller {
                 Ok(Reply::SkillLocalFolder(skill_files::prepare(&root, skill)?))
             }
             SettingsJob::Save(settings, editor_saved) => {
-                let mut guard = self.ai.store.lock().unwrap();
+                let mut guard = self.ai.lock_store();
                 persist_settings(
                     guard.as_mut().ok_or(AiError::Storage)?,
                     settings,
@@ -372,7 +368,7 @@ impl Controller {
                     Err(error) => return Ok(Reply::SettingsRejected(error)),
                 };
                 let id = skill.id.clone();
-                let mut guard = self.ai.store.lock().unwrap();
+                let mut guard = self.ai.lock_store();
                 let store = guard.as_mut().ok_or(AiError::Storage)?;
                 let mut settings = store.customization().clone();
                 settings.skills.push(skill);

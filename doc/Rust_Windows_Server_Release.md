@@ -87,6 +87,25 @@ if (!(Test-Path -LiteralPath $serverConfig)) {
 
 运行账户需要配置/数据目录写权限；使用自更新还需要程序目录写权限。ZIP 不注册 Windows 服务。
 
+## 排查服务卡死或意外退出
+
+在原有启动命令中加入 `--debug`，服务包装器也可以使用同一参数。下例将诊断信息追加到 `%ProgramData%\AudioLibServer\config.toml.debug.log`。运行账户需要对该目录有写权限。
+
+```powershell
+$serverConfig = Join-Path $env:ProgramData 'AudioLibServer\config.toml'
+.\audiolib-server.exe --config $serverConfig --debug
+```
+
+文件位置随实际配置路径确定，文件名是配置文件名加 `.debug.log`。诊断默认关闭，独立于 `RUST_LOG`。开启后，启动、退出及本次进程的第一次 Rust panic 各写一条；运行期间由独立线程每 60 秒写一条摘要。HTTP 请求只更新内存计数，摘要记录路由模板，请求参数、认证信息和 panic 正文均不会进入该文件。
+
+- 用 `unix_s`（Unix 秒）和 `pid` 对照故障时间和进程。出现 `event=panic` 时查看源文件及行号；Rust 工作线程发生 panic 后，进程仍可能继续运行。
+- 在 `phase=serving` 时，`runtime_tick_age_s` 表示距 Tokio 上次心跳的秒数，正常约为 0–5。若连续几条都在增长，说明运行时心跳未得到调度。若心跳正常，但 `oldest_s` 持续增长，查看 `oldest_route` 对应的请求。
+- `phase=stopping_tls` 表示正在关闭 HTTPS 监听器及已有连接。首次加载或定时重载证书时，即使证书存储无响应，Ctrl+C 也会结束对该次读取的等待，然后继续资料库检查点与清理。
+- `completed`、`failed`、`abandoned` 和 `slowest_ms` 统计本周期内到响应头为止的处理情况。`failed` 统计 HTTP 408 和 5xx；`abandoned` 表示处理在返回响应头前中断。长时间下载响应体不计入处理耗时。
+- 文件末尾缺少 `exit_ok` 或 `exit_error` 时，请保留最后几条记录，并核对同一时间的 Windows 事件查看器「Windows 日志 → 应用程序」及服务包装器日志。强制终止或原生异常可能来不及留下进程内记录。
+
+排查结束后，移除 `--debug` 并重启即可关闭。日志跨重启追加，可在服务停止后归档或移走。
+
 ## 二期
 
 - Windows 服务样例（SCM / 服务包装器）、启停与健康检查回滚脚本，对应 Unix 的 systemd/launchd 与 `redeploy-server.sh`。是否进入发布包须先评估 v0.7.8 更新器清单兼容性。

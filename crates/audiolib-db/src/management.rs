@@ -189,11 +189,14 @@ impl Drop for SearchUpgradeLease {
 #[cfg(test)]
 mod search_upgrade_pool_tests;
 
-fn administration_lock_path(database: &Path) -> Result<PathBuf> {
-    let database = database.canonicalize()?;
+fn administration_sidecar(database: &Path) -> PathBuf {
     let mut name = database.file_name().unwrap_or_default().to_os_string();
     name.push(".admin.lock");
-    Ok(database.with_file_name(name))
+    database.with_file_name(name)
+}
+
+fn administration_lock_path(database: &Path) -> Result<PathBuf> {
+    Ok(administration_sidecar(&database.canonicalize()?))
 }
 
 /// Only a uniquely owned temporary database may remove its otherwise persistent lock.
@@ -209,13 +212,13 @@ impl Drop for OwnedAdministrationSidecar {
     }
 }
 impl AdministrationLease {
-    fn acquire(database: &Path, exclusive: bool) -> Result<Self> {
+    fn acquire(sidecar: &Path, exclusive: bool) -> Result<Self> {
         let file = fs::File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(administration_lock_path(database)?)?;
+            .open(sidecar)?;
         let result = if exclusive {
             file.try_lock()
         } else {
@@ -231,10 +234,16 @@ impl AdministrationLease {
         }
     }
     pub(crate) fn shared(database: &Path) -> Result<Self> {
-        Self::acquire(database, false)
+        Self::acquire(&administration_lock_path(database)?, false)
+    }
+    /// A creation lease fixes the canonical parent even before the database exists.
+    pub(crate) fn shared_for_creation(
+        lease: &import_lease::ImportDestinationLease,
+    ) -> Result<Self> {
+        Self::acquire(&administration_sidecar(lease.destination()), false)
     }
     pub(crate) fn exclusive(database: &Path) -> Result<Self> {
-        Self::acquire(database, true)
+        Self::acquire(&administration_lock_path(database)?, true)
     }
 }
 impl Drop for AdministrationLease {
@@ -301,6 +310,20 @@ fn normalize_page_size(staging: &Connection, target_page_size: i64) -> Result<()
     }
     Ok(())
 }
+/// A new standalone database must never inherit an abandoned journal or WAL.
+pub(crate) fn check_new_database_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        match fs::symlink_metadata(PathBuf::from(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(validation("Destination has existing SQLite sidecars")),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn snapshot_to_file(
     source: &mut Connection,
     destination: &Path,
@@ -316,6 +339,7 @@ pub(crate) fn snapshot_to_file_cancellable(
     if cancel.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
+    check_new_database_sidecars(destination)?;
     let stage = output_stage(destination, "audiolib-backup-")?;
     // The copy is as large as the live database (WAL content included); fail before
     // writing anything instead of with a half-written copy and a generic I/O error.
@@ -366,6 +390,7 @@ pub(crate) fn snapshot_to_file_cancellable(
     }
     stage.as_file().sync_all()?;
     let bytes = stage.as_file().metadata()?.len();
+    check_new_database_sidecars(destination)?;
     stage
         .persist_noclobber(destination)
         .map_err(|e| Error::Io(e.error))?;
@@ -550,7 +575,7 @@ fn remove_one(conn: &Connection, id: i64) -> Result<u64> {
 }
 
 impl SqliteProvider {
-    fn require_writable(&self) -> Result<()> {
+    pub(crate) fn require_writable(&self) -> Result<()> {
         schema::ensure_ready(&*self.writer_unlocked()?)?;
         if self
             .writer_unlocked()?
@@ -813,6 +838,7 @@ impl SqliteProvider {
                 .map_err(|_| Error::Database("Reader pool lock was poisoned".into()))?
                 .clear();
             self.reset_search_caches()?;
+            self.list_waveform_memory.clear();
             snapshot_to_file(&mut writer, &rollback_backup)?;
             let replacement =
                 Connection::open_with_flags(stage.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -879,6 +905,7 @@ impl SqliteProvider {
                 .map_err(|_| Error::Database("Reader pool lock was poisoned".into()))?
                 .clear();
             self.reset_search_caches()?;
+            self.list_waveform_memory.clear();
             snapshot_to_file(&mut writer, &rollback_backup)?;
             let operation = (|| -> Result<IntegrityReport> {
                 match action {
@@ -950,6 +977,7 @@ impl SqliteProvider {
         } else {
             path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
         };
+        path_identity::validate_source_path(&resolved)?;
         let reader = self.reader()?;
         // Keep the resolved identity and projected row in one read snapshot;
         // another writer may otherwise reuse the numeric ID between statements.
@@ -979,13 +1007,17 @@ impl SqliteProvider {
         let mut removed = 0;
         let mut folders = Vec::new();
         for id in ids {
-            let folder: Option<i64> = tx
+            let Some(folder) = tx
                 .query_row(
                     "SELECT folder_id FROM audio_files WHERE id=?1",
                     [id],
-                    |row| row.get(0),
+                    |row| row.get::<_, Option<i64>>(0),
                 )
-                .map_err(db_error)?;
+                .optional()
+                .map_err(db_error)?
+            else {
+                continue;
+            };
             if let Some(folder) = folder {
                 folders.push(folder);
             }
@@ -1098,6 +1130,8 @@ impl SqliteProvider {
         // (including macOS /var -> /private/var and Windows short names), but
         // retain a missing old path after a physical move or case-only rename.
         // Other I/O failures are errors.
+        path_identity::validate_source_path(source)?;
+        path_identity::validate_source_path(&target)?;
         let requested_source_text = folder_path_text(source).trim_end_matches('/').to_string();
         let resolved_source = match source.canonicalize() {
             Ok(source) => source,
@@ -1116,6 +1150,8 @@ impl SqliteProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => source.to_path_buf(),
             Err(error) => return Err(error.into()),
         };
+        path_identity::validate_source_path(&resolved_source)?;
+        path_identity::validate_source_path(&parent_resolved_source)?;
         let parent_resolved_source_text = folder_path_text(&parent_resolved_source)
             .trim_end_matches('/')
             .to_string();
@@ -1263,6 +1299,7 @@ impl SqliteProvider {
                     desired.display()
                 ))
             })?;
+            path_identity::validate_source_path(&real)?;
             if !relocation_path_matches(&display_path(&real), &display_path(&desired)) {
                 return Err(validation(
                     "Relocation folders must use real paths without directory links",
@@ -1297,6 +1334,7 @@ impl SqliteProvider {
                     ))
                 })?;
             // A directory link must not move the record out of its preserved tree.
+            path_identity::validate_source_path(&real)?;
             if !relocation_path_matches(&display_path(&real), &display_path(&desired)) {
                 return Err(validation(
                     "Relocation targets must use real paths without directory links",
@@ -1388,6 +1426,7 @@ impl SqliteProvider {
         tx.execute("UPDATE albums SET name=COALESCE((SELECT folder_name FROM folders WHERE id=albums.folder_id),name) WHERE kind='folder'",[]).map_err(db_error)?;
         check_cancel()?;
         tx.commit().map_err(db_error)?;
+        self.list_waveform_memory.clear();
         Ok(moved_files.len() as u64)
     }
 
@@ -1410,6 +1449,7 @@ impl SqliteProvider {
                 "Relink target must be an existing supported audio file",
             ));
         }
+        path_identity::validate_source_path(&path)?;
         let before = fs::metadata(&path)?;
         let metadata = audiolib_audio::probe(&path)?;
         let after = fs::metadata(&path)?;
@@ -1450,14 +1490,7 @@ impl SqliteProvider {
             ));
         }
         // Reuse a registered ancestor when possible so the target remains browsable in its tree.
-        let mut root = parent.to_path_buf();
-        for ancestor in parent.ancestors() {
-            let found = path_identity::folder_id(&tx, &folder_path_text(ancestor))?.is_some();
-            if found {
-                root = ancestor.to_path_buf();
-                break;
-            }
-        }
+        let root = indexed_ancestor_or_self(&tx, parent)?.to_owned();
         tx.execute(
             "UPDATE audio_files SET file_path=?2,path_key=?3 WHERE id=?1",
             params![id, display_path(&path), key],
@@ -1486,6 +1519,7 @@ impl SqliteProvider {
             )
             .map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        self.list_waveform_memory.clear();
         Ok(result)
     }
     #[cfg(not(feature = "scanner"))]
@@ -1577,7 +1611,9 @@ impl SqliteProvider {
                 .take_while(|byte| byte.is_ascii_whitespace())
                 .count();
             if whitespace < buffer.len() {
-                break Some(buffer[whitespace]);
+                let byte = buffer[whitespace];
+                input.consume(whitespace);
+                break Some(byte);
             }
             if buffer.is_empty() {
                 break None;
@@ -1710,6 +1746,10 @@ fn csv_read(input: &mut impl BufRead) -> Result<Option<Vec<String>>> {
             if byte == b'"' {
                 if input.fill_buf()?.first() == Some(&b'"') {
                     input.consume(1);
+                    bytes += 1;
+                    if bytes > 32 * 1024 * 1024 {
+                        return Err(validation("CSV record exceeds 32 MiB"));
+                    }
                     field.push(b'"');
                 } else {
                     quoted = false;

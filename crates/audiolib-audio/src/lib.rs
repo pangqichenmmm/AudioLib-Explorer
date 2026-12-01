@@ -30,7 +30,7 @@ pub use list_waveform::{
     LIST_WAVEFORM_ZOOM_LEVEL, list_samples_per_pixel, list_waveform_with_cancel,
     merge_list_channels, quantize_list_peak,
 };
-pub use slice::export_audio_slice;
+pub use slice::{PcmWaveSlice, export_audio_slice, pcm_wave_slice};
 pub use source::{
     ByteSource, SourceBuffer, SourceOpener, is_stream_source, register_buffered_stream_source,
     register_buffered_stream_source_with_metadata, register_stream_source,
@@ -54,5 +54,5 @@ pub use wav_metadata::{Artwork, WAV_METADATA_VERSION};
 pub use waveform::{
     CACHE_VERSION as WAVEFORM_CACHE_VERSION, WaveformData, WaveformPeak, WaveformRequest,
     cached_waveform, cached_waveform_with_cancel, summary_waveform_with_read_buffer, waveform,
-    waveform_with_cancel, waveform_with_read_buffer,
+    waveform_file_range, waveform_with_cancel, waveform_with_read_buffer,
 };

@@ -224,7 +224,14 @@ pub(crate) fn compile_query_columns(
     raw: &str,
     derived: &str,
 ) -> Result<String> {
-    let terms: Vec<_> = term_words(jieba, value)
+    let extracted = term_words(jieba, value);
+    if extracted.len() > audiolib_core::MAX_QUERY_TERMS {
+        return Err(Error::Validation(format!(
+            "Query may contain at most {} search terms",
+            audiolib_core::MAX_QUERY_TERMS
+        )));
+    }
+    let terms: Vec<_> = extracted
         .into_iter()
         .map(|word| {
             let quoted = word.replace('"', "\"\"");
@@ -342,5 +349,18 @@ mod tests {
         assert_eq!(compile_query(&jieba, "1.2").unwrap(), "\"1.2\"");
         assert_ne!(index_text(&jieba, "foo bar"), index_text(&jieba, "foobar"));
         assert_eq!(letter_bigrams("foo.bar"), letter_bigrams("foo_bar"));
+    }
+
+    #[test]
+    fn query_term_count_is_capped_at_max_query_terms() {
+        let jieba = Jieba::new();
+        let exact = std::iter::repeat_n("ab", audiolib_core::MAX_QUERY_TERMS)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(compile_query(&jieba, &exact).is_ok());
+        let too_many = std::iter::repeat_n("ab", audiolib_core::MAX_QUERY_TERMS + 1)
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(compile_query(&jieba, &too_many).is_err());
     }
 }

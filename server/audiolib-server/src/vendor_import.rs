@@ -101,6 +101,21 @@ fn upload_error(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "VALIDATION", message)
 }
 
+pub(super) fn acquire_preview_permit(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    state
+        .vendor_preview_slots()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "BUSY",
+                "Too many concurrent vendor import previews; retry shortly",
+            )
+        })
+}
+
 async fn preview(
     Extension(state): Extension<AppState>,
     headers: HeaderMap,
@@ -137,6 +152,7 @@ async fn preview_upload(
     state: AppState,
     mut multipart: Multipart,
 ) -> Result<Json<VendorImportPreview>, ApiError> {
+    let permit = acquire_preview_permit(&state)?;
     let directory = tempfile::tempdir()
         .map_err(audiolib_core::Error::from)
         .map_err(ApiError::from)?;
@@ -234,6 +250,7 @@ async fn preview_upload(
         return Err(upload_error("Select at least one vendor table"));
     }
     let result = blocking(move || {
+        let _permit = permit;
         let _keep_uploads = directory;
         state
             .provider()

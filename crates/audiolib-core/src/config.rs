@@ -669,8 +669,12 @@ pub fn normalize_ui_scale_percent(percent: u32) -> u32 {
     }
 }
 
-/// Identifier of the built-in default theme.
-pub const DEFAULT_THEME: &str = "default";
+/// Stable identifier of the refined Classic theme, originally named Default 2.
+pub const DEFAULT_2_THEME: &str = "default-2";
+/// Theme selected on first launch and when a stored theme is missing or invalid.
+pub const DEFAULT_THEME: &str = DEFAULT_2_THEME;
+/// Stable identifier of the original graphite Classic theme, now displayed as Old.
+pub const OLD_THEME: &str = "default";
 /// Identifier of the opt-in Studio theme, with the redesigned audition controls.
 pub const STUDIO_THEME: &str = "studio";
 /// Identifier of the Studio workbench with the original default audition controls.
@@ -711,11 +715,18 @@ pub struct BuiltinTheme {
 }
 
 /// Single registry of shipped themes, with the default first.
-pub const BUILTIN_THEMES: [BuiltinTheme; 7] = [
+pub const BUILTIN_THEMES: [BuiltinTheme; 8] = [
     BuiltinTheme {
         id: DEFAULT_THEME,
         name: "Default",
         name_cn: "默认",
+        workbench_style: WorkbenchStyle::Classic,
+        player_style: PlayerStyle::Classic,
+    },
+    BuiltinTheme {
+        id: OLD_THEME,
+        name: "Old",
+        name_cn: "旧版",
         workbench_style: WorkbenchStyle::Classic,
         player_style: PlayerStyle::Classic,
     },
@@ -1102,17 +1113,33 @@ impl AppConfig {
         };
         let data = serde_json::to_vec_pretty(&saved)
             .map_err(|error| Error::Validation(error.to_string()))?;
+        static TEMPORARY_SEQUENCE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let sequence = TEMPORARY_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let temporary = self
             .paths
             .settings
-            .with_extension(format!("tmp-{}", std::process::id()));
-        let mut file = std::fs::File::create(&temporary)?;
-        use std::io::Write;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, &self.paths.settings)?;
-        Ok(())
+            .with_extension(format!("tmp-{}-{nonce}-{sequence}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let result = (|| -> Result<()> {
+            use std::io::Write;
+            file.write_all(&data)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&temporary, &self.paths.settings)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result
     }
 
     /// Startup guard: open an unusable server selection as local for this session (see

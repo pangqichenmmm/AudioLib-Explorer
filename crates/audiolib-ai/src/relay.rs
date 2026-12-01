@@ -2,7 +2,7 @@
 //! Bounded AudioLib server relay contract. Credentials are transient request data.
 use crate::{
     AiError, Result,
-    config::{ApiKey, Profile, Protocol, valid_model_id, validate_guidance},
+    config::{ApiKey, Profile, Protocol, valid_model_id, validate_guidance, validate_session},
     jev,
     provider::{self, Output},
 };
@@ -164,14 +164,7 @@ impl RelayRequest {
                 profile.validate_request()?;
                 validate_intent(intent).map_err(|_| AiError::Invalid)?;
                 validate_guidance(guidance)?;
-                if session.is_empty()
-                    || session.len() > 80
-                    || !session
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
-                {
-                    return Err(AiError::Invalid);
-                }
+                validate_session(session)?;
                 Ok(())
             }
         }

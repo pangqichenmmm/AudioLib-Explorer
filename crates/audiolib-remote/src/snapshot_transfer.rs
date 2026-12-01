@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 
 const CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+/// Hard upper bound on decompressed snapshot output (64 GiB) to stop unbounded zstd bombs
+/// even when the server omits `X-Uncompressed-Length`.
+const MAX_SNAPSHOT_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// Options for one explicitly requested sync. Restart also forces a fresh download.
 #[derive(Clone, Copy, Debug, Default)]
@@ -488,6 +491,14 @@ impl TransferSession {
         }
         let parent = destination.parent().unwrap_or(Path::new("."));
         std::fs::create_dir_all(parent)?;
+        if object
+            .output_length
+            .is_some_and(|length| length > MAX_SNAPSHOT_DECOMPRESSED_BYTES)
+        {
+            return Err(RemoteError::Protocol(
+                "Snapshot decompressed length exceeds maximum supported size".into(),
+            ));
+        }
         if let (Some(wire), Some(output)) = (object.wire_length, object.output_length) {
             // The resumable wire payload stays under the cache root even when
             // the decoded snapshot is prepared on a different volume.
@@ -554,16 +565,22 @@ impl TransferSession {
                 if amount == 0 {
                     break;
                 }
+                let next_written = written.saturating_add(amount as u64);
+                if next_written > MAX_SNAPSHOT_DECOMPRESSED_BYTES {
+                    return Err(RemoteError::Protocol(
+                        "Snapshot decompressed size exceeds maximum supported size".into(),
+                    ));
+                }
                 if object
                     .output_length
-                    .is_some_and(|total| written.saturating_add(amount as u64) > total)
+                    .is_some_and(|total| next_written > total)
                 {
                     return Err(RemoteError::Protocol(
                         "Snapshot exceeds advertised decompressed length".into(),
                     ));
                 }
                 output.write_all(&buffer[..amount])?;
-                written += amount as u64;
+                written = next_written;
                 if object.compressed {
                     progress(SyncProgress::Decompressing {
                         written,
@@ -892,6 +909,14 @@ fn snapshot_response(
             && header("x-snapshot-id").is_some_and(|id| !id.is_empty())
             && wire_length.is_some(),
     };
+    if object
+        .output_length
+        .is_some_and(|length| length > MAX_SNAPSHOT_DECOMPRESSED_BYTES)
+    {
+        return Err(RemoteError::Protocol(
+            "Snapshot advertised decompressed length exceeds maximum supported size".into(),
+        ));
+    }
     if let Some(previous) = previous
         && (object.snapshot_id != previous.snapshot_id
             || object.snapshot_format != previous.snapshot_format

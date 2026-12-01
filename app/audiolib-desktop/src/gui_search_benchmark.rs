@@ -196,6 +196,7 @@ fn marker(ui: &AppWindow, nonce: u32, generation: u64, phase: u8) {
 
 fn same_request(left: &SearchRequest, right: &SearchRequest) -> bool {
     left.query == right.query
+        && left.scope == right.scope
         && left.folder_id == right.folder_id
         && left.include_subfolders == right.include_subfolders
         && left.filters == right.filters
@@ -1627,6 +1628,7 @@ fn measure(options: &Options) -> Result<Value> {
         .tempdir()?;
     std::fs::write(profile.path().join("settings.json"), b"{}")?;
     let mut config = AppConfig::load_in(profile.path().to_path_buf())?;
+    config.search_scope = options.expected.scope.as_str().into();
     config.paths.database = source.clone();
     config.paths.legacy_database = None;
     config.language = if options.chinese { "cn" } else { "en" }.into();
@@ -2123,6 +2125,12 @@ mod tests {
 
     #[test]
     fn request_parser_rejects_silent_scope_or_paging_changes() {
+        let main = SearchRequest::default();
+        let all = SearchRequest {
+            scope: audiolib_core::SearchScope::All,
+            ..main.clone()
+        };
+        assert!(!same_request(&main, &all));
         for request in [
             SearchRequest {
                 query: "metal".into(),

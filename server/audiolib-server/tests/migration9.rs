@@ -255,6 +255,10 @@ async fn paused_reads_scopes_and_switching_writes_follow_http_schema() {
             ..Default::default()
         },
     );
+    let status = request(&state, Method::GET, "/admin/api/migration/status", true).await;
+    assert_eq!(status.status(), StatusCode::OK);
+    let health = request(&state, Method::GET, "/api/v1/health", false).await;
+    assert_eq!(health.headers()["x-audiolib-migration"], "paused");
     let main = request(&state, Method::GET, "/api/v1/search?q=wind", false).await;
     assert_eq!(main.status(), StatusCode::OK);
     assert_eq!(main.headers()["x-audiolib-migration"], "paused");

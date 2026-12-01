@@ -11,6 +11,8 @@
 use super::{Controller, LibraryOperation, post};
 #[path = "remote_sync_progress.rs"]
 mod remote_sync_progress;
+#[path = "remote_waveform_version.rs"]
+mod remote_waveform_version;
 use crate::AppWindow;
 use audiolib_audio::{WaveformData, WaveformRequest};
 use audiolib_core::AudioFile;
@@ -43,6 +45,18 @@ pub(super) const SELECTION_SETTLE: Duration = Duration::from_millis(180);
 /// Every new in-memory registration owns its path, including server/WebDAV
 /// representations of the same record and route. Reused streams keep their path.
 static STREAM_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+/// One foreground audition wait; network preparation and engine acknowledgment
+/// share its epoch-owned presentation so older completions cannot clear a newer hint.
+pub(super) struct RemoteAuditionWait {
+    epoch: u64,
+    selection: u64,
+    library: u64,
+    source: u64,
+    cancel: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
+}
 
 /// One sync worker owns the busy flag until all of its cache work has drained.
 /// Releasing it cannot depend on UI delivery or the request generation: cancellation
@@ -83,7 +97,7 @@ mod server_removal;
 mod source_consistency_tests;
 #[path = "source_manager.rs"]
 mod source_manager;
-pub(super) use source_manager::RootOperation;
+pub(super) use source_manager::{LocalSourceRequest, RootOperation};
 #[cfg(test)]
 #[path = "snapshot_refresh_tests.rs"]
 mod snapshot_refresh_tests;
@@ -262,6 +276,73 @@ pub(super) struct RemoteDragSource {
     cache_directory: PathBuf,
 }
 
+impl RemoteDragSource {
+    /// Fetch only a short PCM selection of a cold original. Both ranges use the
+    /// displayed version; a full-file cache hit or unsupported WAV uses the existing exporter.
+    pub(super) fn short_pcm_slice(
+        &self,
+        file: &AudioFile,
+        version: &audiolib_remote::OriginalVersion,
+        range: audiolib_core::AudioFrameRange,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>, RemoteError> {
+        const PREFIX: u64 = 64 * 1024;
+        if version.offline
+            || version.length < 4 * PREFIX
+            || !Path::new(&file.filename)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "wav" | "wave" | "bwf" | "rf64" | "bw64"
+                    )
+                })
+            || (range.end_frame - range.start_frame) as f64 * 2.0
+                >= file.duration * f64::from(range.sample_rate)
+        {
+            return Ok(None);
+        }
+
+        let item = DownloadItem {
+            file: file.clone(),
+            source: self.client.download_source(file.id),
+        };
+        let cache = DownloadCache::new(self.cache_directory.clone(), DEFAULT_DOWNLOAD_CACHE_BYTES);
+        if cache.has_slice_original(&item, version, MemoryCache::global()) {
+            return Ok(None);
+        }
+        let read =
+            |bytes| audiolib_remote::read_original_range(&item.source, version, bytes, cancel);
+        let Some(prefix) = read(0..PREFIX)? else {
+            return Ok(None);
+        };
+        let Some(plan) = audiolib_audio::pcm_wave_slice(&prefix, version.length, range) else {
+            return Ok(None);
+        };
+        let span = plan.source_bytes;
+        if span.end - span.start > audiolib_remote::MAX_SLICE_RANGE_BYTES {
+            return Ok(None);
+        }
+        let mut wav = plan.header;
+        if span.end <= PREFIX {
+            wav.extend_from_slice(&prefix[span.start as usize..span.end as usize]);
+        } else {
+            if span.start < PREFIX {
+                wav.extend_from_slice(&prefix[span.start as usize..]);
+            }
+            let Some(data) = read(span.start.max(PREFIX)..span.end)? else {
+                return Ok(None);
+            };
+            wav.extend_from_slice(&data);
+        }
+        if !wav.len().is_multiple_of(2) {
+            wav.push(0);
+        }
+        Ok(Some(wav))
+    }
+}
+
 /// Mutable server-mode state shared by the dialog, sync and playback.
 #[derive(Default)]
 pub(super) struct RemoteRuntime {
@@ -384,6 +465,15 @@ impl AutoSync {
     }
 }
 
+/// §7.6 wording of a pending server revision: the user refreshes by clicking.
+pub(super) fn refresh_notice_text(chinese: bool) -> &'static str {
+    if chinese {
+        "服务器音效库已更新，点击刷新"
+    } else {
+        "Server library updated, click to refresh"
+    }
+}
+
 /// Notice text and kind for a revision check; `None` hides the notice. Pure so the
 /// decision of what the user sees is unit tested.
 pub(super) fn revision_notice(
@@ -411,7 +501,19 @@ pub(super) fn revision_notice(
     Some(match check {
         RevisionCheck::UpToDate { .. } => return None,
         RevisionCheck::NewRevision { cached, server } => (
-            update(if chinese {
+            update(if matches!(auto, AutoSync::Off) {
+                if chinese {
+                    format!(
+                        "{}（r{server}，当前缓存 r{cached}）",
+                        refresh_notice_text(true)
+                    )
+                } else {
+                    format!(
+                        "{} (revision {server}, cached {cached})",
+                        refresh_notice_text(false)
+                    )
+                }
+            } else if chinese {
                 format!("服务器素材库有更新：r{server}（当前缓存 r{cached}）")
             } else {
                 format!("Server library updated: revision {server} (cached {cached})")
@@ -684,6 +786,36 @@ impl Controller {
         self.remote_mode.load(Ordering::Acquire)
     }
 
+    /// Capture the active snapshot and an artwork-capable client without holding locks
+    /// during credential loading or HTTP work. Older servers simply have no context.
+    pub(super) fn remote_artwork_context(
+        &self,
+    ) -> Option<(RemoteClient, CacheState, audiolib_remote::Capabilities)> {
+        if !self.remote_read_only() {
+            return None;
+        }
+        let settings = self.config.lock().unwrap().data_source.clone();
+        let (state, capabilities) = {
+            let remote = self.remote.lock().unwrap();
+            let capabilities = remote
+                .manage
+                .capabilities_for(&settings.server_url)?
+                .clone();
+            if remote.library_changed
+                || !(capabilities.album_artwork_usable()
+                    || capabilities.album_entity_artwork_usable())
+            {
+                return None;
+            }
+            (remote.state.clone()?, capabilities)
+        };
+        let secrets = self.secrets();
+        let client = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
+            .ok()?;
+        Some((client, state, capabilities))
+    }
+
     /// Refuse a structural library write in server mode with a clear message; returns true
     /// if refused. Annotation edits are not refused: they go to the server.
     pub(super) fn refuse_remote_write(&self) -> bool {
@@ -714,6 +846,7 @@ impl Controller {
         let settings = self.config.lock().unwrap().data_source.clone();
         let secrets = self.secrets();
         let client = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
             .map_err(|error| error.localized(chinese))?;
         let writer = RemoteWriter::new(
             client,
@@ -770,7 +903,9 @@ impl Controller {
         }
         let chinese = self.chinese.load(Ordering::Acquire);
         let secrets = self.secrets();
-        let client = RemoteClient::new(&settings.server_url, &secrets.token).ok()?;
+        let client = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
+            .ok()?;
         let mut service = RemoteListWaveforms::new(
             client.clone(),
             state.library_id.clone(),
@@ -812,6 +947,32 @@ impl Controller {
         event: WriteEvent,
     ) {
         match event {
+            WriteEvent::MigrationWaiting {
+                refusal,
+                retry_after,
+            } => {
+                let library = library_id.to_owned();
+                let database = database_file.to_owned();
+                let c = self.clone();
+                post(self.ui.clone(), move |ui| {
+                    if c.remote
+                        .lock()
+                        .unwrap()
+                        .state
+                        .as_ref()
+                        .is_some_and(|state| {
+                            state.library_id == library && state.database_file == database
+                        })
+                    {
+                        let chinese = c.chinese.load(Ordering::Acquire);
+                        let text = format!("{} ({retry_after}s)", refusal.text(chinese));
+                        ui.set_status(text.clone().into());
+                        if ui.get_vi_state() == 2 {
+                            ui.set_vi_text(text.into());
+                        }
+                    }
+                });
+            }
             WriteEvent::Applied { revision } => {
                 let mut remote = self.remote.lock().unwrap();
                 let current = remote.state.as_mut().filter(|state| {
@@ -870,6 +1031,13 @@ impl Controller {
                         return;
                     }
                     c.publish_data_source(&ui);
+                    // Close recovery owns the status line after a rejected close.
+                    if c.closing.load(Ordering::Acquire)
+                        || c.close_retains_status.load(Ordering::Acquire)
+                        || ui.get_closing()
+                    {
+                        return;
+                    }
                     ui.set_status(reason.into());
                 });
                 self.post_remote_resync("server library identity changed");
@@ -1077,6 +1245,20 @@ impl Controller {
         playback_name(path, remote.audio_names.get(path).map(String::as_str))
     }
 
+    /// Original resource path for a cached audition, independent of inspector selection.
+    /// Clone only the path; embedded Metadata stays in the cached owned record.
+    pub(super) fn playback_source_path(&self, path: &Path) -> String {
+        self.remote
+            .lock()
+            .unwrap()
+            .audio_files
+            .get(path)
+            .map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |file| file.file_path.clone(),
+            )
+    }
+
     /// Wait off the UI thread after source/library/close admission has been closed.
     /// Sent plays finish their reply and settlement; queued unsent plays cancel.
     pub(super) fn wait_remote_plays(&self) -> Result<(), String> {
@@ -1118,6 +1300,7 @@ impl Controller {
         self.start_revision_poller();
         if let Some(startup) = startup {
             let deferred = startup.state.is_none();
+            let opened_cache = startup.state.is_some();
             self.remote_mode.store(true, Ordering::Release);
             self.remote.lock().unwrap().state = startup.state;
             if let Some(ui) = self.ui.upgrade() {
@@ -1139,6 +1322,11 @@ impl Controller {
                         self.remote.lock().unwrap().startup_check = true;
                     }
                 }
+            }
+            if opened_cache {
+                // The last snapshot is already open. Read `/capabilities` the same
+                // way a successful sync does, without waiting for that sync.
+                self.refresh_server_manage();
             }
             self.start_sync(false, deferred);
         } else if let Some(ui) = self.ui.upgrade() {
@@ -1349,7 +1537,9 @@ impl Controller {
                 c2.list_waveforms.roots_online(&online_root_names(&updated));
                 c2.publish_remote_notice(&ui);
                 c2.publish_data_source(&ui);
-                ui.set_status(message.into());
+                if !ui.get_closing() && !c2.close_retains_status.load(Ordering::Acquire) {
+                    ui.set_status(message.into());
+                }
             });
         });
     }
@@ -1623,6 +1813,11 @@ impl Controller {
             })
             .flatten();
         let (text, kind) = notice.unwrap_or((String::new(), NOTICE_NONE));
+        ui.set_remote_notice_refresh(
+            kind == NOTICE_UPDATE
+                && (text.starts_with(refresh_notice_text(true))
+                    || text.starts_with(refresh_notice_text(false))),
+        );
         ui.set_remote_notice(text.into());
         ui.set_remote_notice_kind(kind);
     }
@@ -1663,24 +1858,23 @@ impl Controller {
                 }
                 _ => String::new(),
             };
-            let freshness = freshness
-                + &remote_state
-                    .live_roots
-                    .as_deref()
-                    .map(|roots| root_summary(roots, chinese))
-                    .unwrap_or_default();
+            let roots = remote_state
+                .live_roots
+                .as_deref()
+                .map(|roots| root_summary(roots, chinese))
+                .unwrap_or_default();
             match &remote_state.state {
                 Some(state) => {
                     let synced = format_time(state.checked_at.max(state.downloaded_at));
                     if chinese {
                         format!(
-                            "服务器模式 · {server} · 库 {} · r{} · 同步于 {synced}{freshness}",
+                            "服务器模式{roots} · {server} · 库 {} · r{} · 同步于 {synced}{freshness}",
                             short_id(&state.library_id),
                             state.revision
                         )
                     } else {
                         format!(
-                            "Server mode · {server} · library {} · r{} · synced {synced}{freshness}",
+                            "Server mode{roots} · {server} · library {} · r{} · synced {synced}{freshness}",
                             short_id(&state.library_id),
                             state.revision
                         )
@@ -1688,9 +1882,9 @@ impl Controller {
                 }
                 None => {
                     if chinese {
-                        format!("服务器模式 · {server} · 尚未同步")
+                        format!("服务器模式{roots} · {server} · 尚未同步")
                     } else {
-                        format!("Server mode · {server} · not synced yet")
+                        format!("Server mode{roots} · {server} · not synced yet")
                     }
                 }
             }
@@ -2346,9 +2540,20 @@ impl Controller {
         self.run_library_operation(LibraryOperation::DataSource(target));
     }
 
-    /// Worker-side provider swap; runs inside `run_library_operation` after the
-    /// Metadata FIFO and scans have drained and readers were invalidated.
-    pub(super) fn switch_data_source(&self, target: &DataSourceSwitch) -> Result<String, String> {
+    #[cfg(test)]
+    fn switch_data_source(&self, target: &DataSourceSwitch) -> Result<String, String> {
+        self.switch_data_source_with_progress(
+            target,
+            &mut super::library_progress::LibraryProgress::new(self),
+        )
+    }
+
+    /// Worker-side provider swap after Metadata and scans drain and readers expire.
+    pub(super) fn switch_data_source_with_progress(
+        &self,
+        target: &DataSourceSwitch,
+        progress: &mut super::library_progress::LibraryProgress,
+    ) -> Result<String, String> {
         let chinese = self.chinese.load(Ordering::Acquire);
         // Playback streams belong to the snapshot being replaced.
         self.stop_remote_stream();
@@ -2363,25 +2568,12 @@ impl Controller {
                         path.display()
                     ));
                 }
-                let next = if path.exists() {
-                    SqliteProvider::open_existing_local_with_progress_cancellable(
-                        &path,
-                        &config.data_root(),
-                        config.play_history_limit,
-                        &AtomicBool::new(false),
-                        |_| {},
-                    )
-                } else {
-                    SqliteProvider::open_local_with_progress_cancellable(
-                        &path,
-                        &config.data_root(),
-                        config.play_history_limit,
-                        &AtomicBool::new(false),
-                        |_| {},
-                    )
-                }
-                .map_err(|error| error.local_display_text(chinese))?;
-                crate::startup::prepare_local_search(&next);
+                let next = self.open_local_for_switch(&path, !path.exists(), false, progress)?;
+                progress.stage(
+                    "applying_local",
+                    "正在应用本地音效库…",
+                    "Applying the local library…",
+                );
                 *self.sqlite.write().unwrap() = Arc::new(next);
                 self.remote_mode.store(false, Ordering::Release);
                 let mut remote = self.remote.lock().unwrap();
@@ -2453,21 +2645,21 @@ impl Controller {
     pub(super) fn playable_path(
         self: &Arc<Self>,
         file: &AudioFile,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         generation: u64,
     ) -> Result<PathBuf, String> {
-        let source_pair = self.playback.lock().unwrap().source_pair;
-        self.playable_path_for_pair(file, cancel, generation, source_pair, false)
+        let playback = self.playback.lock().unwrap().clone();
+        self.playable_path_for_output(file, cancel, generation, &playback, false)
     }
 
     /// Prepare a representation for a specific output source pair. Reconfiguration
     /// retains the current stream until the engine acknowledges its replacement.
-    pub(super) fn playable_path_for_pair(
+    pub(super) fn playable_path_for_output(
         self: &Arc<Self>,
         file: &AudioFile,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         generation: u64,
-        source_pair: u16,
+        playback: &audiolib_audio::PlaybackConfig,
         retain_current: bool,
     ) -> Result<PathBuf, String> {
         if !self.remote_read_only() {
@@ -2484,6 +2676,7 @@ impl Controller {
         let settings = self.config.lock().unwrap().data_source.clone();
         let secrets = self.secrets();
         let client = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
             .map_err(|error| error.localized(chinese))?;
         let library_dir = RemoteCache::new(&self.data_root()).library_dir(&state.library_id);
         let (pcm_refused, flac_refused) = {
@@ -2495,14 +2688,45 @@ impl Controller {
                 .unwrap_or_default();
             (refused.0, refused.1 || remote.flac_unavailable)
         };
+        let transcode = settings.audition_transcode();
+        let preserve_channels = transcode && file.channels > 1 && playback.source_pair == 0 && {
+            let current = self.audio.status();
+            let confirmed = current.output_channels > 0
+                && current.active_backend == Some(playback.backend)
+                && playback
+                    .device_id
+                    .as_ref()
+                    .is_none_or(|id| Some(id) == current.active_device_id.as_ref())
+                && current.active_rate_policy == Some(playback.rate_policy)
+                && !retain_current;
+            let outputs = if confirmed {
+                current.output_channels
+            } else {
+                playback.monitor_output_channels()
+            };
+            // Keep the source layout until an unknown device negotiates its actual stream.
+            outputs > 2 || outputs == 0
+        };
         let options = RouteOptions {
-            source_pair,
+            source_pair: playback.source_pair,
+            preserve_channels,
             // The active profile's "transcode auditions" choice; off = always /stream.
-            transcode: settings.audition_transcode(),
+            transcode,
             pcm_unsupported: pcm_refused,
             flac_unavailable: flac_refused,
         };
         let mut route = choose_route(file, bandwidth().estimate_bps(), options);
+        // A sub-frame selection in a decimated representation must use the
+        // original; never widen its original-material interval to make it play.
+        let route_rate = match route {
+            AudioRoute::Stream => file.sample_rate,
+            AudioRoute::Pcm(params) | AudioRoute::Flac(params) => {
+                params.sample_rate.unwrap_or(file.sample_rate)
+            }
+        };
+        if self.slice_needs_original(file, route_rate) {
+            route = AudioRoute::Stream;
+        }
         let playback_path = |route: &AudioRoute| {
             library_dir.join("stream").join(format!(
                 "{}-{}-{}.wav",
@@ -2511,9 +2735,10 @@ impl Controller {
                 STREAM_REGISTRATION_ID.fetch_add(1, Ordering::Relaxed),
             ))
         };
+        let selection_version = self.slice_original_etag(file);
         let memory_key = |route: &AudioRoute, source: &str| {
             format!(
-                "{}/{}/{}/{}/{}/{}",
+                "{}/{}/{}/{}/{}/{}/{}",
                 state.library_id,
                 file.id,
                 file.file_size,
@@ -2522,6 +2747,7 @@ impl Controller {
                 // Incremental annotation/play writes retain this snapshot filename;
                 // a rescan sync opens a new one even for a same-size replacement WAV.
                 state.database_file,
+                selection_version.as_deref().unwrap_or("unbound"),
             )
         };
         {
@@ -2554,14 +2780,6 @@ impl Controller {
             .unwrap_or_else(|| without_status(&state.roots));
         let root = root_for_path(&file.file_path, &roots);
         let webdav = configured_webdav_source(file, &state.roots, &settings, &secrets);
-        let waking = root.is_some_and(|root| root.state() == RootState::Waking);
-        if waking {
-            self.status(if chinese {
-                format!("正在唤醒音效库磁盘…（{}）", file.filename)
-            } else {
-                format!("Waking the library disk… ({})", file.filename)
-            });
-        }
         // The server route with its fallbacks: 415 on `codec=pcm` → `codec=flac`; FLAC
         // refused (415, or 503 TRANSCODER_UNAVAILABLE) → the original `/stream`; a preview
         // endpoint the server lacks (404/400 from an older server) → `/stream`. A 503 BUSY
@@ -2660,6 +2878,9 @@ impl Controller {
                     Err(fallback) => match open_primary(&mut route) {
                         Ok(stream) => stream,
                         Err(RemoteError::Cancelled) => return Err(cancelled()),
+                        Err(error @ RemoteError::LibraryChanged(_)) => {
+                            return Err(stream_error_text(&error, root, chinese));
+                        }
                         Err(error) => {
                             if matches!(error, RemoteError::RootOffline { .. }) {
                                 self.wake_revision_poller();
@@ -2672,6 +2893,9 @@ impl Controller {
             webdav => match (open_primary(&mut route), webdav) {
                 (Ok(stream), _) => stream,
                 (Err(RemoteError::Cancelled), _) => return Err(cancelled()),
+                (Err(error @ RemoteError::LibraryChanged(_)), _) => {
+                    return Err(stream_error_text(&error, root, chinese));
+                }
                 // The whole root is offline and there is no WebDAV URL: the server's
                 // message at once (no retry loop); refresh the root status shown in the
                 // header and notice.
@@ -2711,16 +2935,34 @@ impl Controller {
                 .insert(target.clone(), file.filename.clone());
         }
         let reader_source = stream.clone();
-        audiolib_audio::register_buffered_stream_source(
-            target.clone(),
-            Arc::new(move || {
-                let reader = reader_source.reader()?;
-                let len = reader.len();
-                let source: Box<dyn audiolib_audio::ByteSource> = Box::new(reader);
-                Ok((source, len))
-            }),
-            Arc::new(StreamBuffer(stream.clone())),
-        );
+        let opener: audiolib_audio::SourceOpener = Arc::new(move || {
+            let reader = reader_source.reader()?;
+            let len = reader.len();
+            let source: Box<dyn audiolib_audio::ByteSource> = Box::new(reader);
+            Ok((source, len))
+        });
+        let buffer: Arc<dyn audiolib_audio::SourceBuffer> = Arc::new(StreamBuffer(stream.clone()));
+        if route == AudioRoute::Stream && file.attributes["container"] == "MP3" {
+            let layout = file.attributes["source_audio_layout"].clone();
+            let metadata = audiolib_core::AudioMetadata {
+                sample_rate: file.sample_rate,
+                channels: file.channels,
+                bit_depth: 0,
+                frames: layout["frames"].as_u64().unwrap_or_default(),
+                duration: file.duration,
+                encoding: "MP3".into(),
+                bext_description: String::new(),
+                attributes: serde_json::json!({"container":"MP3","source_audio_layout":layout}),
+            };
+            audiolib_audio::register_buffered_stream_source_with_metadata(
+                target.clone(),
+                opener,
+                buffer,
+                metadata,
+            );
+        } else {
+            audiolib_audio::register_buffered_stream_source(target.clone(), opener, buffer);
+        }
         tracing::debug!(id = file.id, route = %route.tag(), bandwidth = ?bandwidth().estimate_bps(), "audition stream ready");
         *self.remote_stream.lock().unwrap() = Some(RemotePlayback {
             path: target.clone(),
@@ -2731,21 +2973,153 @@ impl Controller {
         Ok(target)
     }
 
+    /// Clear only the status owned before this source/selection boundary. Calls
+    /// from workers post back to Slint; later waits supersede that queued clear.
+    pub(super) fn clear_remote_audition_status(&self) {
+        let epoch = self
+            .remote_audition_status_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_remote_audition_status("".into());
+            ui.set_audio_buffering_status("".into());
+        } else {
+            let current = self.remote_audition_status_epoch.clone();
+            post(self.ui.clone(), move |ui| {
+                if current.load(Ordering::Acquire) == epoch {
+                    ui.set_remote_audition_status("".into());
+                    ui.set_audio_buffering_status("".into());
+                }
+            });
+        }
+    }
+
+    /// Replace the foreground wait for this still-current selection.
+    pub(super) fn begin_remote_audition_wait(
+        self: &Arc<Self>,
+        selection: u64,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<RemoteAuditionWait, RemoteError> {
+        let wait = loop {
+            let epoch = self.remote_audition_status_epoch.load(Ordering::Acquire);
+            let library = self.library_generation.load(Ordering::Acquire);
+            let source = self.source_generation.load(Ordering::Acquire);
+            if !self.available()
+                || cancel.load(Ordering::Acquire)
+                || self.selection_generation.load(Ordering::Acquire) != selection
+            {
+                return Err(RemoteError::Cancelled);
+            }
+            if self
+                .remote_audition_status_epoch
+                .compare_exchange(
+                    epoch,
+                    epoch.wrapping_add(1),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                break RemoteAuditionWait {
+                    epoch: epoch.wrapping_add(1),
+                    selection,
+                    library,
+                    source,
+                    cancel: cancel.clone(),
+                    finished: Arc::new(AtomicBool::new(false)),
+                };
+            }
+        };
+        self.publish_remote_audition_wait(&wait, String::new());
+        Ok(wait)
+    }
+
+    /// Deliver progress only while this wait still owns the current audition.
+    pub(super) fn publish_remote_audition_wait(
+        self: &Arc<Self>,
+        wait: &RemoteAuditionWait,
+        text: String,
+    ) {
+        let controller = self.clone();
+        let wait = wait.clone();
+        post(self.ui.clone(), move |ui| {
+            if controller
+                .remote_audition_status_epoch
+                .load(Ordering::Acquire)
+                != wait.epoch
+            {
+                return;
+            }
+            if !controller.available()
+                || ui.get_closing()
+                || controller.close_retains_status.load(Ordering::Acquire)
+                || wait.cancel.load(Ordering::Acquire)
+                || wait.finished.load(Ordering::Acquire)
+                || controller.selection_generation.load(Ordering::Acquire) != wait.selection
+                || controller.library_generation.load(Ordering::Acquire) != wait.library
+                || controller.source_generation.load(Ordering::Acquire) != wait.source
+            {
+                ui.set_remote_audition_status("".into());
+                return;
+            }
+            ui.set_remote_audition_status(text.into());
+        });
+    }
+
+    /// Retire this wait without clearing feedback belonging to a later audition.
+    pub(super) fn finish_remote_audition_wait(&self, wait: &RemoteAuditionWait) {
+        wait.finished.store(true, Ordering::Release);
+        let epoch = wait.epoch;
+        let current = self.remote_audition_status_epoch.clone();
+        post(self.ui.clone(), move |ui| {
+            if current.load(Ordering::Acquire) == epoch {
+                ui.set_remote_audition_status("".into());
+            }
+        });
+    }
+
     /// Start (or reuse) an in-memory stream and wait for its first response.
     fn open_stream(
         self: &Arc<Self>,
         key: &str,
         file: &AudioFile,
         source: StreamSource,
-        cancel: &AtomicBool,
+        cancel: &Arc<AtomicBool>,
         generation: u64,
     ) -> Result<MemoryStream, RemoteError> {
-        let stream = MemoryStream::start(MemoryCache::global(), key, source)?;
+        let status = self.begin_remote_audition_wait(generation, cancel)?;
+        let stream = match MemoryStream::start(MemoryCache::global(), key, source) {
+            Ok(stream) => stream,
+            Err(error) => {
+                self.finish_remote_audition_wait(&status);
+                return Err(error);
+            }
+        };
         // A NAS disk may need 20-30 s to spin up before the first byte: wait up to the
         // source's first-byte timeout, show a "waking the library disk…" status after
         // 1.5 s, and give up at once when a newer selection or Stop sets `cancel`.
         let chinese = self.chinese.load(Ordering::Acquire);
-        let mut shown: Option<u64> = None;
+        let waking = self
+            .remote
+            .lock()
+            .unwrap()
+            .live_roots
+            .as_deref()
+            .is_some_and(|roots| {
+                root_for_path(&file.file_path, roots)
+                    .is_some_and(|root| root.state() == RootState::Waking)
+            });
+        let mut shown = waking.then(|| {
+            self.publish_remote_audition_wait(
+                &status,
+                if chinese {
+                    format!("正在唤醒音效库磁盘…（{}）", file.filename)
+                } else {
+                    format!("Waking the library disk… ({})", file.filename)
+                },
+            );
+            0
+        });
         let waited = stream.wait_ready_with(
             cancel,
             stream.first_byte_timeout() + STREAM_READY_MARGIN,
@@ -2757,30 +3131,15 @@ impl Controller {
                 }
                 if let Some(text) = waking_hint(&file.filename, waited, chinese) {
                     shown = Some(waited.as_secs());
-                    self.status(text);
+                    self.publish_remote_audition_wait(&status, text);
                 }
             },
         );
+        self.finish_remote_audition_wait(&status);
         match waited {
-            Ok(_) => {
-                if shown.is_some() {
-                    self.status(if chinese {
-                        format!("音效库磁盘已唤醒：{}", file.filename)
-                    } else {
-                        format!("Library disk awake: {}", file.filename)
-                    });
-                }
-                Ok(stream)
-            }
+            Ok(_) => Ok(stream),
             Err(error) => {
                 stream.cancel();
-                if matches!(error, RemoteError::Cancelled) && shown.is_some() {
-                    self.status(if chinese {
-                        format!("已取消读取：{}", file.filename)
-                    } else {
-                        format!("Cancelled: {}", file.filename)
-                    });
-                }
                 Err(error)
             }
         }
@@ -2790,6 +3149,7 @@ impl Controller {
     /// decoder reads blocked on missing network data (the stream itself continues), so
     /// the audio engine handles Stop at once instead of after the read stall timeout.
     pub(super) fn interrupt_remote_audio(&self) {
+        self.clear_remote_audition_status();
         if !self.remote_read_only() {
             return;
         }
@@ -2825,6 +3185,7 @@ impl Controller {
         let settings = self.config.lock().unwrap().data_source.clone();
         let secrets = self.secrets();
         let client = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
             .map_err(|error| error.localized(chinese))?;
         Ok(RemoteDragSource {
             state,
@@ -2844,6 +3205,49 @@ impl Controller {
             && !self.shutdown.load(Ordering::Acquire)
             && self.source_generation.load(Ordering::Acquire) == source_generation
             && self.library_generation.load(Ordering::Acquire) == library_generation
+    }
+
+    /// Download original files using the destination captured at drag dispatch.
+    pub(super) fn prepare_remote_slice(
+        &self,
+        source: &RemoteDragSource,
+        file: &AudioFile,
+        destination: &Path,
+        expected: Option<&audiolib_remote::OriginalVersion>,
+        progress: &mut dyn FnMut(DownloadProgress),
+        cancel: &AtomicBool,
+    ) -> Result<audiolib_remote::OwnedOriginal, String> {
+        let item = DownloadItem {
+            file: file.clone(),
+            source: source.client.download_source(file.id),
+        };
+        let cache =
+            DownloadCache::new(source.cache_directory.clone(), DEFAULT_DOWNLOAD_CACHE_BYTES);
+        let result = match expected {
+            Some(expected) => cache.prepare_owned_original_version(
+                &source.state.library_id,
+                &item,
+                Some(MemoryCache::global()),
+                (destination, expected),
+                progress,
+                cancel,
+            ),
+            None => cache.prepare_owned_original(
+                &source.state.library_id,
+                &item,
+                Some(MemoryCache::global()),
+                destination,
+                progress,
+                cancel,
+            ),
+        };
+        result.map_err(|error| {
+            stream_error_text(
+                &error,
+                root_for_path(&file.file_path, &source.state.roots),
+                self.chinese.load(Ordering::Acquire),
+            )
+        })
     }
 
     /// Download original files using the destination captured at drag dispatch.
@@ -2884,6 +3288,7 @@ impl Controller {
 
     /// Cancel and unregister the server-mode playback stream (mode switch, shutdown).
     pub(super) fn stop_remote_stream(&self) {
+        self.clear_remote_audition_status();
         if let Some(playback) = self.remote_retained_stream.lock().unwrap().take() {
             playback.stream.cancel();
             audiolib_audio::unregister_stream_source(&playback.path);
@@ -2900,31 +3305,32 @@ impl Controller {
     /// the server cannot answer is it computed from the audition stream.
     pub(super) fn remote_waveform(
         &self,
-        file_id: i64,
-        sample_rate: u32,
+        file: &AudioFile,
         request: WaveformRequest,
         cancel: &AtomicBool,
-        publish: impl FnMut(&WaveformData, f64),
+        version: &audiolib_remote::OriginalVersion,
+        progress: impl FnMut(&WaveformData, f64),
     ) -> Result<WaveformData, String> {
         let mut deferred_audio = false;
         crate::progressive_waveform::load(
             request,
-            sample_rate,
+            file.sample_rate,
+            8192.min(32768 / usize::from(file.channels.max(1))),
             cancel,
             |part, buckets| {
-                self.remote_waveform_segment(
-                    file_id,
-                    sample_rate,
-                    part,
-                    buckets,
+                self.remote_waveform_versioned_segment(
+                    (file.id, file.sample_rate),
+                    (part, buckets),
                     cancel,
                     &mut deferred_audio,
+                    version,
                 )
             },
-            publish,
+            progress,
         )
     }
 
+    #[cfg(test)]
     fn remote_waveform_segment(
         &self,
         file_id: i64,
@@ -2997,6 +3403,7 @@ impl Controller {
         let settings = self.config.lock().unwrap().data_source.clone();
         let secrets = self.secrets();
         let fetched = RemoteClient::new(&settings.server_url, &secrets.token)
+            .and_then(|client| client.with_library_id(&state.library_id))
             .and_then(|client| client.waveform(file_id, &query, known_etag.as_deref(), cancel));
         let data = match fetched {
             Ok(WaveformReply::NotModified) => stored,
@@ -3120,23 +3527,6 @@ impl Controller {
         audiolib_audio::waveform_with_cancel(&path, request, cancel)
             .map_err(|error| error.to_string())
     }
-
-    /// Show (or clear) the "buffering" hint while network audition waits for data.
-    pub(super) fn buffering_hint(&self, on: bool) {
-        let chinese = self.chinese.load(Ordering::Acquire);
-        let text = cn_or(
-            chinese,
-            "正在缓冲音频…（网络较慢，数据到达后自动继续）",
-            "Buffering audio… (slow network; playback resumes by itself)",
-        );
-        post(self.ui.clone(), move |ui| {
-            if on {
-                ui.set_status(text.into());
-            } else if ui.get_status().as_str() == text {
-                ui.set_status(slint::SharedString::new());
-            }
-        });
-    }
 }
 
 /// Validate the server's source range before storing or reusing its peaks.
@@ -3203,28 +3593,21 @@ pub(super) fn waking_hint(name: &str, waited: Duration, chinese: bool) -> Option
     })
 }
 
-/// Header suffix for roots that are not plainly online (§6.4), e.g. ` · 根目录离线：SFX`.
+/// Source-label suffix for offline roots (§6.4). Transient waking status belongs to
+/// the current audition's live wait hint, not this periodically refreshed label.
 pub(super) fn root_summary(roots: &[RemoteRoot], chinese: bool) -> String {
-    let mut summary = String::new();
-    for (state, label_cn, label_en) in [
-        (RootState::Offline, "根目录离线", "root offline"),
-        (RootState::Waking, "磁盘唤醒中", "disk waking"),
-    ] {
-        let names: Vec<_> = roots
-            .iter()
-            .filter(|root| root.state() == state)
-            .map(|root| root.name.as_str())
-            .collect();
-        if names.is_empty() {
-            continue;
-        }
-        if chinese {
-            summary.push_str(&format!(" · {label_cn}：{}", names.join("、")));
-        } else {
-            summary.push_str(&format!(" · {label_en}: {}", names.join(", ")));
-        }
+    let names: Vec<_> = roots
+        .iter()
+        .filter(|root| root.state() == RootState::Offline)
+        .map(|root| root.name.as_str())
+        .collect();
+    if names.is_empty() {
+        String::new()
+    } else if chinese {
+        format!(" · 根目录离线：{}", names.join("、"))
+    } else {
+        format!(" · root offline: {}", names.join(", "))
     }
-    summary
 }
 
 /// Notice for offline roots (shown when no revision notice is pending): their records stay
@@ -3913,6 +4296,556 @@ mod tests {
     }
 
     #[test]
+    fn focus_loss_cancels_remote_audition_before_first_bytes() {
+        super::source_transition_tests::isolated_module(
+            "tests",
+            "child_focus_loss_cancels_remote_audition",
+        );
+    }
+
+    #[test]
+    #[ignore = "owned loopback regression run in an isolated process"]
+    fn child_focus_loss_cancels_remote_audition() {
+        use super::source_transition_tests::{
+            accept, configuration, indexed_sounds, request, root, run_until,
+        };
+        use std::io::Write;
+        use std::sync::mpsc;
+
+        struct GatedPlay {
+            path: PathBuf,
+            entered: Arc<AtomicBool>,
+            release: mpsc::SyncSender<()>,
+        }
+
+        impl GatedPlay {
+            fn new(path: &Path, audio: AudioHandle) -> Self {
+                let bytes = std::fs::read(path).unwrap();
+                let entered = Arc::new(AtomicBool::new(false));
+                let opened = entered.clone();
+                let (release, released) = mpsc::sync_channel(1);
+                let released = Mutex::new(released);
+                let first_ready_open = AtomicBool::new(true);
+                let opener: audiolib_audio::SourceOpener = Arc::new(move || {
+                    // Decoder preparation may open several times during Loading.
+                    // Gate Play's first reopen while still Ready, before any device
+                    // opens. Unrelated Waveform reads must not consume the gate.
+                    if std::thread::current().name() == Some("audio-control")
+                        && audio.status().state == PlaybackState::Ready
+                        && first_ready_open.swap(false, Ordering::AcqRel)
+                    {
+                        opened.store(true, Ordering::Release);
+                        released
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                    let source: Box<dyn audiolib_audio::ByteSource> =
+                        Box::new(std::io::Cursor::new(bytes.clone()));
+                    Ok((source, bytes.len() as u64))
+                });
+                audiolib_audio::register_stream_source(path, opener);
+                Self {
+                    path: path.to_owned(),
+                    entered,
+                    release,
+                }
+            }
+
+            fn release(&self) {
+                let _ = self.release.try_send(());
+            }
+        }
+
+        impl Drop for GatedPlay {
+            fn drop(&mut self) {
+                self.release();
+                audiolib_audio::unregister_stream_source(&self.path);
+            }
+        }
+
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let root = root();
+        let (provider, file) = indexed_sounds(&root);
+        let file_id = file.id;
+        let local_path = PathBuf::from(&file.file_path);
+        let body = std::fs::read(&file.file_path).unwrap();
+        let mut config = configuration(&root.join("preferences"));
+        config.paths.database = provider.database_path().into();
+        // Keep unrelated revision probes idle; the controlled request is audio only.
+        config.data_source.poll_interval_secs = 0;
+        let playback = PlaybackConfig {
+            volume: 0.0,
+            device_id: Some("owned-focus-loss-no-output".into()),
+            ..Default::default()
+        };
+        let engine = audiolib_audio::AudioEngine::new(playback.clone()).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let controller = Controller::new(&ui, provider.clone(), engine.handle(), config, playback);
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| !ui.get_searching() && !ui.get_task_restoring())
+        });
+        controller.remote_mode.store(true, Ordering::Release);
+        controller.remote.lock().unwrap().state = Some(CacheState {
+            library_id: "owned-focus-loss".into(),
+            database_file: "owned-snapshot.db".into(),
+            ..Default::default()
+        });
+        let generation = controller
+            .selection_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        let job = SelectionJob {
+            id: file.id,
+            play: true,
+            generation,
+            barrier: 0,
+            provider,
+        };
+        *controller.latest_selection.lock().unwrap() = Some(job.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        *controller.remote_audio_cancel.lock().unwrap() = cancel.clone();
+
+        // Disabled settings, a missing focus edge, navigation and a stale pending
+        // request must leave the current generation and cancellation token intact.
+        assert!(!controller.stop_on_focus_loss(Some(true), false).unwrap());
+        controller
+            .stop_playback_on_focus_loss
+            .store(true, Ordering::Release);
+        for (previous, foreground) in [(None, false), (Some(false), false), (Some(true), true)] {
+            assert!(!controller.stop_on_focus_loss(previous, foreground).unwrap());
+        }
+        controller
+            .latest_selection
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .play = false;
+        assert!(!controller.stop_on_focus_loss(Some(true), false).unwrap());
+        *controller.latest_selection.lock().unwrap() = Some(SelectionJob {
+            generation: generation - 1,
+            ..job.clone()
+        });
+        assert!(!controller.stop_on_focus_loss(Some(true), false).unwrap());
+        assert_eq!(
+            controller.selection_generation.load(Ordering::Acquire),
+            generation
+        );
+        assert!(!cancel.load(Ordering::Acquire));
+        *controller.latest_selection.lock().unwrap() = Some(job);
+
+        // The server accepts the real request, then withholds every response byte
+        // until after focus loss. No sleeps or actual foreground window are needed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        controller.config.lock().unwrap().data_source.server_url =
+            format!("http://{}", listener.local_addr().unwrap());
+        let (accepted, request_received) = mpsc::channel();
+        let (release, send_response) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let mut socket = accept(&listener);
+            let head = request(&mut socket);
+            assert!(head.starts_with("GET /api/v1/audio/"), "{head}");
+            assert!(head.lines().next().unwrap().contains("/stream "), "{head}");
+            accepted.send(()).unwrap();
+            send_response.recv_timeout(Duration::from_secs(5)).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"owned-focus\"\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            // Cancellation may already have closed the client's connection.
+            let _ = socket.write_all(response.as_bytes());
+            let _ = socket.write_all(&body);
+        });
+        let before = controller.audio.status();
+        assert_eq!(before.state, PlaybackState::Empty);
+        let worker = {
+            let (controller, cancel) = (controller.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                controller.load_selection_audio(SelectionAudioJob {
+                    file,
+                    play: true,
+                    remote: true,
+                    generation,
+                    cancel,
+                });
+            })
+        };
+        request_received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(controller.audio.status().state, PlaybackState::Empty);
+        assert!(controller.stop_on_focus_loss(Some(true), false).unwrap());
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(controller.latest_selection.lock().unwrap().is_none());
+        assert!(controller.selection_job.lock().unwrap().is_none());
+        assert!(controller.selection_audio_job.lock().unwrap().is_none());
+        release.send(()).unwrap();
+        server.join().unwrap();
+        worker.join().unwrap();
+        let after = controller
+            .audio
+            .send_and_wait(AudioCommand::Synchronize, Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(
+            after.generation, before.generation,
+            "late response must not queue Load"
+        );
+        assert_eq!(after.play_session_id, before.play_session_id);
+        assert!(
+            after.file_path.is_none(),
+            "cancelled audition must never reach the engine"
+        );
+        assert_eq!(after.state, PlaybackState::Empty);
+        // Stop may retain completed remote bytes for reuse. A late response is
+        // harmless once the generation/cancel guard rejects its engine Load.
+        // Unregister the fixture explicitly before changing its source mode.
+        controller.stop_remote_stream();
+        assert!(controller.remote_stream.lock().unwrap().is_none());
+
+        // Drive the real selection worker through Load and Play. Gate Play's
+        // decoder reopen while the engine is still Ready, then make a newer
+        // navigation cancel the old selection observer. That does not cancel
+        // the already admitted Play, so its actual ACK must remain tracked.
+        controller.remote_mode.store(false, Ordering::Release);
+        let other_id = controller
+            .provider()
+            .search(&SearchRequest {
+                query: "wind".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .results[0]
+            .id;
+        for lose_focus in [false, true] {
+            let gate = GatedPlay::new(&local_path, controller.audio.clone());
+            controller.select_id(file_id, true);
+            let observed = gate.entered.clone();
+            run_until(&ui, move || observed.load(Ordering::Acquire));
+            let ready = controller.audio.status();
+            assert_eq!(ready.state, PlaybackState::Ready);
+            assert!(controller.latest_selection.lock().unwrap().is_none());
+            let consumed = controller.selection_generation.load(Ordering::Acquire);
+            controller.resume_source_selection(true);
+            assert!(controller.latest_selection.lock().unwrap().is_none());
+            assert_eq!(
+                controller.selection_generation.load(Ordering::Acquire),
+                consumed
+            );
+            controller.select_id(other_id, false);
+            let generation = controller.selection_generation.load(Ordering::Acquire);
+            assert!(generation > consumed);
+            assert!(controller.prune_pending_selection_plays());
+            assert_eq!(controller.audio.status().state, PlaybackState::Ready);
+            if lose_focus {
+                assert!(controller.stop_on_focus_loss(Some(true), false).unwrap());
+                assert!(
+                    controller
+                        .pending_selection_plays
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(controller.selection_generation.load(Ordering::Acquire) > generation);
+            } else {
+                assert!(!controller.stop_on_focus_loss(Some(false), false).unwrap());
+                assert_eq!(
+                    controller.selection_generation.load(Ordering::Acquire),
+                    generation
+                );
+            }
+            gate.release();
+            let completed = controller
+                .audio
+                .send_and_wait(AudioCommand::Synchronize, Duration::from_secs(4))
+                .unwrap();
+            if lose_focus {
+                assert_eq!(completed.state, PlaybackState::Stopped);
+                assert!(completed.error.is_none());
+            } else {
+                // The deliberately unavailable output rejects Play, completing
+                // its observer with an error; terminal errors must be pruned too.
+                assert!(completed.error.is_some());
+            }
+            assert!(!controller.prune_pending_selection_plays());
+            assert!(
+                controller
+                    .pending_selection_plays
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(completed.generation, ready.generation);
+            assert_eq!(completed.play_session_id, 0);
+            // The non-playing newer navigation has not published on Slint yet.
+            // Cancel it before another test iteration drains queued callbacks.
+            controller
+                .enqueue_stop()
+                .unwrap()
+                .wait(Duration::from_secs(4))
+                .unwrap();
+        }
+        controller.shutdown();
+        ui.hide().unwrap();
+    }
+
+    #[test]
+    fn remote_audition_wait_survives_background_status_and_rejects_stale_callbacks() {
+        super::source_transition_tests::isolated_module(
+            "tests",
+            "child_remote_audition_wait_status",
+        );
+    }
+
+    #[test]
+    #[ignore = "owned loopback regression run in an isolated process"]
+    fn child_remote_audition_wait_status() {
+        use super::source_transition_tests::{configuration, root, run_until};
+        use audiolib_remote::{StreamSource, WAKING_HINT_AFTER};
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let root = root();
+        let config = configuration(&root.join("preferences"));
+        let provider = Arc::new(SqliteProvider::open(&config.paths.database).unwrap());
+        let playback = PlaybackConfig {
+            volume: 0.0,
+            ..Default::default()
+        };
+        let engine = audiolib_audio::AudioEngine::new(playback.clone()).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let controller = Controller::new(&ui, provider, engine.handle(), config, playback);
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| !ui.get_searching() && !ui.get_task_restoring())
+        });
+        controller.remote_mode.store(true, Ordering::Release);
+        controller.remote.lock().unwrap().live_roots = Some(vec![RemoteRoot {
+            name: "Owned sleeping disk".into(),
+            server_path: "/sounds".into(),
+            online: Some(true),
+            status: Some("waking".into()),
+            ..Default::default()
+        }]);
+        let file = AudioFile::from(audiolib_core::AudioFileData {
+            id: 42,
+            filename: "owned waiting sound.wav".into(),
+            file_path: "/sounds/owned waiting sound.wav".into(),
+            ..Default::default()
+        });
+        let url = serve_stream_after(
+            vec![1; 4096],
+            Arc::new(Mutex::new(Vec::new())),
+            Duration::from_millis(2300),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        *controller.remote_audio_cancel.lock().unwrap() = cancel.clone();
+        let generation = controller.selection_generation.load(Ordering::Acquire);
+        let done = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (c, file, cancel, done) = (
+                controller.clone(),
+                file.clone(),
+                cancel.clone(),
+                done.clone(),
+            );
+            std::thread::spawn(move || {
+                let result = c.open_stream(
+                    "owned-wake-success",
+                    &file,
+                    StreamSource::new(url, SourceAuth::None),
+                    &cancel,
+                    generation,
+                );
+                done.store(true, Ordering::Release);
+                result
+            })
+        };
+        let started = Instant::now();
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade().is_some_and(|ui| {
+                ui.get_remote_audition_status()
+                    .contains("owned waiting sound.wav")
+            })
+        });
+        assert!(
+            started.elapsed() < WAKING_HINT_AFTER,
+            "A known waking root is shown immediately"
+        );
+        controller.publish_data_source(&ui);
+        assert!(!ui.get_data_source_label().contains("disk waking"));
+        assert!(
+            ui.get_remote_audition_status()
+                .contains("owned waiting sound.wav"),
+            "The live audition hint remains while the cached root warning is hidden"
+        );
+        ui.set_status("Ready interleaved with remote wait".into());
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade().is_some_and(|ui| {
+                ui.get_status() == "Ready interleaved with remote wait"
+                    && !ui.get_remote_audition_status().is_empty()
+            })
+        });
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            done.load(Ordering::Acquire)
+                && weak
+                    .upgrade()
+                    .is_some_and(|ui| ui.get_remote_audition_status().is_empty())
+        });
+        let stream = worker.join().unwrap().unwrap();
+        stream.cancel();
+        assert_eq!(ui.get_status(), "Ready interleaved with remote wait");
+
+        // With no advertised root state, an actual slow response produces the
+        // delayed hint; Stop cancels it and clears its independent status.
+        controller.remote.lock().unwrap().live_roots = None;
+        let url = serve_stream_after(
+            vec![2; 4096],
+            Arc::new(Mutex::new(Vec::new())),
+            Duration::from_secs(3),
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        *controller.remote_audio_cancel.lock().unwrap() = cancel.clone();
+        let worker = {
+            let (c, file, cancel) = (controller.clone(), file.clone(), cancel.clone());
+            std::thread::spawn(move || {
+                c.open_stream(
+                    "owned-wake-cancel",
+                    &file,
+                    StreamSource::new(url, SourceAuth::None),
+                    &cancel,
+                    generation,
+                )
+            })
+        };
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| !ui.get_remote_audition_status().is_empty())
+        });
+        controller.enqueue_stop().unwrap();
+        assert!(ui.get_remote_audition_status().is_empty());
+        assert!(matches!(
+            worker.join().unwrap(),
+            Err(RemoteError::Cancelled)
+        ));
+
+        // Old queued updates, old completion, and a late old worker's begin
+        // cannot claim or clear the new selected record's status owner.
+        let old_generation = controller.selection_generation.load(Ordering::Acquire);
+        let old = controller
+            .begin_remote_audition_wait(old_generation, &Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        controller.publish_remote_audition_wait(&old, "stale wait".into());
+        let generation = controller
+            .selection_generation
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        controller.clear_remote_audition_status();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let current = controller
+            .begin_remote_audition_wait(generation, &cancel)
+            .unwrap();
+        controller.publish_remote_audition_wait(&current, "new selected record waiting".into());
+        controller.publish_remote_audition_wait(&old, "late old update".into());
+        controller.finish_remote_audition_wait(&old);
+        assert!(matches!(
+            controller
+                .begin_remote_audition_wait(old_generation, &Arc::new(AtomicBool::new(false))),
+            Err(RemoteError::Cancelled)
+        ));
+        assert_eq!(
+            controller
+                .remote_audition_status_epoch
+                .load(Ordering::Acquire),
+            current.epoch
+        );
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| ui.get_remote_audition_status() == "new selected record waiting")
+        });
+        cancel.store(true, Ordering::Release);
+        controller.publish_remote_audition_wait(&current, "cancelled update".into());
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| ui.get_remote_audition_status().is_empty())
+        });
+        let epoch = controller
+            .remote_audition_status_epoch
+            .load(Ordering::Acquire);
+        assert!(matches!(
+            controller.begin_remote_audition_wait(generation, &cancel),
+            Err(RemoteError::Cancelled)
+        ));
+        assert_eq!(
+            controller
+                .remote_audition_status_epoch
+                .load(Ordering::Acquire),
+            epoch
+        );
+        // Even a transport that fails before headers must release its own wait.
+        assert!(
+            controller
+                .open_stream(
+                    "owned-wake-invalid-source",
+                    &file,
+                    StreamSource::new("not a valid stream URL", SourceAuth::None),
+                    &Arc::new(AtomicBool::new(false)),
+                    generation,
+                )
+                .is_err()
+        );
+        let weak = ui.as_weak();
+        run_until(&ui, move || {
+            weak.upgrade()
+                .is_some_and(|ui| ui.get_remote_audition_status().is_empty())
+        });
+
+        // A cached Waking root must not leave a second hint after the live
+        // audition wait has finished, including after a language change.
+        controller.config.lock().unwrap().data_source.server_url =
+            "https://long-owned-library-address.example.test:8790".into();
+        controller.remote.lock().unwrap().live_roots = Some(vec![RemoteRoot {
+            name: "Owned sleeping disk".into(),
+            server_path: "/sounds".into(),
+            online: Some(true),
+            status: Some("waking".into()),
+            ..Default::default()
+        }]);
+        controller.publish_data_source(&ui);
+        assert!(!ui.get_data_source_label().contains("disk waking"));
+        assert!(
+            ui.get_data_source_label()
+                .contains("long-owned-library-address.example.test")
+        );
+        controller.chinese.store(true, Ordering::Release);
+        controller.publish_data_source(&ui);
+        assert!(!ui.get_data_source_label().contains("磁盘唤醒中"));
+        assert!(ui.get_remote_audition_status().is_empty());
+        assert_eq!(
+            controller
+                .remote
+                .lock()
+                .unwrap()
+                .live_roots
+                .as_ref()
+                .unwrap()[0]
+                .state(),
+            RootState::Waking,
+            "Hiding a footer warning must not change the server's root state"
+        );
+        controller.shutdown();
+        ui.hide().unwrap();
+    }
+
+    #[test]
     fn waking_hint_appears_after_the_threshold_with_seconds() {
         assert_eq!(
             super::waking_hint("雷声.wav", Duration::from_millis(1000), true),
@@ -3981,11 +4914,10 @@ mod tests {
                 ..Default::default()
             },
         ];
-        assert_eq!(
-            super::root_summary(&roots, true),
-            " · 根目录离线：SFX · 磁盘唤醒中：Foley"
-        );
-        assert_eq!(super::root_summary(&roots[2..], false), "");
+        assert_eq!(super::root_summary(&roots, true), " · 根目录离线：SFX");
+        assert_eq!(super::root_summary(&roots, false), " · root offline: SFX");
+        assert!(super::root_summary(&roots[1..], false).is_empty());
+        assert!(super::root_summary(&roots[1..], true).is_empty());
         let notice = super::root_notice(&roots, true).unwrap();
         assert!(
             notice.contains("「SFX」（Root directory not found") && notice.contains("不标为缺失"),
@@ -4119,10 +5051,10 @@ mod tests {
 
     #[test]
     fn webdav_fallback_needs_a_user_configured_address() {
-        let file = AudioFile {
+        let file = AudioFile::from(audiolib_core::AudioFileData {
             file_path: "/srv/sfx/a b.wav".into(),
             ..Default::default()
-        };
+        });
         let roots = vec![RemoteRoot {
             name: "sfx".into(),
             server_path: "/srv/sfx".into(),
@@ -4269,6 +5201,268 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_cached_snapshot_refreshes_capabilities_without_a_user_sync() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller::remote_mode::tests::child_cached_snapshot_refreshes_capabilities",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "Cached snapshot capability refresh failed: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    #[test]
+    #[ignore = "isolated cached snapshot capability refresh"]
+    fn child_cached_snapshot_refreshes_capabilities() {
+        use std::io::{Read, Write};
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let saw_catalog = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server_catalog = saw_catalog.clone();
+        let capabilities = serde_json::to_vec(&serde_json::json!({
+            "compatibility": audiolib_core::compatibility::compatibility_manifest(),
+            "can_manage": true,
+            "client_upgrade": {
+                "level": "recommended",
+                "min_client_version": env!("CARGO_PKG_VERSION"),
+                "missing_features": ["search_path"],
+                "served_snapshot_format": audiolib_core::compatibility::PLAN_B_FORMAT
+            }
+        }))
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            while !server_stop.load(Ordering::Acquire) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                socket.set_nonblocking(false).unwrap();
+                let capabilities = capabilities.clone();
+                let saw_catalog = server_catalog.clone();
+                std::thread::spawn(move || {
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(2)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        if socket.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        request.push(byte[0]);
+                        if request.len() > 64 * 1024 {
+                            return;
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&request);
+                    let line = request.lines().next().unwrap_or("");
+                    let (status, content_type, body) = if line
+                        .starts_with("GET /api/v1/capabilities ")
+                    {
+                        let marked = request.lines().any(|header| {
+                            header
+                                .to_ascii_lowercase()
+                                .starts_with("x-audiolib-client-compatibility:")
+                        });
+                        if marked {
+                            saw_catalog.store(true, Ordering::Release);
+                        }
+                        (200, "application/json", capabilities)
+                    } else if line.starts_with("GET /api/v1/health ") {
+                        (
+                            200,
+                            "application/json",
+                            br#"{"status":"ok","version":"0.9.1"}"#.to_vec(),
+                        )
+                    } else {
+                        (
+                            500,
+                            "application/json",
+                            br#"{"error_code":"UNAVAILABLE","message":"library is not part of this test"}"#
+                                .to_vec(),
+                        )
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} Test\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes());
+                    let _ = socket.write_all(&body);
+                });
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!(
+            "audiolib-desktop-capabilities-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let snapshot = root.join("snapshot.db");
+        drop(SqliteProvider::open(&snapshot).unwrap());
+        let provider = Arc::new(SqliteProvider::open_read_only(&snapshot).unwrap());
+        let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
+        config.data_source.mode = DataSourceMode::Server;
+        config.data_source.server_url = url.clone();
+        config.data_source.poll_interval_secs = 0;
+        config.data_source.auto_sync = false;
+        let state = audiolib_remote::CacheState {
+            library_id: "startup-cache".into(),
+            server_url: url.clone(),
+            schema_version: 9,
+            ..Default::default()
+        };
+        let playback = PlaybackConfig {
+            volume: 0.0,
+            ..Default::default()
+        };
+        let engine = audiolib_audio::AudioEngine::new(playback.clone()).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let controller = Controller::new_with_source(
+            &ui,
+            provider.clone(),
+            engine.handle(),
+            config,
+            playback,
+            Some(RemoteStartup {
+                provider: provider.clone(),
+                state: Some(state.clone()),
+            }),
+        );
+        let mut swap_config = AppConfig::load_in(root.join("preferences")).unwrap();
+        swap_config.data_source.mode = DataSourceMode::Server;
+        swap_config.data_source.server_url = url.clone();
+        swap_config.data_source.poll_interval_secs = 0;
+        swap_config.data_source.auto_sync = false;
+        let swap_ui = AppWindow::new().unwrap();
+        let swapped = Controller::new(
+            &swap_ui,
+            provider,
+            engine.handle(),
+            swap_config,
+            PlaybackConfig {
+                volume: 0.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            swapped
+                .remote
+                .lock()
+                .unwrap()
+                .manage
+                .capabilities_for(&url)
+                .is_none()
+        );
+        let startup = controller.clone();
+        let swap_wait = swapped.clone();
+        let server_url = url.clone();
+        let startup_ui = ui.as_weak();
+        let startup_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+        let swap_started = std::rc::Rc::new(std::cell::Cell::new(false));
+        let finished = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saw_startup = startup_seen.clone();
+        let started_swap = swap_started.clone();
+        let done = finished.clone();
+        let timer = slint::Timer::default();
+        let started = Instant::now();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                assert!(
+                    started.elapsed() < Duration::from_secs(20),
+                    "capabilities were not read after opening the cached snapshot"
+                );
+                if !saw_startup.get() {
+                    let stored = startup
+                        .remote
+                        .lock()
+                        .unwrap()
+                        .manage
+                        .capabilities_for(&server_url)
+                        .is_some();
+                    if !stored {
+                        return;
+                    }
+                    assert!(
+                        saw_catalog.load(Ordering::Acquire),
+                        "GET /capabilities must carry the client compatibility catalog"
+                    );
+                    assert!(
+                        startup_ui
+                            .upgrade()
+                            .is_some_and(|window| !window.get_update_visible()),
+                        "a client at min_client_version must not open the update dialog"
+                    );
+                    assert!(
+                        startup.remote_artwork_context().is_some(),
+                        "artwork can use the refreshed capabilities without another sync"
+                    );
+                    saw_startup.set(true);
+                }
+                if !started_swap.get() {
+                    // A provider swap bumps the library generation and discards a
+                    // capabilities read started before that snapshot was current.
+                    started_swap.set(true);
+                    swap_wait.run_library_operation(LibraryOperation::DataSource(
+                        DataSourceSwitch::Server {
+                            database: snapshot.clone(),
+                            state: Some(Box::new(state.clone())),
+                        },
+                    ));
+                    return;
+                }
+                let stored = swap_wait
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .manage
+                    .capabilities_for(&server_url)
+                    .is_some();
+                if stored && !done.replace(true) {
+                    assert!(swap_wait.remote_artwork_context().is_some());
+                    slint::quit_event_loop().unwrap();
+                }
+            },
+        );
+        ui.show().unwrap();
+        swap_ui.show().unwrap();
+        slint::run_event_loop().unwrap();
+        timer.stop();
+        assert!(startup_seen.get());
+        assert!(finished.get());
+        controller.shutdown();
+        swapped.shutdown();
+        ui.hide().unwrap();
+        swap_ui.hide().unwrap();
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(url.trim_start_matches("http://"));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn server_mode_writes_annotations_to_the_server_and_switches_back_to_local() {
         // Slint test backends are process-global; run the flow in an isolated child.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4336,6 +5530,7 @@ mod tests {
         let provider = Arc::new(SqliteProvider::open_read_only(&snapshot).unwrap());
         let file = provider.search(&SearchRequest::default()).unwrap().results[0].clone();
         let mut config = AppConfig::load_in(preferences.clone()).unwrap();
+        config.language = "en".into();
         config.data_source.mode = DataSourceMode::Server;
         config.data_source.server_url = "http://127.0.0.1:9".into();
         let local_database = config.paths.database.clone();
@@ -4388,7 +5583,11 @@ mod tests {
         for action in [2, 4, 5, 6, 7, 10, 11] {
             controller.library_action(action);
         }
-        ui.invoke_folder_action_requested(root.join("sounds").display().to_string().into(), 1);
+        ui.invoke_folder_action_requested(
+            "1".into(),
+            root.join("sounds").display().to_string().into(),
+            1,
+        );
         controller.apply_batch();
         assert!(
             !ui.get_confirmation_visible(),
@@ -4516,7 +5715,7 @@ mod tests {
         controller.remote.lock().unwrap().live_roots = None;
 
         // Without a synced snapshot the selection reports why it cannot play.
-        let cancel = AtomicBool::new(false);
+        let cancel = Arc::new(AtomicBool::new(false));
         let error = controller.playable_path(&file, &cancel, 0).unwrap_err();
         assert!(!error.is_empty());
         assert!(is_remote_cache_path(&preferences, &snapshot));
@@ -4537,8 +5736,41 @@ mod tests {
         // The player shows the record's name, not its virtual registration name.
         assert_ne!(path.file_name().unwrap().to_string_lossy(), file.filename);
         assert_eq!(controller.playback_display_name(&path), file.filename);
+        assert_eq!(controller.playback_source_path(&path), file.file_path);
+        assert_eq!(
+            controller.playback_source_path(Path::new("C:/Local/Unmapped.wav")),
+            "C:/Local/Unmapped.wav"
+        );
         assert!(audiolib_audio::is_stream_source(&path));
         assert_eq!(audiolib_audio::probe(&path).unwrap().sample_rate, 48000);
+        // Exercise the actual engine Load boundary, not just the HTTP reader: the
+        // virtual registration does not exist on disk and must still become Ready.
+        // Load/Seek/Stop require no output device and never emit sound in this test.
+        let loaded = controller
+            .audio
+            .send_and_wait(
+                audiolib_audio::AudioCommand::Load(path.clone()),
+                Duration::from_secs(4),
+            )
+            .unwrap();
+        assert_eq!(loaded.state, audiolib_audio::PlaybackState::Ready);
+        assert_eq!(loaded.file_path.as_deref(), Some(path.as_path()));
+        assert_eq!(loaded.sample_rate, file.sample_rate);
+        assert_eq!(loaded.channels, file.channels);
+        assert_eq!(loaded.duration, file.duration);
+        let seeked = controller
+            .audio
+            .send_and_wait(
+                audiolib_audio::AudioCommand::Seek(file.duration),
+                Duration::from_secs(4),
+            )
+            .unwrap();
+        assert_eq!(seeked.position, file.duration);
+        assert_eq!(seeked.state, audiolib_audio::PlaybackState::Ready);
+        controller
+            .audio
+            .send_and_wait(audiolib_audio::AudioCommand::Stop, Duration::from_secs(4))
+            .unwrap();
         let original_stream = controller
             .remote_stream
             .lock()
@@ -4747,7 +5979,7 @@ mod tests {
         let started = Instant::now();
         let generation = controller.selection_generation.load(Ordering::Acquire);
         let woken = controller
-            .playable_path(&file, &AtomicBool::new(false), generation)
+            .playable_path(&file, &Arc::new(AtomicBool::new(false)), generation)
             .unwrap();
         assert!(started.elapsed() >= wake - Duration::from_millis(200));
         // Stop removed the previous registration and the owned cache was cleared.
@@ -4760,7 +5992,7 @@ mod tests {
         assert_eq!(controller.playback_display_name(&woken), file.filename);
         let woken_stream = controller.remote_stream.lock().unwrap().clone().unwrap();
         let reused = controller
-            .playable_path(&file, &AtomicBool::new(false), generation)
+            .playable_path(&file, &Arc::new(AtomicBool::new(false)), generation)
             .unwrap();
         assert_eq!(reused, woken);
         assert!(

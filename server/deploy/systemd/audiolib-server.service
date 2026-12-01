@@ -21,6 +21,7 @@ User=audiolib
 Group=audiolib
 # Provides AUDIOLIB_SERVER_TOKEN (the variable named by token_env in config.toml).
 EnvironmentFile=/etc/audiolib/audiolib.env
+Environment=AUDIOLIB_UPDATE_DISABLE=1
 ExecStart=/opt/audiolib/audiolib-server --config /etc/audiolib/config.toml
 Restart=on-failure
 RestartSec=5

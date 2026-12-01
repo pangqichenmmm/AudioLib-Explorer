@@ -1,5 +1,13 @@
 # Rust Remote (Server) Mode — Client
 
+Search Metadata v2 candidate: snapshot schemas 3–9 are admitted only with the
+matching complete format. Completed schema 9 is validated and opened read-only;
+older schemas retain their existing owned-copy preparation rules. Local working
+libraries remain schema 8. The candidate now negotiates a native schema-9 snapshot
+or a separate WAV-only schema-8 compatibility copy; actual paired-client and migration
+acceptance is recorded separately. See the
+[candidate migration plan](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/codex/release-090-prepare/doc/Rust_Release_0.9.0.md).
+
 AudioLib Explorer can browse a library hosted by `server/audiolib-server` instead of the
 local working library. The client side is the `crates/audiolib-remote` crate (blocking
 HTTP client, snapshot sync, WebDAV mapping, audio cache, secrets) plus the desktop
@@ -14,6 +22,30 @@ the server management API. The local working library and its settings are never 
 modified or replaced while in server mode; switching back to local mode reopens it as before.
 
 ## Settings and secrets
+
+Artwork within a shared album is scoped to the selected WAV's immediate parent
+folder. The optional `album_folder_artwork` version 1 capability binds native
+schema-8 requests to the library, album namespace, album and folder; responses
+also bind `X-Album-Folder-Id`. Older servers use bounded, sorted members of that
+same folder through their supported per-audio artwork API. The client does not
+reuse a whole-album result from another subfolder, including when the selected
+folder's members fall beyond the whole album's first 64 records. Files without
+their own embedded picture may reuse another member's picture in the same
+album and immediate folder.
+
+Source schemas 3–7 still use an owned schema-8 projection; source and local
+formats remain separate, so projection does not cause repeated synchronization.
+Unsupported embedded-artwork capabilities skip automatic covers while retaining
+normal sync and playback. The active server's **Cache and export** page offers
+client-local custom images, hiding/restoring, display preferences and thumbnail
+cleanup. Manual choices are isolated by source, shared album and immediate
+folder. Older whole-album choices remain read-only inherited preferences;
+explicit folder choices take precedence. Restoring embedded artwork records a
+folder-local ignore-inherited marker without deleting the retained whole-album
+preference. These choices never write to the server snapshot or WAV files and
+do not sync to other PCs. Shared Album entities, schema 8 and original Metadata
+TEXT remain unchanged; Metadata compression is deferred. See
+[Album artwork](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Artwork.md).
 
 `settings.json` gains a `data_source` section (all fields have serde defaults, so older
 settings files load as local mode):
@@ -89,10 +121,17 @@ settings files load as local mode):
   once to `settings.json.pre-profiles`. When an older client later edits `mode`/`server_url`
   directly, those fields win on the next load (an unknown URL becomes a new profile).
   Migration is idempotent.
-- Tokens are per profile in the same DPAPI `secrets.bin` (`profiles: {id: {token}}`);
+- Tokens are per profile in the same DPAPI `secrets.bin` (`profiles: {id: {token, server_url?}}`);
   the old single token moves to the first profile, and the top-level `token` stays the
   active profile's for older clients. An older client that rewrites `secrets.bin` drops
   the map; the next start migrates its single token again.
+- New saves bind profile tokens and the mirrored legacy token (`token_server_url`)
+  to the canonical API address, preserving path-prefix case. Legacy unbound files
+  remain readable. If credentials save but settings do not, mismatched tokens are
+  quarantined before any network use, including after restart; matching profiles
+  and the raw records needed for repair remain available. An explicit replacement
+  token or a matching address repairs the binding. Saving an unresolved mismatch
+  fails rather than forwarding its token or dropping unrelated credentials.
 - The 「音效库管理」 window (see *Desktop usage*) lists 本地素材库 and every profile
   and edits exactly the selected one; editing never switches the source. Save on a
   non-active profile only stores settings (no runtime reset); on the active profile a
@@ -205,6 +244,33 @@ report shows each root's effective URL and its source (user / server / base URL)
 
 ## Sync and the snapshot cache
 
+The catalog revision is 2. A client can read the known complete schema-3–9 formats,
+but ordinary local writers still target schema 8. `/capabilities` reports the server's
+actual write format and `library_schema.current`/`source_search_rev`, separately from
+the snapshot formats it serves. `/library.schema_version`, `snapshot_format` and
+statistics describe the negotiated representation; its new `library_schema` field
+describes the actual source. Library identity and revision always belong to that source.
+Modern `/library` requests send the same complete catalog/accept/max headers as snapshot
+requests. Historical unmarked `/library` requests can see compatibility information;
+an unmarked snapshot download is still refused.
+
+`legacy_snapshot_enabled` defaults to true for the planned 0.9 transition cycle.
+A peer explicitly accepting schema 9 receives it. A valid peer accepting only schema 8
+receives a separately cached owned projection with non-WAV rows and newer normalized
+tables removed. The server preserves WAV rows, original Metadata, user annotations,
+opaque vendor mirrors and the existing main FTS text, without rebuilding that index;
+folder statistics reflect the remaining WAV rows. New source revisions require new
+latest snapshots; retained fixed representations keep their immutable identity.
+Failure never publishes a partial projection or replaces the
+client's last valid database, `cache.json` or `active.json`.
+
+Compatibility replies carry the shared recommended upgrade header and capability hint;
+native schema-9 replies do not carry a downgrade prompt. Disabling the transition returns
+409 `SNAPSHOT_FORMAT_UNSUPPORTED` and a required hint for old peers while preserving their
+offline cache and native9 access. Writes are admitted against the actual source format,
+so a derived8 reader cannot write the schema-9 source. The candidate program version is
+frozen at 0.9.0: upgrade `min` uses the actual build identity; 0.9.0 remains unpublished.
+
 Layout under `<data dir>/remote/`:
 
 | Path | Content |
@@ -215,6 +281,7 @@ Layout under `<data dir>/remote/`:
 | `.transfers/<endpoint-sha256>/payload.part` | Durable HTTP representation bytes retained for snapshot resume; zstd stays compressed |
 | `.transfers/<endpoint-sha256>/checkpoint.json` | Atomic transfer identity, encoding, lengths, durable offset and prefix SHA256; never contains credentials |
 | `.staging-locks/<library-key>.lock` | Retained OS lock shared by snapshot preparation and conservative housekeeping |
+| `snapshot-workdir.json` | Optional per-machine directory for snapshot preparation jobs |
 | `placeholder/library.db` | Empty library in the current local schema shown before the first successful sync |
 | `secrets.bin` | DPAPI-protected token and WebDAV password |
 
@@ -244,6 +311,31 @@ Audition no longer writes to disk; the `audio-cache/` directories
 of earlier versions are checked once (`remove_audition_caches`, at startup in server mode
 and on a server switch). Only their generated flat-file namespace is removed;
 unknown entries and linked paths are retained.
+
+**Optional preparation workspace.** To keep the temporary work of upgrading or
+validating a server snapshot on another volume, create a plain, existing directory
+and put a file named `snapshot-workdir.json` under `<data dir>/remote/`. For example,
+on Windows its contents can be:
+
+```json
+{"directory":"E:\\AudioLib-Snapshot-Work"}
+```
+
+This is a local machine preference: it is not synchronized with the server or
+stored alongside a shared portable executable. Without the file, preparation uses
+the cache directory as before. If the file or directory is invalid, unavailable,
+or reached through a link, preparation fails clearly rather than silently using the
+cache volume. Each job uses an owned temporary subdirectory; it is removed on normal
+completion. An interrupted process may leave a recovery job, which is not removed
+automatically.
+
+The active cache, transfer checkpoint and resumable wire payload remain on the
+original data volume. A completed snapshot is copied there, checked against the
+prepared bytes and published without replacing an existing file. Thus the original
+volume still needs free space for the final snapshot, any transfer payload and the
+normal safety margin; the workspace volume needs space for preparation and SQLite
+working data. System-managed SQLite temporary files may also require free space on
+the system volume. A failed or cancelled preparation keeps the old active cache.
 
 **Replaced libraries.** When a sync of a server URL installs library B,
 `RemoteCache::discard_replaced` checks other libraries whose `cache.json` names the
@@ -308,9 +400,11 @@ changed connection of the active one), on "Sync now" and on Refresh (F5). Steps:
    another process. A downloaded snapshot belongs only to the sync, so it needs no copy.
    That saves a second copy on disk (in `%TEMP%`) and a second pass. On a 645 MB snapshot
    validation dropped from 9.2 s to 1.4 s.
-7. Atomic rename to the final file, `cache.json`/`active.json` update, provider swap
-   through the existing library-operation machinery (metadata FIFO drained, reader and UI
-   generations invalidated, selection and drafts cleared).
+7. Publish to a unique final file (an atomic rename normally, or a verified copy
+   and atomic no-replace publication for an external workspace), then update
+   `cache.json`/`active.json` and swap the provider through the existing
+   library-operation machinery (metadata FIFO drained, reader and UI generations
+   invalidated, selection and drafts cleared).
 
 ### Interrupted downloads and resume
 
@@ -325,7 +419,7 @@ again before reuse. A transfer lease excludes another desktop/CLI writer for the
 normalized API endpoint. Profiles with different endpoints never append to one
 another's partial file; neither tokens nor WebDAV credentials enter the checkpoint.
 
-After a disconnect or 30 s with no network read progress, the client retries up to
+After a disconnect or 90 s with no network read progress, the client retries up to
 three times after 2, 5 and 10 s. It requests the same immutable snapshot using
 `snapshot_id`, `Range: bytes=<offset>-` and `If-Range`. Only a matching `206` whose
 Content-Range, ETag, encoding, identity and lengths agree can append. A full `200`
@@ -399,7 +493,7 @@ an unchanged prepared snapshot is reused without copying, downloading or rebuild
 
 Timeouts: connect 3 s, ordinary JSON responses 15 s (bodies 30 s), library statistics
 response/body 60 s, root path PATCH and root DELETE responses up to 1 h (bodies 30 s),
-snapshot response 240 s and a 30 s network-read stall limit (no one-hour total
+snapshot response 240 s and a 90 s network-read stall limit (no one-hour total
 transfer deadline), audio stream first byte 100 s (a NAS disk spinning up, see *Playback*). The stall limit excludes local prefix replay, decompression and disk work. Errors map to localized messages for unreachable server, timeout, 401
 (invalid token, or "token required" when none is configured), 404, BUSY, validation and
 server `INTERNAL` errors. Root PATCH/DELETE have no generic server 30 s request limit.
@@ -470,11 +564,29 @@ its root status cache and never touches the NAS). Each root carries `online`, `s
 online, and the older `available`/`reachable` names are accepted as `online`
 (`RemoteRoot::state()`).
 
-| State | Header | Notice / status |
+| State | Data-source label | Notice / status |
 |---|---|---|
 | all online | — | — |
-| `waking` (no answer from the disk for > 5 s) | `· disk waking: <root>` | no notice; playback of its records shows the waking hint at once |
+| `waking` (no answer from the disk for > 5 s) | no waking suffix | no notice; playback of its records shows the live audition wait hint at once |
 | `offline` | `· root offline: <root>` | offline roots with their reason; their records stay listed (not missing), cached copies still play (shown when no revision notice is pending) |
+
+The accent-colored source label appears at the native window's bottom right. It does
+not repeat the cached `waking` state: the separate foreground audition wait hint
+indicates an actual pending audio request. Offline-root warnings still precede the
+longer server/library identity so they remain readable when the label is elided;
+the tooltip retains the complete identity. Root polling and the status displayed in
+the library management dialog are unchanged.
+
+2026-11-13 beta correction: the cached root warning could appear after the actual
+audition wait and remain until a later revision poll. The footer now keeps only the
+live audition hint for waking; offline warnings and management-page root states
+remain available. Three desktop regressions passed for wait completion/cancellation,
+stale callbacks, mixed root states, both languages and Classic / Studio footer
+layout. The final desktop ASIO strict Clippy and format checks also passed after
+the accompanying AI tag-button change. Evidence: `.rust-validation/wake-hint-single-status/`.
+No server, root-polling, audio transport or library-write behavior changed; those
+unchanged paths retain their previous acceptance identity. Real NAS sleep cycles
+were not forced for this UI correction.
 
 The Data source dialog lists each root with its status (warning color when offline), and
 `remote test` lists `N roots: name status; …`. An offline root does **not** mark its
@@ -501,6 +613,15 @@ refreshes. After the first response it counts as a transient error (3 bounded re
 like `503`). A `404` means the file is missing on a reachable root: "the server cannot
 find this file in its root <name>: moved, renamed or deleted". `remote download` and
 drag-out report the same message.
+
+Snapshot-based audio details, Waveform, audition previews and original-file downloads
+send `X-AudioLib-Library-Id` from the opened cache. The server validates a supplied
+identity against the same pinned AppState used to serve the response, including HEAD,
+Range and conditional reads. A mismatch returns `409 LIBRARY_CHANGED` before opening
+the other library's file. Memory-cache reuse also compares the source library identity.
+Older clients may omit the header; an older server that ignores it must be upgraded
+to provide this atomic read protection. Discovery and snapshot synchronization remain
+unbound so they can discover and open a replacement library.
 
 ## Writes in server mode
 
@@ -588,6 +709,27 @@ local mode), the client posts `POST /audio/{id}/plays` on a short-lived worker t
 record is identified by the playback cache path it was played from. Nothing of this runs
 on the audio thread.
 ## Server management (scans, history, removals)
+
+Vendor preview has two source modes at the capability-advertised origin-relative
+`/api/vendor-import/preview` endpoint: multipart uploads, or `application/json`
+`{"root":"<configured root name>","root_relative_dir":"tables/vendor","options":{...}}`.
+The server-directory JSON mode and opened-handle isolation are integrated in the
+development candidate; current-run acceptance is recorded separately. Its JSON body is capped at
+1 MiB. It recursively discovers only regular CSV/TSV/TXT/XLS/XLSX files under the
+resolved configured root, skips discovered links, and rejects parent/absolute paths,
+unknown roots and root escapes. Relative directory link components are refused.
+Unix opens remain relative to held directory FDs with no-follow; Windows checks the
+actual opened object's path and rejects reparses while pinning the directory chain.
+Validated file handles are copied into owned staging with their original names;
+the parser never reopens a mutable external source path. Copies retain at most the
+per-file limit plus one byte for individual oversize refusal, within a 512 MiB batch
+input budget, so other valid tables can still preview. Limits are 512 tables and 100,000 directory
+entries. Empty relative directory selects the whole root. Unless supplied explicitly,
+`options.vendor_root` defaults to the configured root's real path for audio matching,
+not the selected table subdirectory. Preview creates owned parsing/recovery artifacts
+but commits no library Metadata; commit remains a separate identity-bound managed
+request with an idempotency key. Both preview modes retain bearer/manage, actual-format
+and library-identity admission before body parsing. See [API §6.11](api/README.md#vendor-import-preview).
 
 `audiolib_remote::RemoteClient` has typed calls for API §6.6–§6.10; the CLI exposes the
 read-only ones. The desktop's 服务器音效库 page (design B1/B2) uses `roots`,
@@ -703,7 +845,7 @@ any shared cache entry alive.
    is held 15 s, then closed and resumed with `Range` when needed). A reused entry fetches
    only its missing parts with `If-Range` (strong ETag); a different version replaces the
    entry when nobody reads it and fails with `Changed` otherwise (a selection restarts
-   once). The pcm ETag is opaque (`"<src>-pcm2-…"` today). Each read that waits more than
+   once). The pcm ETag is opaque (`"<src>-pcm3-…"` today). Each read that waits more than
    30 s for data fails (per-read limit in the transport; there is no total body limit).
 4. **FLAC previews** are decoded with Symphonia on the fetch thread into a synthetic
    16/24-bit WAV (header + total frames, so the engine stays WAV-only). The total comes
@@ -740,6 +882,31 @@ any shared cache entry alive.
    `Retry-After`). With a user-configured WebDAV URL for the root a failed server stream
    falls back to WebDAV (original file); while `/roots` reports the root offline WebDAV is
    tried first.
+   The bottom-right foreground wake hint (white in the dark theme) belongs to the
+   current audition, so search completion and background sync cannot replace it.
+   The adjacent accent-colored data-source label does not duplicate the server's
+   cached `waking` state. The live hint clears when the stream is ready,
+   fails or is cancelled, and on selection, task or source changes. Old queued
+   updates cannot restore a cancelled hint or clear the next audition's hint.
+   Cancelling an old stream during a selection change stops its reader quietly;
+   it is not a playback failure. Genuine current-stream errors remain visible.
+   Once playback recovers, the status bar removes its own previous error without
+   replacing newer search or Metadata feedback. Late snapshots from an older
+   source or transport cannot restore the cancelled error or consume the next
+   confirmed audition update.
+
+   2026-11-13 cancellation correction: explicit stream cancellation now uses the
+   existing typed read interruption. An absent fetch worker and real source failures
+   remain I/O errors. The status worker commits its error, audition and progress
+   publication state only after validating the queued snapshot, so superseded
+   callbacks cannot consume a later recovery or overwrite unconfirmed GUI drafts.
+   Selected Windows MSVC ASIO validation passed: strict Clippy for the remote and
+   desktop packages, four remote-stream regressions, two audio interruption
+   consumers and four desktop playback-feedback/button regressions. The unchanged
+   audio backend, AI provider/storage and library write paths retain their earlier
+   acceptance baselines; tests used owned fixtures and loopback streams. Package,
+   installed-startup and playback/IPC delivery evidence is recorded separately in
+   `.rust-validation/tag-button-polish-playback-status/`.
 9. **Waveform.** `GET /audio/{id}/waveform?buckets=<segment columns>&colors=1&start_frame=&end_frame=`
    with `Accept-Encoding: zstd` and `If-None-Match`, drawn independently of the audio:
    memory (per revision) → disk `cache/waveforms/server/<library>/<key>.json` + `.etag`
@@ -874,7 +1041,7 @@ client does.
   - Damaged shards and leftover temporary files are dropped on scan.
   - Memory: one memory cache holds the cells of recently visible rows (4096 entries).
   - Server items carry no `samples_per_pixel`, so the client stores 1.
-- **Settings page.** The 服务器音效库 page shows the 「列表缩略波形」 section only when
+- **Settings page.** The 数据库与后台 page shows the 「列表缩略波形」 section only when
   the capability is usable.
   - The `pregenerate_list_waveforms` toggle reads `GET /api/v1/settings`. It is disabled
     when `can_change` is false, and changes go through `PATCH /api/v1/settings` with the
@@ -921,8 +1088,9 @@ cache for 200 items was 108 KiB.
 
 Result rows can be dragged to Explorer, a DAW or any program that accepts dropped files.
 Dragging a checked row drags all checked rows; otherwise only the dragged row. The drag is a
-native OLE `DoDragDrop` (`audiolib_windows::drag_files`) offering `CF_HDROP` with real file
-paths and only `DROPEFFECT_COPY`, so the target always copies and never moves a file.
+native drag (`audiolib_windows::drag_files`): on Windows OLE `DoDragDrop` + `CF_HDROP`, on
+macOS AppKit `beginDraggingSession` + `NSURL`/`public.file-url`, copy-only, so the target
+always copies and never moves a file.
 There are no virtual or delayed-rendered files.
 
 - **Local mode** offers the library files themselves (missing records are skipped).
@@ -1015,15 +1183,15 @@ on server notices open the active connection page.
 
 - Left: 本地素材库 and each saved server (● = active, address, last test), Up/Down to
   move the selection, 「＋ 添加服务器」, 「删除此服务器配置…」 (inline confirmation; not for
-  the active profile). Leaving the 连接与库信息 page with unsaved edits asks 保存 / 放弃修改 /
+  the active profile). Leaving the 连接设置 page with unsaved edits asks 保存 / 放弃修改 /
   取消 first. Closing the manager or pressing Esc with unsaved server settings asks the
   same question; Save closes only after persistence succeeds, failure keeps the draft,
   and Esc while the question is shown cancels it. 「切换到此数据源」 still switches immediately.
 - Right, local: the library management content while local mode is active; in server mode
   an explanation that it needs local mode first.
-- Right, server: 「切换到此数据源」 when it is not active, and three pages: **连接与库信息**
+- Right, server: 「切换到此数据源」 when it is not active, and four pages: **连接设置**
   (name, address, token, transcode, revision checks, disabled blank 「WebDAV 设置（功能未开发）」,
-  test, 还原 / 保存; a 401 focuses the token field with a hint), **服务器音效库**
+  test, 还原 / 保存; a 401 focuses the token field with a hint), **目录与扫描**
   (roots with status, file count, missing count and last scan; management permission;
   active scan progress; latest 20 scans; for servers advertising `root_management`,
   the active source also offers **添加音效库 / Add sound root**, **修改资源路径 / Edit resource path**
@@ -1040,7 +1208,12 @@ on server notices open the active connection page.
   a server upgrade for root management. For the active server with management
   permission: 开始扫描… / 暂停 / 继续 / 取消扫描, and 移除所选记录… / 删除目录记录…,
   each confirmed inline — only library records are removed, WAV files on the server
-  stay, a rescan re-adds them with new ids) and **缓存与导出** (the cached snapshot of the profile's library; for the active server 立即同步 and the library management content working on the snapshot: history, missing files, check, backup copy, export. Local 「扫描与更新」 buttons stay on 本地设置 only; this page shows a one-line note pointing at 服务器音效库 for scans, and ends the cache options with **试听/性能** for the hold-list-waveform-batches checkbox).
+  stay, a rescan re-adds them with new ids), **数据库与后台** (snapshot compatibility,
+  database migration, vendor Metadata import, server Waveform pre-generation and playback
+  read scheduling), and **缓存与导出** (local snapshot details, sync, history, backup
+  copy and export). Each switch shows the server's effective value and can be reset
+  individually. The desktop enables changes only for the active, writable connection.
+  Older servers can omit either switch.
 
 1. *Library → 音效库管理… → 服务器设置*, then 「＋ 添加服务器」 (or select a saved server).
 2. Enter the server address (full URL such as `https://audiolib.example.com:8443` or
@@ -1106,7 +1279,7 @@ after an uncertain error such as `408`). Playback tracking is retired; there is 
 per file.
 
 `--url` (e.g. `https://audiolib.example.com:8443`) uses that address for this run only; it
-is normalised like the dialog input and never saved, and the saved token is still sent.
+uses the credentials bound to that endpoint. An unknown endpoint is contacted without a token.
 `remote status` adds `address` (`base_url`, `api_url`, `scheme`, `host`, effective
 `port`, `path_prefix`) and `tls` (verification policy, `trust_store`,
 `self_signed_accepted: false`). `remote test` adds `server_url` (normalised), `tls` (the
@@ -1124,12 +1297,17 @@ The CLI uses the same settings and secrets file as the desktop and never prints 
 `pwsh -File tools/validate-remote-resume.ps1 -BinaryDirectory <current-binary-directory>`
 builds an owned 32-WAV synthetic library, obtains its valid zstd snapshot from an owned
 loopback server, and injects truncated/silent response bodies with a second loopback
-listener. It checks automatic Range recovery after truncation and after an actual
-30-second silent-read timeout, a new CLI process reusing the saved
-prefix, preservation of an existing validated cache after an interrupted replacement,
+listener. Its intended coverage includes automatic Range recovery after truncation
+and a production silent-read timeout, a new CLI process reusing the saved prefix,
+preservation of an existing validated cache after an interrupted replacement,
 explicit `--restart` beginning at zero, and native desktop WM_CLOSE during a
-silent body followed by desktop restart/resume. Requests must retain the strong ETag
-and snapshot ID. `-ServerBinary <path>` selects a separately built current server;
+silent body followed by desktop restart/resume. The current production snapshot
+read-stall limit is **90 s** (`SNAPSHOT_READ_STALL_TIMEOUT`); the script still labels
+that case as 30 s and requires recovery within 28–60 s. Those assertions and wait
+budgets have not been updated, so this script does not currently establish passing
+acceptance of the 90-second behaviour. Update them before using it for that acceptance;
+this documentation correction does not claim a new script pass.
+Requests must retain the strong ETag and snapshot ID. `-ServerBinary <path>` selects a separately built current server;
 `-SkipDesktop` runs only CLI cases and is reported as such. All settings, snapshots,
 source WAVs and server state live in a checked owned temporary tree, and normal
 environment variables are restored. Failure preserves that fixture for diagnosis.

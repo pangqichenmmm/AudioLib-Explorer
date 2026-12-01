@@ -505,3 +505,68 @@ fn native_posix_backslashes_remain_literal_folder_and_file_characters() {
     assert_eq!(scan(false).removed, 1);
     assert!(provider.get_audio(id).unwrap().missing);
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn unrepresentable_filename_is_reported_without_overwriting_a_real_record() {
+    use audiolib_db::{ScanCancellation, ScanOptions, ScanService};
+    use std::{ffi::OsString, sync::Arc};
+    let temp = tempfile::tempdir().unwrap();
+    let sounds = temp.path().join("audio");
+    fs::create_dir(&sounds).unwrap();
+    let valid = sounds.join("tone\u{fffd}.wav");
+    wav(&valid);
+    #[cfg(windows)]
+    let invalid = {
+        use std::os::windows::ffi::OsStringExt;
+        let units = "tone"
+            .encode_utf16()
+            .chain([0xd800])
+            .chain(".wav".encode_utf16())
+            .collect::<Vec<_>>();
+        OsString::from_wide(&units)
+    };
+    #[cfg(unix)]
+    let invalid = {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(b"tone\xff.wav".to_vec())
+    };
+    let invalid = sounds.join(invalid);
+    let invalid_on_disk = match fs::write(&invalid, fs::read(&valid).unwrap()) {
+        Ok(()) => true,
+        // APFS can reject invalid UTF-8 at creation. Still test the invalid
+        // path passed directly to the provider below.
+        #[cfg(target_os = "macos")]
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => false,
+        Err(error) => panic!("could not create invalid filename fixture: {error}"),
+    };
+    let expected = if invalid_on_disk {
+        (2, 1, 0)
+    } else {
+        (1, 0, 0)
+    };
+    let db = Arc::new(SqliteProvider::open(&temp.path().join("scan.db")).unwrap());
+    let scanner = ScanService::new(db.clone());
+    for incremental in [false, true] {
+        let report = scanner
+            .scan(
+                &sounds,
+                &ScanOptions {
+                    incremental,
+                    ..Default::default()
+                },
+                &ScanCancellation::default(),
+                |_| {},
+            )
+            .unwrap();
+        assert_eq!((report.discovered, report.errors, report.updated), expected);
+        assert_eq!(db.stats().unwrap().audio_files, 1);
+        let original = db.find_audio_by_path(&valid).unwrap().unwrap();
+        assert!(db.find_audio_by_path(&invalid).is_err());
+        assert!(db.relink_audio(original.id, &invalid).is_err());
+        assert_eq!(
+            db.get_audio(original.id).unwrap().file_path,
+            original.file_path
+        );
+    }
+}

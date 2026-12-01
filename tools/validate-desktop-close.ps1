@@ -71,8 +71,7 @@ function Get-CanonicalSettingsPath([string]$Path) {
 }
 
 try {
-    # The playback pipe is per USERNAME, independent of AUDIOLIB_DATA_DIR. Give
-    # this invocation its own pipe without contacting another running desktop.
+    # Keep older binaries with user-only pipe names isolated during validation too.
     $env:USERNAME = 'AudioLibClose_' + [Guid]::NewGuid().ToString('N')
     foreach ($taskMessage in @('WM_CLOSE','SC_CLOSE')) {
         foreach ($taskCycle in 1..$Cycles) {

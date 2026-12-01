@@ -2,11 +2,13 @@
 //! Who may call the API: authentication modes, external-request detection, bearer tokens
 //! generated on the admin page, and the admin settings file.
 //!
-//! * `off`: no endpoint needs a token.
+//! * `off`: ordinary endpoints need no token.
 //! * `external` (default): requests that came through a reverse proxy (any forwarding
 //!   header) or from a socket peer outside the loopback / private LAN ranges need
 //!   `Authorization: Bearer <token>`; LAN-direct requests with a trusted Host need none.
 //! * `all`: every endpoint except `/health` needs a token (the old `auth = true`).
+//!
+//! AI relay always requires a valid token, independently of these LAN exemptions.
 //!
 //! Accepted tokens: the environment token (`AUDIOLIB_SERVER_TOKEN`, when set) and tokens
 //! generated on the admin page. Only the SHA-256 hash of a generated token is stored
@@ -27,7 +29,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError, RwLock},
+    sync::{
+        Arc, Mutex, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
@@ -38,6 +43,7 @@ pub const SETTINGS_FILE: &str = "admin-settings.json";
 const SETTINGS_LOCK_FILE: &str = ".admin-settings.lock";
 /// File name of the generated-token hashes beside the library.
 pub const TOKENS_FILE: &str = "tokens.json";
+const TOKENS_LOCK_FILE: &str = ".admin-tokens.lock";
 /// `last_used_at` of a token is updated (and written) at most this often.
 pub const LAST_USED_RESOLUTION_SECS: i64 = 60;
 /// Upper bound for generated tokens.
@@ -90,6 +96,38 @@ impl Drop for SettingsLease {
             let _ = file.unlock();
         }
     }
+}
+
+/// Separate from long root/settings changes; retained after unlock to avoid replacement races.
+struct TokensLease(Option<std::fs::File>);
+
+impl Drop for TokensLease {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = file.unlock();
+        }
+    }
+}
+
+fn tokens_lease(directory: Option<&Path>) -> Result<TokensLease, ApiError> {
+    let Some(directory) = directory else {
+        return Ok(TokensLease(None));
+    };
+    std::fs::create_dir_all(directory)
+        .map_err(|error| ApiError::internal(format!("Cannot open token storage: {error}")))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(directory.join(TOKENS_LOCK_FILE))
+        .map_err(|error| ApiError::internal(format!("Cannot open token lease: {error}")))?;
+    file.lock()
+        .map_err(|error| ApiError::internal(format!("Cannot acquire token lease: {error}")))?;
+    Ok(TokensLease(Some(file)))
 }
 /// Request headers that mark a request as forwarded by a proxy.
 pub const FORWARDING_HEADERS: [&str; 5] = [
@@ -521,6 +559,12 @@ pub struct AdminSettings {
     /// Pre-generate list thumbnail waveforms (doc/api/README.md §9.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pregenerate_list_waveforms: Option<bool>,
+    /// Offer a read-only schema-8 snapshot to older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_snapshot_enabled: Option<bool>,
+    /// Defer list Waveform file-stat reads during the playback prebuffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_waveform_pause_stats_on_playback: Option<bool>,
     /// List waveform generation rate in files per second, 1..=1000 (§9.5.4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_waveform_rate: Option<u32>,
@@ -568,7 +612,7 @@ pub struct TokenInfo {
     pub last_used_at: Option<i64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TokenFile {
     #[serde(default = "format_version")]
     version: u32,
@@ -576,9 +620,80 @@ struct TokenFile {
     tokens: Vec<TokenRecord>,
 }
 
+impl Default for TokenFile {
+    fn default() -> Self {
+        Self {
+            version: format_version(),
+            tokens: Vec::new(),
+        }
+    }
+}
+
 struct StoredToken {
     record: TokenRecord,
     hash: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokensFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokensFileState {
+    Missing,
+    Present(TokensFileStamp),
+}
+
+fn file_stamp_from_metadata(metadata: &std::fs::Metadata) -> TokensFileStamp {
+    TokensFileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+        #[cfg(unix)]
+        dev: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev()
+        },
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            metadata.ino()
+        },
+    }
+}
+
+fn tokens_file_state(path: &Path) -> Result<TokensFileState, ApiError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(TokensFileState::Present(file_stamp_from_metadata(
+            &metadata,
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TokensFileState::Missing),
+        Err(error) => Err(ApiError::internal(format!(
+            "Cannot stat generated token storage: {error}"
+        ))),
+    }
+}
+
+/// Exact generated-token wire format: `al_` followed by 64 ASCII hex characters.
+fn is_generated_token_format(token: &str) -> bool {
+    token
+        .strip_prefix(TOKEN_PREFIX)
+        .is_some_and(|rest| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn find_matching_token(tokens: &[StoredToken], hash: &[u8; 32]) -> Option<(String, Option<i64>)> {
+    let mut found = None;
+    for token in tokens {
+        if constant_time_eq(&token.hash, hash) && found.is_none() {
+            found = Some((token.record.id.clone(), token.record.last_used_at));
+        }
+    }
+    found
 }
 
 /// Where a setting's effective value comes from.
@@ -608,11 +723,13 @@ pub struct TlsStatus {
 }
 
 /// Values from `config.toml` that admin settings override.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct Defaults {
     auth_mode: AuthMode,
     auth_mode_source: Source,
     trust_lan_peers: bool,
+    legacy_snapshot_enabled: AtomicBool,
+    list_waveform_pause_stats_on_playback: bool,
     manage_mode: ManageMode,
     manage_mode_source: Source,
     pregenerate_list_waveforms: bool,
@@ -626,6 +743,7 @@ struct Defaults {
 struct Mutable {
     settings: AdminSettings,
     tokens: Vec<StoredToken>,
+    tokens_stamp: Option<TokensFileState>,
 }
 
 /// Shared authentication and admin settings state.
@@ -706,8 +824,19 @@ impl Security {
         let mut warnings = Vec::new();
         let settings: AdminSettings =
             load_json(&dir.join(SETTINGS_FILE), &mut warnings).unwrap_or_default();
-        let tokens: TokenFile =
-            load_json(&dir.join(TOKENS_FILE), &mut warnings).unwrap_or_default();
+        let (tokens, tokens_stamp): (TokenFile, Option<TokensFileState>) =
+            match tokens_lease(Some(&dir)) {
+                Ok(_lease) => {
+                    let path = dir.join(TOKENS_FILE);
+                    let parsed = load_json(&path, &mut warnings).unwrap_or_default();
+                    let stamp = tokens_file_state(&path).ok();
+                    (parsed, stamp)
+                }
+                Err(error) => {
+                    warnings.push(format!("Cannot load generated tokens: {error:?}"));
+                    (TokenFile::default(), None)
+                }
+            };
         let mut stored = Vec::new();
         for record in tokens.tokens {
             match parse_hash(&record.sha256) {
@@ -743,6 +872,8 @@ impl Security {
             auth_mode,
             auth_mode_source,
             trust_lan_peers: config.trust_lan_peers,
+            legacy_snapshot_enabled: AtomicBool::new(config.legacy_snapshot_enabled),
+            list_waveform_pause_stats_on_playback: config.list_waveform_pause_stats_on_playback,
             manage_mode,
             manage_mode_source,
             pregenerate_list_waveforms,
@@ -759,6 +890,7 @@ impl Security {
             env_token,
             settings,
             stored,
+            tokens_stamp,
             warnings,
         )
     }
@@ -775,6 +907,8 @@ impl Security {
             auth_mode,
             auth_mode_source: Source::Config,
             trust_lan_peers: true,
+            legacy_snapshot_enabled: AtomicBool::new(true),
+            list_waveform_pause_stats_on_playback: false,
             manage_mode: ManageMode::Lan,
             manage_mode_source: Source::Default,
             pregenerate_list_waveforms: false,
@@ -791,10 +925,12 @@ impl Security {
             env_token,
             AdminSettings::default(),
             Vec::new(),
+            None,
             Vec::new(),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         dir: Option<PathBuf>,
         defaults: Defaults,
@@ -802,6 +938,7 @@ impl Security {
         env_token: Option<BearerToken>,
         settings: AdminSettings,
         tokens: Vec<StoredToken>,
+        tokens_stamp: Option<TokensFileState>,
         warnings: Vec<String>,
     ) -> Arc<Self> {
         let tls = settings.tls.clone().or_else(|| defaults.tls.clone());
@@ -811,7 +948,11 @@ impl Security {
             defaults,
             http_port,
             env_token,
-            state: RwLock::new(Mutable { settings, tokens }),
+            state: RwLock::new(Mutable {
+                settings,
+                tokens,
+                tokens_stamp,
+            }),
             write_lock: Mutex::new(()),
             tls_tx,
             tls_status: Mutex::new(TlsStatus {
@@ -887,6 +1028,37 @@ impl Security {
     /// Effective `list_waveform_rate`.
     pub fn list_waveform_rate(&self) -> u32 {
         self.list_waveform_rate_with_source().0
+    }
+
+    /// Offer a read-only schema-8 snapshot to older clients. Returns the effective value and its settings source.
+    pub fn legacy_snapshot_enabled(&self) -> (bool, Source) {
+        match self.read().settings.legacy_snapshot_enabled {
+            Some(value) => (value, Source::Admin),
+            None => (
+                self.defaults
+                    .legacy_snapshot_enabled
+                    .load(Ordering::Acquire),
+                Source::Config,
+            ),
+        }
+    }
+
+    /// Change the process-local fallback used when there is no persisted compatibility override.
+    pub(crate) fn set_legacy_snapshot_default(&self, enabled: bool) {
+        self.defaults
+            .legacy_snapshot_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Defer list Waveform file-stat reads during the playback prebuffer. Returns the effective value and its settings source.
+    pub fn list_waveform_pause_stats_on_playback(&self) -> (bool, Source) {
+        match self.read().settings.list_waveform_pause_stats_on_playback {
+            Some(value) => (value, Source::Admin),
+            None => (
+                self.defaults.list_waveform_pause_stats_on_playback,
+                Source::Config,
+            ),
+        }
     }
 
     /// Library roots set on the admin page (replacing `config.toml`'s), if any.
@@ -1026,13 +1198,33 @@ impl Security {
         headers: &HeaderMap,
         connection: Option<&ConnectionInfo>,
     ) -> Result<(), ApiError> {
+        self.authorize_with_requirement(headers, connection, false)
+    }
+
+    /// Require a valid bearer token even when ordinary LAN reads need none. The
+    /// regular peer-based authentication limiter and generated-token handling apply.
+    pub fn authorize_required_token(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        connection: Option<&ConnectionInfo>,
+    ) -> Result<(), ApiError> {
+        self.authorize_with_requirement(headers, connection, true)
+    }
+
+    fn authorize_with_requirement(
+        self: &Arc<Self>,
+        headers: &HeaderMap,
+        connection: Option<&ConnectionInfo>,
+        force_token: bool,
+    ) -> Result<(), ApiError> {
         let mode = self.auth_mode();
         let origin = self.classify(headers, connection);
-        let required = match mode {
-            AuthMode::Off => false,
-            AuthMode::All => true,
-            AuthMode::External => origin == RequestOrigin::External,
-        };
+        let required = force_token
+            || match mode {
+                AuthMode::Off => false,
+                AuthMode::All => true,
+                AuthMode::External => origin == RequestOrigin::External,
+            };
         let presented = headers
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
@@ -1068,7 +1260,9 @@ impl Security {
             // Generated tokens carry 256 random bits, so a limited peer cannot guess one;
             // other clients behind the same proxy or NAT keep working. The configured
             // environment token may be weaker and stays limited.
-            if presented.is_some_and(|token| self.verify_generated(token)) {
+            if presented.is_some_and(|token| {
+                is_generated_token_format(token) && self.verify_generated(token)
+            }) {
                 return Ok(());
             }
             return Err(ApiError::new(
@@ -1092,9 +1286,12 @@ impl Security {
         Err(if !required {
             host_forbidden()
         } else if presented.is_none() {
+            if force_token {
+                return Err(ApiError::unauthorized());
+            }
             match mode {
                 AuthMode::External => ApiError::token_required(
-                    "A bearer token is required for access from outside the LAN",
+                    "A bearer token is required: this request is not from a trusted direct LAN peer",
                 ),
                 _ => ApiError::unauthorized(),
             }
@@ -1135,67 +1332,141 @@ impl Security {
             })
     }
 
-    /// Whether `presented` is the environment token or a generated (not revoked) token.
-    /// Every stored hash is compared in constant time.
+    /// Blocking. Whether `presented` is the environment token or a generated token.
+    /// Every stored hash is compared in constant time after current revocations load.
     pub fn verify(self: &Arc<Self>, presented: &str) -> bool {
         let env_ok = self
             .env_token
             .as_ref()
             .is_some_and(|token| token.matches(presented));
-        let generated = self.verify_generated(presented);
-        env_ok || generated
+        if env_ok {
+            return true;
+        }
+        self.verify_generated(presented)
     }
 
-    /// Whether `presented` is a generated (not revoked) token, recording its use.
+    /// Blocking: reload under the cross-process lease before checking revocation.
     fn verify_generated(self: &Arc<Self>, presented: &str) -> bool {
-        let hash = sha256(presented.as_bytes());
-        let matched = {
-            let state = self.read();
-            let mut found = None;
-            for (index, token) in state.tokens.iter().enumerate() {
-                if constant_time_eq(&token.hash, &hash) && found.is_none() {
-                    found = Some((index, token.record.id.clone(), token.record.last_used_at));
-                }
-            }
-            found
-        };
-        if let Some((_, id, last_used)) = &matched {
-            let now = unix_now();
-            if last_used.is_none_or(|last| now - last >= LAST_USED_RESOLUTION_SECS) {
-                self.touch(id, now);
+        match self.verify_generated_current(presented) {
+            Ok(verified) => verified,
+            Err(error) => {
+                tracing::warn!(?error, "Cannot verify generated tokens; refusing access");
+                false
             }
         }
-        matched.is_some()
     }
 
-    /// Update `last_used_at` in memory and write the token file off the request path.
-    fn touch(self: &Arc<Self>, id: &str, now: i64) {
-        {
-            let mut state = self.write();
-            match state.tokens.iter_mut().find(|token| token.record.id == id) {
-                Some(token)
+    fn verify_generated_current(&self, presented: &str) -> Result<bool, ApiError> {
+        let hash = sha256(presented.as_bytes());
+        let needs_reload = match &self.dir {
+            Some(dir) => {
+                let current_stamp = tokens_file_state(&dir.join(TOKENS_FILE))?;
+                self.read().tokens_stamp != Some(current_stamp)
+            }
+            None => false,
+        };
+        let matched = if !needs_reload {
+            let state = self.read();
+            find_matching_token(&state.tokens, &hash)
+        } else {
+            let _lease = tokens_lease(self.dir.as_deref())?;
+            let _write = self
+                .write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(dir) = &self.dir {
+                let current_stamp = tokens_file_state(&dir.join(TOKENS_FILE))?;
+                if self.read().tokens_stamp != Some(current_stamp) {
+                    self.reload_tokens_locked()?;
+                }
+            }
+            let state = self.read();
+            find_matching_token(&state.tokens, &hash)
+        };
+        if let Some((id, last_used)) = matched {
+            let now = unix_now();
+            if last_used.is_none_or(|last| now - last >= LAST_USED_RESOLUTION_SECS) {
+                // Keep reload, acceptance and bookkeeping in one lease. A stale
+                // last-used update must never recreate another process's revoked token.
+                let _lease = tokens_lease(self.dir.as_deref())?;
+                let _write = self
+                    .write_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.reload_tokens_locked()?;
+                let mut still_present = false;
+                if let Some(token) = self
+                    .write()
+                    .tokens
+                    .iter_mut()
+                    .find(|token| token.record.id == id)
+                {
+                    still_present = true;
                     if token
                         .record
                         .last_used_at
-                        .is_none_or(|last| now - last >= LAST_USED_RESOLUTION_SECS) =>
-                {
-                    token.record.last_used_at = Some(now);
+                        .is_none_or(|last| now - last >= LAST_USED_RESOLUTION_SECS)
+                    {
+                        token.record.last_used_at = Some(now);
+                    }
                 }
-                _ => return,
+                if !still_present {
+                    return Ok(false);
+                }
+                if let Err(error) = self.persist_tokens_locked() {
+                    tracing::warn!(?error, "Cannot record token last use");
+                }
             }
+            return Ok(true);
         }
-        let this = self.clone();
-        let persist = move || {
-            if let Err(error) = this.persist_tokens() {
-                tracing::warn!(?error, "Cannot record token last use");
+        Ok(false)
+    }
+
+    /// Reload without startup repair: malformed or unreadable storage fails closed.
+    /// The caller holds both the token-file lease and process write lock.
+    fn reload_tokens_locked(&self) -> Result<(), ApiError> {
+        let Some(directory) = &self.dir else {
+            return Ok(());
+        };
+        let path = directory.join(TOKENS_FILE);
+        let (file, stamp): (TokenFile, TokensFileState) = match std::fs::File::open(&path) {
+            Ok(mut handle) => {
+                let metadata = handle.metadata().map_err(|error| {
+                    ApiError::internal(format!("Cannot stat generated token storage: {error}"))
+                })?;
+                let stamp = TokensFileState::Present(file_stamp_from_metadata(&metadata));
+                let mut bytes = Vec::new();
+                use std::io::Read;
+                handle.read_to_end(&mut bytes).map_err(|error| {
+                    ApiError::internal(format!("Cannot read generated token storage: {error}"))
+                })?;
+                let parsed = serde_json::from_slice(&bytes).map_err(|error| {
+                    ApiError::internal(format!("Cannot decode generated token storage: {error}"))
+                })?;
+                (parsed, stamp)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (TokenFile::default(), TokensFileState::Missing)
+            }
+            Err(error) => {
+                return Err(ApiError::internal(format!(
+                    "Cannot read generated token storage: {error}"
+                )));
             }
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn_blocking(persist);
-            }
-            Err(_) => persist(),
+        if file.version != format_version() || file.tokens.len() > MAX_TOKENS {
+            return Err(ApiError::internal("Invalid generated token storage"));
         }
+        let mut tokens = Vec::with_capacity(file.tokens.len());
+        for record in file.tokens {
+            let hash = parse_hash(&record.sha256)
+                .ok_or_else(|| ApiError::internal("Invalid generated token hash"))?;
+            tokens.push(StoredToken { record, hash });
+        }
+        let mut state = self.write();
+        state.tokens = tokens;
+        state.tokens_stamp = Some(stamp);
+        Ok(())
     }
 
     /// Generated tokens, oldest first.
@@ -1212,6 +1483,17 @@ impl Security {
             .collect()
     }
 
+    /// Blocking. List the current cross-instance token view without exposing hashes.
+    pub fn current_tokens(&self) -> Result<Vec<TokenInfo>, ApiError> {
+        let _lease = tokens_lease(self.dir.as_deref())?;
+        let _write = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.reload_tokens_locked()?;
+        Ok(self.tokens())
+    }
+
     /// Blocking. Generate a token named `name`; returns its info and the plaintext secret,
     /// which is not kept anywhere.
     pub fn create_token(&self, name: &str) -> Result<(TokenInfo, String), ApiError> {
@@ -1221,10 +1503,12 @@ impl Security {
                 "Token name must be 1..=64 characters without control characters",
             ));
         }
+        let _lease = tokens_lease(self.dir.as_deref())?;
         let _guard = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.reload_tokens_locked()?;
         if self.read().tokens.len() >= MAX_TOKENS {
             return Err(ApiError::validation(format!(
                 "At most {MAX_TOKENS} tokens; revoke unused ones first"
@@ -1248,7 +1532,9 @@ impl Security {
         self.write().tokens.push(StoredToken { record, hash });
         if let Err(error) = self.persist_tokens_locked() {
             let id = info.id.clone();
-            self.write().tokens.retain(|token| token.record.id != id);
+            let mut state = self.write();
+            state.tokens.retain(|token| token.record.id != id);
+            state.tokens_stamp = None;
             return Err(error);
         }
         tracing::info!(name = %info.name, id = %info.id, "Token generated on the admin page");
@@ -1257,10 +1543,12 @@ impl Security {
 
     /// Blocking. Revoke (delete) a generated token; `false` for an unknown id.
     pub fn revoke_token(&self, id: &str) -> Result<bool, ApiError> {
+        let _lease = tokens_lease(self.dir.as_deref())?;
         let _guard = self
             .write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        self.reload_tokens_locked()?;
         let removed = {
             let mut state = self.write();
             let index = state.tokens.iter().position(|token| token.record.id == id);
@@ -1270,7 +1558,9 @@ impl Security {
             return Ok(false);
         };
         if let Err(error) = self.persist_tokens_locked() {
-            self.write().tokens.insert(index, token);
+            let mut state = self.write();
+            state.tokens.insert(index, token);
+            state.tokens_stamp = None;
             return Err(error);
         }
         tracing::info!(name = %token.record.name, id, "Token revoked on the admin page");
@@ -1323,18 +1613,11 @@ impl Security {
         }
     }
 
-    fn persist_tokens(&self) -> Result<(), ApiError> {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        self.persist_tokens_locked()
-    }
-
     fn persist_tokens_locked(&self) -> Result<(), ApiError> {
         let Some(dir) = &self.dir else {
             return Ok(());
         };
+        let path = dir.join(TOKENS_FILE);
         let file = TokenFile {
             version: format_version(),
             tokens: self
@@ -1344,7 +1627,9 @@ impl Security {
                 .map(|token| token.record.clone())
                 .collect(),
         };
-        write_private_json(&dir.join(TOKENS_FILE), &file)
+        write_private_json(&path, &file)?;
+        self.write().tokens_stamp = tokens_file_state(&path).ok();
+        Ok(())
     }
 }
 
@@ -1418,13 +1703,13 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], ApiError> {
     Ok(out)
 }
 
-/// Compare two hashes without an early exit.
+/// Compare two 32-byte hashes in constant time.
 fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
-    let mut difference = 0_u8;
-    for (a, b) in left.iter().zip(right) {
-        difference |= a ^ b;
+    let mut diff = 0_u8;
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= std::hint::black_box(a ^ b);
     }
-    difference == 0
+    std::hint::black_box(diff) == 0
 }
 
 fn hex(bytes: &[u8]) -> String {

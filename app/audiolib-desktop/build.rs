@@ -16,9 +16,11 @@ fn main() {
     )
     .expect("compile AudioLib desktop UI");
     println!("cargo:rerun-if-changed=ui/app-window.slint");
+    println!("cargo:rerun-if-changed=ui/folder-breadcrumbs.slint");
     println!("cargo:rerun-if-changed=ui/search-task-tabs.slint");
     println!("cargo:rerun-if-changed=ui/audition-panel.slint");
     println!("cargo:rerun-if-changed=ui/icons");
+    println!("cargo:rerun-if-changed=ui/surfaces");
     println!("cargo:rerun-if-changed=ui/theme.slint");
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=../../resources/icons/AudioLibExplorer.ico");

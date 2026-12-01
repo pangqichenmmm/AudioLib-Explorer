@@ -89,19 +89,26 @@ pub(super) fn configuration(preferences: &Path) -> AppConfig {
         })
         .unwrap(),
         audition_play_on_single_click: false,
+        stop_playback_on_focus_loss: false,
         play_history_limit: audiolib_core::config::PLAY_HISTORY_LIMIT_PER_LIBRARY,
+        show_album_artwork: true,
+        pregenerate_album_artwork: false,
+        slice_export_directory: None,
         pregenerate_list_waveforms: false,
         hold_list_waveform_batches_after_audition: false,
         max_search_tasks: 6,
         ui_scale_percent: 0,
         theme: audiolib_core::config::DEFAULT_THEME.into(),
+        appearance: Default::default(),
         ui_font_size: audiolib_core::config::DEFAULT_FONT_SIZE,
         list_font_size: audiolib_core::config::DEFAULT_FONT_SIZE,
         audio_table: Default::default(),
+        spectral_peaks: Default::default(),
         window_layout: Default::default(),
         allowed_scan_roots: Vec::new(),
         data_source: Default::default(),
         data_source_fallback: None,
+        search_scope: "all".into(),
     };
     config.save().unwrap();
     config
@@ -175,6 +182,71 @@ pub(super) fn respond(socket: &mut std::net::TcpStream, status: &str, body: &str
     write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
 }
 
+/// A cached provider may refresh its capability gate without syncing or playing.
+/// Keep that background probe separate from the writes/downloads under test.
+pub(super) struct CapabilityProbeServer {
+    pub(super) url: String,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl CapabilityProbeServer {
+    pub(super) fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let worker = std::thread::spawn(move || {
+            loop {
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stopping.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("accept capability-only mock: {error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                let head = request(&mut socket);
+                assert!(
+                    head.starts_with("GET /api/v1/capabilities "),
+                    "Unexpected request while sync/play is suppressed: {head}"
+                );
+                seen.fetch_add(1, Ordering::AcqRel);
+                // This fixture has no live capability service. Fail the optional
+                // read promptly rather than leaving an unserved socket to time out.
+                respond(
+                    &mut socket,
+                    "500 Internal Server Error",
+                    r#"{"error_code":"INTERNAL","message":"capability service unavailable in this fixture"}"#,
+                );
+            }
+        });
+        Self {
+            url,
+            requests,
+            stop,
+            worker,
+        }
+    }
+
+    pub(super) fn request_count(&self) -> usize {
+        self.requests.load(Ordering::Acquire)
+    }
+
+    pub(super) fn finish(self) {
+        self.stop.store(true, Ordering::Release);
+        self.worker.join().unwrap();
+    }
+}
+
 fn legacy_peer_preflight(listener: &std::net::TcpListener) {
     for (path, status, body) in [
         (
@@ -197,15 +269,22 @@ fn legacy_peer_preflight(listener: &std::net::TcpListener) {
 pub(super) fn run_until(ui: &AppWindow, ready: impl Fn() -> bool + 'static) {
     let started = Instant::now();
     let timer = slint::Timer::default();
+    let finished = std::cell::Cell::new(false);
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(10),
         move || {
+            // The testing backend can tick again before consuming Quit. A second
+            // Quit would prematurely end the next transition's event loop.
+            if finished.get() {
+                return;
+            }
             assert!(
                 started.elapsed() < Duration::from_secs(12),
                 "GUI transition timed out"
             );
             if ready() {
+                finished.set(true);
                 slint::quit_event_loop().unwrap();
             }
         },
@@ -216,11 +295,11 @@ pub(super) fn run_until(ui: &AppWindow, ready: impl Fn() -> bool + 'static) {
 }
 
 fn selected(controller: &Controller, ui: &AppWindow, notes: &str) {
-    let file = AudioFile {
+    let file = AudioFile::from(audiolib_core::AudioFileData {
         id: 1,
         filename: "server A sound.wav".into(),
         ..Default::default()
-    };
+    });
     *controller.selected.lock().unwrap() = Some(file.clone());
     present_file(ui, &file);
     ui.set_edit_notes(notes.into());
@@ -616,6 +695,23 @@ fn published_selection_stop_fixture(fail_old_load: bool) {
     use std::cell::Cell;
     use std::rc::Rc;
 
+    struct PreparationGate {
+        release: std::sync::mpsc::SyncSender<()>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for PreparationGate {
+        fn drop(&mut self) {
+            let _ = self.release.try_send(());
+            if let Some(worker) = self.worker.take() {
+                let result = worker.join();
+                if !std::thread::panicking() {
+                    assert!(result.is_ok(), "preparation gate failed");
+                }
+            }
+        }
+    }
+
     fn block_next_engine_open(
         path: &Path,
         fail_first: bool,
@@ -709,6 +805,40 @@ fn published_selection_stop_fixture(fail_old_load: bool) {
     controller.selection_audio_wake.notify_one();
     old_entered.recv_timeout(Duration::from_secs(4)).unwrap();
     controller.select_id(metal.id, false);
+    // Cancelling A now abandons its acknowledgment promptly. Hold preparation
+    // before the UI publishes B, so B may dequeue but cannot admit its Load
+    // before Stop; the fixture does not depend on the worker's queue timing.
+    let (prepare_entered_tx, prepare_entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (prepare_release_tx, prepare_release_rx) = std::sync::mpsc::sync_channel(1);
+    let preparing = controller.clone();
+    let preparation_gate = PreparationGate {
+        release: prepare_release_tx,
+        worker: Some(std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let _prepare = loop {
+                match preparing.remote_audio_prepare.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "cancelled A retained preparation"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("preparation gate: {error}"),
+                }
+            };
+            prepare_entered_tx.send(()).unwrap();
+            match prepare_release_rx.recv_timeout(Duration::from_secs(8)) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                Err(error) => panic!("preparation gate release: {error}"),
+            }
+        })),
+    };
+    prepare_entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .unwrap();
+    let release_preparation = preparation_gate.release.clone();
     let phase = Rc::new(Cell::new(0));
     let next = phase.clone();
     let c = controller.clone();
@@ -728,18 +858,18 @@ fn published_selection_stop_fixture(fail_old_load: bool) {
                     return false;
                 }
                 assert!(
-                    c.selection_audio_job
+                    c.latest_selection
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .is_some_and(|job| job.file.id == id)
+                        .is_some_and(|job| job.id == id)
                 );
                 assert_eq!(*c.audio_reload.lock().unwrap(), Some(id));
                 ui.invoke_stop_requested();
                 assert!(c.selection_audio_job.lock().unwrap().is_none());
                 assert_eq!(*c.audio_reload.lock().unwrap(), Some(id));
-                // An already cancelled sentinel proves the bounded worker processed
-                // A's ACK/error before we inspect B's marker; it cannot issue a Load.
+                // Drain cancelled queued work before inspecting B's marker. The
+                // Stopped engine state below separately proves A and Stop finished.
                 *c.selection_audio_job.lock().unwrap() = Some(SelectionAudioJob {
                     file: metal.clone(),
                     play: false,
@@ -748,6 +878,7 @@ fn published_selection_stop_fixture(fail_old_load: bool) {
                     cancel: Arc::new(AtomicBool::new(true)),
                 });
                 c.selection_audio_wake.notify_one();
+                release_preparation.send(()).unwrap();
                 old_release.send(()).unwrap();
                 next.set(1);
                 false
@@ -816,6 +947,7 @@ fn published_selection_stop_fixture(fail_old_load: bool) {
         }
     });
     assert_eq!(phase.get(), 4);
+    drop(preparation_gate);
     controller.shutdown();
     ui.hide().unwrap();
     audiolib_audio::unregister_stream_source(&wind_path);
@@ -2320,11 +2452,11 @@ fn source_switch_flow(edit_active_profile: bool) {
         let mut socket = accept(&a);
         sent.send(request(&mut socket)).unwrap();
         wait_release.recv_timeout(Duration::from_secs(8)).unwrap();
-        let file = AudioFile {
+        let file = AudioFile::from(audiolib_core::AudioFileData {
             id: 1,
             notes: "draft belongs to A".into(),
             ..Default::default()
-        };
+        });
         let body = serde_json::json!({"file":file,"revision_before":1,"revision":2}).to_string();
         respond(&mut socket, "200 OK", &body);
     });
@@ -2653,14 +2785,14 @@ fn process_threads() -> usize {
 }
 
 #[test]
-fn ready_preview_zoom_pan_peaks_and_resize_request_original_waveform() {
+fn waveform_zoom_pan_and_resize_use_resident_original_after_server_disconnects() {
     isolated("child_ready_preview_viewport");
 }
 
 #[test]
 #[ignore = "isolated Slint remote viewport helper"]
 fn child_ready_preview_viewport() {
-    i_slint_backend_testing::init_no_event_loop();
+    i_slint_backend_testing::init_integration_test_with_system_time();
     let root = root();
     let mut config = configuration(&root.join("preferences"));
     let virtual_path = config.data_root().join("remote/library/stream/42-pcm.wav");
@@ -2668,16 +2800,59 @@ fn child_ready_preview_viewport() {
     config.data_source.mode = DataSourceMode::Server;
     config.data_source.server_url = format!("http://{}", listener.local_addr().unwrap());
     config.data_source.poll_interval_secs = 0;
-    let (sent, received) = std::sync::mpsc::channel();
+    let address = listener.local_addr().unwrap();
+    let request_count = Arc::new(AtomicU64::new(0));
+    let observed = request_count.clone();
+    let (resume, first_visible) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || {
-        for _ in 0..5 {
-            let mut socket = accept(&listener);
-            sent.send(request(&mut socket)).unwrap();
-            respond(
-                &mut socket,
-                "403 Forbidden",
-                r#"{"error_code":"FORBIDDEN","message":"no Waveform in test"}"#,
-            );
+        let mut next_frame = 0;
+        let mut wait_for_preview = true;
+        loop {
+            let (mut socket, _) = listener.accept().unwrap();
+            let head = request(&mut socket);
+            if head.starts_with("GET /finished ") {
+                assert_eq!(next_frame, 192_000);
+                break;
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+            if head.starts_with("HEAD /api/v1/audio/42/stream?download=1 ") {
+                let original_length = 44 + 96_000_u64 * 6 * 2 * 2;
+                write!(socket,
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {original_length}\r\nETag: \"original-viewport-v1\"\r\nConnection: close\r\n\r\n"
+                ).unwrap();
+                continue;
+            }
+            assert!(head.starts_with("GET /api/v1/audio/42/waveform?"), "{head}");
+            let param = |key: &str| -> u64 {
+                head.split_once(key)
+                    .unwrap()
+                    .1
+                    .split(['&', ' '])
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            let start = param("start_frame=");
+            let end = param("end_frame=");
+            if start > 0 && wait_for_preview {
+                first_visible.recv_timeout(Duration::from_secs(12)).unwrap();
+                wait_for_preview = false;
+            }
+            assert_eq!(start, next_frame);
+            next_frame = end;
+            // A constant six-channel segment is enough to verify complete coverage
+            // and the source time base, independently of the mono audition stream.
+            let peak = audiolib_audio::WaveformPeak {
+                min: -0.5,
+                max: 0.7,
+                rms: 0.4,
+                ..Default::default()
+            };
+            let body = serde_json::json!({"start_frame":start, "end_frame":end, "total_frames":192000,
+                "frames": end-start, "samples_per_pixel":end-start, "sample_rate":96000, "channels":6,
+                "peaks":vec![vec![peak];6]});
+            respond(&mut socket, "200 OK", &body.to_string());
         }
     });
     let provider = Arc::new(SqliteProvider::open(&root.join("library.db")).unwrap());
@@ -2726,7 +2901,7 @@ fn child_ready_preview_viewport() {
     let controller = Controller::new(&ui, provider, engine.handle(), config, playback);
     controller.remote_mode.store(true, Ordering::Release);
     controller.remote_busy.store(true, Ordering::Release);
-    let file = AudioFile {
+    let file = AudioFile::from(audiolib_core::AudioFileData {
         id: 42,
         filename: "original.wav".into(),
         file_path: "/server/original.wav".into(),
@@ -2734,7 +2909,7 @@ fn child_ready_preview_viewport() {
         channels: 6,
         duration: 2.0,
         ..Default::default()
-    };
+    });
     {
         let mut remote = controller.remote.lock().unwrap();
         remote.state = Some(CacheState {
@@ -2780,63 +2955,115 @@ fn child_ready_preview_viewport() {
         controller.waveform_file(&remote).unwrap().sample_rate,
         96_000
     );
-    *controller.wave_view.lock().unwrap() = (file.file_path.clone(), WaveView::default());
-    for action in 0..5 {
-        match action {
-            0 => ui.invoke_waveform_zoom_requested(2.0),
-            1 => ui.invoke_waveform_wheel_zoom_requested(2.0, 0.5),
-            2 => ui.invoke_waveform_pan_requested(0.75),
-            3 => {
-                ui.set_peak_mode(1);
-                ui.invoke_peak_style_requested();
-            }
-            _ => ui.invoke_waveform_resize_requested(777, 123),
-        }
-        let (start, end) = controller.wave_view.lock().unwrap().1.range(file.duration);
-        let start = (start * 96_000.0).round() as u64;
-        let end = (end * 96_000.0).round() as u64;
-        let width = controller.waveform_size.lock().unwrap().0;
-        let request_plan = WaveformRequest {
-            start_frame: start,
-            end_frame: Some(end),
-            samples_per_pixel: (end - start).div_ceil(u64::from(width)).max(1) as u32,
-            include_colors: true,
-        };
-        // Use the production range planner: its first half-second rounds upward
-        // to a bucket boundary, so the HTTP endpoint is not the whole viewport.
-        let mut first = None;
-        crate::progressive_waveform::load(
-            request_plan,
-            96_000,
-            &AtomicBool::new(false),
-            |part, buckets| {
-                first = Some((part, buckets));
-                Err("Captured first source segment".into())
-            },
-            |_, _| unreachable!(),
-        )
-        .unwrap_err();
-        let (part, buckets) = first.unwrap();
-        let request = received.recv_timeout(Duration::from_secs(6)).unwrap();
-        assert!(
-            request.starts_with("GET /api/v1/audio/42/waveform?"),
-            "{request}"
-        );
-        assert!(
-            request.contains(&format!("start_frame={}", part.start_frame)),
-            "{request}"
-        );
-        assert!(
-            request.contains(&format!("end_frame={}", part.end_frame.unwrap())),
-            "{request}"
-        );
-        assert!(request.contains(&format!("buckets={buckets}")), "{request}");
-        assert!(
-            !virtual_path.exists(),
-            "Waveform created a local audition copy"
-        );
-    }
+    controller.queue_waveform(&file);
+    let win = ui.as_weak();
+    run_until(&ui, move || {
+        let ui = win.unwrap();
+        ui.get_waveform_ready()
+            && (0.0..1.0).contains(&ui.get_waveform_progress())
+            && ui.get_waveform_progress() > 0.0
+    });
+    let image = ui.get_waveform_image().to_rgba8().unwrap();
+    let width = image.width() as usize;
+    assert!(
+        image
+            .as_slice()
+            .chunks_exact(width)
+            .any(|row| row[0] != row[width - 1]),
+        "first segment should be visible on the left of the full timeline"
+    );
+    ui.invoke_waveform_wheel_zoom_requested(4.0, 0.35);
+    ui.invoke_waveform_zoom_requested(2.0);
+    ui.invoke_waveform_pan_requested(0.75);
+    let view = controller.wave_view.lock().unwrap().1;
+    assert_eq!((view.zoom, view.scroll), (1.0, 0.0));
+    assert_eq!((ui.get_view_start(), ui.get_view_end()), (0.0, 2.0));
+    resume.send(()).unwrap();
+    let win = ui.as_weak();
+    run_until(&ui, move || {
+        let ui = win.unwrap();
+        ui.get_waveform_ready()
+            && ui.get_waveform_progress() == 1.0
+            && ui.get_waveform_info().contains("96.0 kHz")
+    });
+    let first_load_requests = request_count.load(Ordering::SeqCst);
+    assert!(first_load_requests > 1);
+    // Disconnect completely. Even a fresh original-version probe would now fail.
+    std::net::TcpStream::connect(address)
+        .unwrap()
+        .write_all(b"GET /finished HTTP/1.0\r\n\r\n")
+        .unwrap();
     server.join().unwrap();
+
+    let source_token = controller.waveform_cancel.lock().unwrap().clone();
+    for (factor, wheel) in [(2.0, false), (2.0, true), (0.5, true), (0.0, false)] {
+        let old_zoom = ui.get_wave_zoom();
+        if wheel {
+            ui.invoke_waveform_wheel_zoom_requested(factor, 0.35);
+        } else {
+            ui.invoke_waveform_zoom_requested(factor);
+        }
+        let zoom = if factor == 0.0 {
+            1.0
+        } else {
+            old_zoom * factor
+        };
+        let win = ui.as_weak();
+        run_until(&ui, move || win.unwrap().get_wave_zoom() == zoom);
+        assert_eq!(ui.get_view_start(), ui.get_wave_target_start());
+        assert_eq!(ui.get_view_end(), ui.get_wave_target_end());
+        assert!((ui.get_view_end() - ui.get_view_start() - 2.0 / zoom).abs() < 1e-5);
+    }
+    ui.invoke_waveform_zoom_requested(4.0);
+    ui.invoke_waveform_pan_requested(0.75);
+    ui.invoke_peak_style_requested();
+    ui.invoke_waveform_resize_requested(777, 123);
+    let win = ui.as_weak();
+    run_until(&ui, move || {
+        let ui = win.unwrap();
+        (ui.get_view_start() - 1.125).abs() < 1e-5 && ui.get_waveform_image().size().width == 777
+    });
+    assert_eq!(ui.get_waveform_image().size().height, 123);
+    ui.invoke_theme_requested(crate::theme::theme_index(STUDIO_THEME));
+    let win = ui.as_weak();
+    run_until(&ui, move || {
+        win.unwrap().get_waveform_mask().size().width > 0
+    });
+    // Switching themes relays the real panel size to the controller.
+    assert_eq!(
+        ui.get_waveform_mask().size(),
+        ui.get_waveform_image().size()
+    );
+    assert!(ui.get_waveform_info().contains("6 ch"));
+    assert!(ui.get_waveform_ready());
+    assert_eq!(ui.get_waveform_progress(), 1.0);
+    assert!(!source_token.load(Ordering::Acquire));
+    assert!(
+        !virtual_path.exists(),
+        "Waveform created a local audition copy"
+    );
+    // The same worker must also navigate a local recording after the original
+    // becomes unavailable. Only the owned temporary WAV is moved here.
+    *controller.selected.lock().unwrap() = Some(external_waveform.clone());
+    controller.queue_waveform(&external_waveform);
+    let win = ui.as_weak();
+    run_until(&ui, move || {
+        win.unwrap().get_waveform_ready() && win.unwrap().get_waveform_info().contains("24.0 kHz")
+    });
+    std::fs::rename(&external_path, root.join("unmounted.wav")).unwrap();
+    let source_token = controller.waveform_cancel.lock().unwrap().clone();
+    for _ in 0..7 {
+        ui.invoke_waveform_wheel_zoom_requested(2.0, 0.4);
+    }
+    let win = ui.as_weak();
+    run_until(&ui, move || win.unwrap().get_wave_zoom() == 128.0);
+    ui.invoke_waveform_zoom_requested(0.0);
+    let win = ui.as_weak();
+    run_until(&ui, move || win.unwrap().get_wave_zoom() == 1.0);
+    assert_eq!(ui.get_view_start(), 0.0);
+    assert_eq!(ui.get_view_end(), 2.0);
+    assert!(ui.get_waveform_ready());
+    assert!(!source_token.load(Ordering::Acquire));
     controller.shutdown();
     audiolib_audio::unregister_stream_source(&virtual_path);
 }

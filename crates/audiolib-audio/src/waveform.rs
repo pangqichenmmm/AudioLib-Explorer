@@ -5,11 +5,51 @@ use audiolib_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    hash::{Hash, Hasher},
+    io::{Read, Write},
     path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    time::UNIX_EPOCH,
 };
+
+const MAX_CACHE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CACHE_FILES: usize = 2_000;
+const MAX_CACHE_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic 64-bit FNV-1a hasher for persistent disk cache filenames.
+struct Fnv1a64(u64);
+
+impl Fnv1a64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn write_u128(&mut self, value: u128) {
+        self.write_bytes(&value.to_le_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
 
 /// Waveform algorithm/cache version; part of every cache key (and of the server's
 /// waveform ETag), so a change invalidates cached peaks everywhere.
@@ -94,6 +134,43 @@ pub fn waveform_with_read_buffer(
         cancel,
     )
 }
+/// Decode a bounded Waveform from a single opened file. Returns the peaks and full
+/// source frame count from that handle, including when its path is replaced.
+pub fn waveform_file_range(
+    mut file: fs::File,
+    start: u64,
+    end: Option<u64>,
+    buckets: u32,
+    colors: bool,
+    cancel: &AtomicBool,
+) -> Result<(WaveformData, u64)> {
+    use std::io::Seek;
+    file.rewind()?;
+    let length = file.metadata()?.len();
+    let info = crate::wav::read_info_reader(&mut file, length, false, false)?;
+    let total = info.metadata.frames;
+    let end = end.unwrap_or(total).min(total);
+    if buckets == 0 {
+        return Err(Error::Validation(
+            "Waveform buckets must be positive".into(),
+        ));
+    }
+    if start >= end {
+        return Err(Error::Validation(format!(
+            "The frame range {start}..{end} is empty for a file of {total} frames"
+        )));
+    }
+    let request = WaveformRequest {
+        samples_per_pixel: u32::try_from((end - start).div_ceil(u64::from(buckets)))
+            .unwrap_or(u32::MAX),
+        start_frame: start,
+        end_frame: Some(end),
+        include_colors: colors,
+    };
+    let decoder = Decoder::open_local_file(file, info)?;
+    Ok((waveform_from_decoder(decoder, request, cancel)?, total))
+}
+
 /// Whole-file summary of `buckets` columns (`samples_per_pixel = ceil(frames / buckets)`,
 /// at least 1) from a single open: the frame count comes from the decoder's own header
 /// parse, which stops at the `data` chunk, so trailing chunks (ID3, SMED, iXML, ...) are
@@ -152,7 +229,11 @@ fn waveform_from_decoder(
     let mut analyzer = request
         .include_colors
         .then(|| SpectralAnalyzer::new(metadata.sample_rate, channels));
-    let mut features = vec![vec![FeatureAccumulator::default(); bins as usize]; channels];
+    let mut features = if request.include_colors {
+        vec![vec![FeatureAccumulator::default(); bins as usize]; channels]
+    } else {
+        Vec::new()
+    };
     let mut processed = 0_u64;
     let mut count = 0_u32;
     let mut remaining = frames;
@@ -316,23 +397,36 @@ pub fn cached_waveform_with_cancel(
         return Err(Error::Cancelled);
     }
     let metadata = fs::metadata(path)?;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.canonicalize()?.hash(&mut hasher);
-    metadata.len().hash(&mut hasher);
-    metadata
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .hash(&mut hasher);
-    CACHE_VERSION.hash(&mut hasher);
-    request.samples_per_pixel.hash(&mut hasher);
-    request.start_frame.hash(&mut hasher);
-    request.end_frame.hash(&mut hasher);
-    request.include_colors.hash(&mut hasher);
+    let canonical = path.canonicalize()?;
+    let canonical_bytes = canonical.as_os_str().as_encoded_bytes();
+    let mut hasher = Fnv1a64::new();
+    hasher.write_u64(canonical_bytes.len() as u64);
+    hasher.write_bytes(canonical_bytes);
+    hasher.write_u64(metadata.len());
+    hasher.write_u128(
+        metadata
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    );
+    hasher.write_u32(CACHE_VERSION);
+    hasher.write_u32(request.samples_per_pixel);
+    hasher.write_u64(request.start_frame);
+    match request.end_frame {
+        Some(end) => {
+            hasher.write_bytes(&[1]);
+            hasher.write_u64(end);
+        }
+        None => hasher.write_bytes(&[0]),
+    }
+    hasher.write_bytes(&[u8::from(request.include_colors)]);
     let fingerprint = hasher.finish();
     let cache_path = cache_dir.join(format!("{fingerprint:016x}.json"));
-    if let Ok(bytes) = fs::read(&cache_path)
+    if let Ok(cache_meta) = fs::metadata(&cache_path)
+        && cache_meta.is_file()
+        && cache_meta.len() <= MAX_CACHE_FILE_BYTES
+        && let Ok(bytes) = fs::read(&cache_path)
         && let Ok(mut cache) = serde_json::from_slice::<Cache>(&bytes)
         && cache.version == CACHE_VERSION
         && cache.fingerprint == fingerprint
@@ -348,12 +442,10 @@ pub fn cached_waveform_with_cancel(
     }
     let waveform = waveform_with_cancel(path, request, cancel)?;
     fs::create_dir_all(cache_dir)?;
+    let seq = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let temp = cache_dir.join(format!(
-        "{fingerprint:016x}.{}.tmp",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
+        "{fingerprint:016x}.{}.{seq}.tmp",
+        std::process::id(),
     ));
     let data = serde_json::to_vec(&Cache {
         version: CACHE_VERSION,
@@ -361,9 +453,133 @@ pub fn cached_waveform_with_cancel(
         waveform: waveform.clone(),
     })
     .map_err(|error| Error::Audio(error.to_string()))?;
-    fs::write(&temp, data)?;
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(&data)?;
+        Ok(())
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
     if fs::rename(&temp, &cache_path).is_err() {
         let _ = fs::remove_file(&temp);
+    } else {
+        prune_cache_dir(cache_dir, &cache_path);
     }
     Ok(waveform)
+}
+
+/// Best-effort bounded eviction: when the waveform cache directory exceeds file-count or
+/// byte limits, remove the oldest `.json` cache entries (never the just-written entry).
+fn prune_cache_dir(cache_dir: &Path, keep: &Path) {
+    prune_to_limits(cache_dir, keep, MAX_CACHE_FILES, MAX_CACHE_TOTAL_BYTES);
+}
+
+fn prune_to_limits(cache_dir: &Path, keep: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if stem.len() != 16
+            || !stem
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let Ok(fingerprint) = u64::from_str_radix(stem, 16) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let len = meta.len();
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        total_bytes = total_bytes.saturating_add(len);
+        files.push((path, len, modified, fingerprint));
+    }
+    let mut total_files = files.len();
+    if total_files <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(_, _, modified, _)| *modified);
+    for (path, len, _, fingerprint) in files {
+        if total_files <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        // Confirm the header produced by our serializer before evicting from a
+        // caller-supplied directory. Only potential victims need a content read.
+        if owns_cache_entry(&path, fingerprint) && fs::remove_file(&path).is_ok() {
+            total_files = total_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+fn owns_cache_entry(path: &Path, fingerprint: u64) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    if file.take(96).read_to_end(&mut header).is_err() {
+        return false;
+    }
+    let Some((version, fields)) = header
+        .strip_prefix(br#"{"version":"#)
+        .and_then(|rest| std::str::from_utf8(rest).ok())
+        .and_then(|rest| rest.split_once(','))
+    else {
+        return false;
+    };
+    version
+        .parse::<u32>()
+        .is_ok_and(|v| (1..=CACHE_VERSION).contains(&v))
+        && fields.starts_with(&format!(r#""fingerprint":{fingerprint},"waveform":{{"#))
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    #[test]
+    fn evicts_only_owned_waveforms_and_retains_current_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = |id| dir.path().join(format!("{id:016x}.json"));
+        for (id, version) in [
+            (1, CACHE_VERSION),
+            (2, CACHE_VERSION),
+            (4, CACHE_VERSION - 1),
+        ] {
+            fs::write(
+                entry(id),
+                format!(r#"{{"version":{version},"fingerprint":{id},"waveform":{{}}}}"#),
+            )
+            .unwrap();
+        }
+        let settings = dir.path().join("settings.json");
+        fs::write(&settings, "{}").unwrap();
+        fs::write(entry(3), "unrelated file").unwrap();
+        prune_to_limits(dir.path(), &entry(2), 0, 0);
+        assert!(!entry(1).exists() && !entry(4).exists());
+        assert!(entry(2).is_file() && entry(3).is_file() && settings.is_file());
+    }
 }

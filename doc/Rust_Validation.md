@@ -1,5 +1,734 @@
 # Rust 验证报告
 
+## 1.1.7 发布与安装验收（2026-12-01）
+
+Windows x64 MSVC/ASIO 的 43 项定向测试、受影响包严格 Clippy、隔离 Beta portable 验收和原生菜单实测通过。冻结的 macOS Beta 服务端通过健康和配置根的 4 KiB 实读。Windows 远端 Beta 冒烟通过 10/10，配置根内音频读取 20/20，隔离同步 909,342 条。Linux ARM64 原生配置通过数据库全目标严格 Clippy、82 项数据库定向测试和 1 项服务端 HTTP 搜索测试。
+
+Mac 和 Windows 的正式客户端复用 Beta 编译。Mac 签名前的两份二进制和 Windows 的两个 EXE 分别与各自 Beta 的 SHA256 一致。七份正式归档均通过相应平台验收，线上 14 项资产及七份下载校验文件通过核对。发布后复核 Windows 正式 ZIP 的 906 个文件和固定安装的 908 个文件，CLI 版本和隔离启动均通过。源代码、性能基线、包验收及缓存测试详见 [1.1.7 发布记录](Rust_Release_1.1.7.md)。
+
+## metal impact 的 BM25 首屏（2026-12-01）
+
+同一份 1,115,391 条只读快照，每个字段范围各测 30 次首次查询。主字段首屏 P95 从 662.99 ms 降至 383.39 ms，全部字段从 681.51 ms 降至 372.14 ms。`metal impact` 的 26,380 个主字段 BM25 分数逐位匹配 SQLite。原 12 词在两个范围共 498,844 个有序结果和所有目录计数均与基线一致。[复测条件及完整结果](reviews/Keyword_Search_First_Page_2026-12-01.md#metal-impact-的-bm25-首屏复测)
+
+## 多词目录统计与主字段优先首屏（2026-12-01）
+
+同一份 1,115,391 条记录的只读服务器快照，12 个关键词，release 配置。新旧版本的 281,834 条有序命中、精确总数、逐目录计数及 200 条游标分页均已核对。`metal impact` 的目录统计中位数由 12.39 秒降至 458 ms，结果首屏由 724 ms 降至 633 ms。四个目录共 40 次首次点击的 P95 为 5.72 ms。首屏的 BM25 长尾仍超过 500 ms。完整条件、各字段时间与桌面验收见[同快照复测](reviews/Keyword_Search_First_Page_2026-12-01.md#实施后的同快照复测)。音频后端、扫描写入和服务器 HTTP 沿用[既有验收记录](Rust_Release_1.1.6.md)。
+
+## 搜索完成后的目录过滤与字段范围菜单（2026-11-30 至 2026-12-01）
+
+Windows x64、Ryzen 7 9800X3D、Rust 1.97.1 MSVC。使用 release 配置的 `search-benchmark`，只读打开同一份含 1,115,391 条记录的服务器快照。每轮新开进程，在「全部」范围搜索 `impact`、完成目录统计，再分别首次查询四个目录。每页 200 条，按相关性排序，包含子目录。保留操作系统文件缓存，计时采用 DataProvider 返回的 `execution_time_ms`。
+
+| 首次进入目录 | 样本 | 中位数 | P95 | 最大值 |
+| --- | ---: | ---: | ---: | ---: |
+| 指定目录，727 条 | 50 | 2.00 ms | 2.52 ms | 4.24 ms |
+| 四个目录合计 | 200 | 2.41 ms | 5.57 ms | 10.34 ms |
+
+同机修复前首次进入指定目录耗时 508.02 ms。审查修正后进行了两组各 25 轮的复测。200 次首次目录查询均复用了命中索引，199 次低于 10 ms。首组有一次耗时 10.34 ms，第二组最大值为 6.33 ms。各目录在当轮均未命中过相同的首页缓存。初始全库查询及目录统计顺序调用的总耗时由修复前单次 633.72 ms 变为修复后中位数 531.37 ms。该项单独计时，界面绘制和 Waveform 加载也在目录查询计时之外。两组逐次数据保存在本地 `.rust-validation/review-folder-scope-samples.json` 和 `.rust-validation/review-folder-scope-repeat.json`。
+
+工作区格式检查、数据库及桌面全目标严格 Clippy 通过。57 项数据库定向回归覆盖目录索引、分层排序、分页游标、缺失文件、快照与写入失效。审查修正后复跑其中 44 项，包含新增的排序缓存上限用例，验证可见文件在截断点前、后及恰好位于截断点时的首页结果。13 项桌面定向回归覆盖目录导航、任务范围恢复及中英文菜单的连续选择和重复点击。已检查软件渲染的中文菜单截图，四项中只有当前范围显示实心圆。扫描、音频后端和服务器 HTTP 契约未变，沿用 [1.1.6 验收记录](Rust_Release_1.1.6.md)。
+
+## 1.1.6 发布与安装验收（2026-11-30）
+
+Windows x64 MSVC/ASIO 的外观、侧栏和核心设置共 15 项定向测试通过，隔离界面确认 Default 和 Default 2。冻结的 macOS Beta 服务端通过健康及配置根实读。Windows Beta 远端冒烟通过 10/10，配置根内音频读取 20/20，隔离同步 909,342 条。Linux ARM64 原生 headless 配置的格式、严格 Clippy、状态查询、TLS、诊断及 CLI 定向检查通过。
+
+七份正式归档均通过对应平台验收。Mac 固定 checkout 和 Release target 的正式客户端构建耗时 4.4 秒，Cargo 无重编，两份未签名二进制与 Beta SHA256 一致。Linux AMD64 检查固定编译器输入后记录 248 条 `Fresh` 和 7 条 `Compiling`。线上 14 项资产和七份下载校验文件通过核对。发布后复核 Windows 正式 ZIP 的 906 个文件和固定安装的 908 个文件，CLI 版本和隔离启动均通过。 [1.1.6 发布记录](Rust_Release_1.1.6.md)
+
+## 主窗口服务器刷新进度（2026-11-30）
+
+在 d913958（工作区版本 1.1.5）上应用本节改动后，Windows x64、Rust 1.97.1 MSVC 和 ASIO SDK 2.3.4 配置的工作区格式、桌面全目标严格 Clippy 和刷新条定向回归通过。Slint 软件渲染覆盖默认和工作室布局的中文与英文界面。测试在 1080 × 700 的窗口内验证了点击刷新、同步期间隐藏操作按钮、200% 缩放下的等待及下载解压进度、完成后收起和失败后重试。已检查等待和下载阶段的截图，确认进度条位于搜索工作区上方。日志和截图分别在 `.rust-validation/local-checks/797bf680057c430bab7bbfd58c83f73b/` 和 `.rust-validation/remote-refresh-banner/screenshots/`。
+
+本轮使用隔离的模拟同步状态进行开发验证。刷新条复用既有同步状态，改动限于主窗口展示，因此快照下载与校验、数据库、音频后端和 IPC 沿用 1.1.5 的验收证据。 [1.1.5 验收记录](Rust_Release_1.1.5.md)
+
+## Windows 服务端 TLS 证书读取阻塞时停机（2026-11-29）
+
+Windows x64、Rust 1.97.1 MSVC、`audiolib-server --no-default-features` 开发配置。两个独立进程分别使用临时资料库、独立控制台、回环监听地址和本机命名管道。首次加载时让证书管道保持打开且不返回数据。定时重载用例先提供有效 PEM 并启动 HTTPS 监听，再阻塞实际 60 秒周期的第二次读取。通过管道客户端 PID 确认是对应服务进程在读取。
+
+| Ctrl+C 停机场景 | 修复前开发版 | 修复后开发版 |
+| --- | --- | --- |
+| 首次加载证书阻塞 | 收到信号 3 秒后仍在运行，释放管道后退出 | 0.216 秒，退出码 0 |
+| 定时重载证书阻塞 | 收到信号 3 秒后仍在运行，释放管道后退出 | 0.230 秒，退出码 0 |
+
+耗时从调用发送 Ctrl+C 的辅助进程到观察到服务退出，含辅助进程开销，各实测一次。两次修复后测试都在服务退出后才释放管道，服务日志均确认资料库检查点、快照清理及 `exit_ok`。重载读取阻塞期间，HTTPS 健康检查仍成功。
+
+工作区格式、服务端全目标严格 Clippy 和 4 项定向测试通过，覆盖首次加载、重载、有效证书替换后已有连接继续工作，以及管理页启停 HTTPS。两项新增 Windows 回归在管道未释放时还验证了完整 Tokio 运行时退出。资料库与扫描行为沿用本页 1.1.5 验收基线。
+
+## Windows 服务端卡死审查与诊断日志（2026-11-29）
+
+Windows x64、Rust 1.97.1 MSVC、`audiolib-server --no-default-features` 开发配置。工作区格式、服务端全目标严格 Clippy 和 6 项定向测试通过。单线程 Tokio 测试同时持有资料库修订锁和 Waveform 缓存连接锁，确认管理页运行状态与客户端能力请求均能在 250 ms 的测试超时下返回 408，释放锁后恢复 200。另覆盖正常管理页响应及缓存可用、不可用时的能力声明。
+
+独立子进程发出 50 个请求并触发两次可捕获的 Rust panic，诊断文件留下启动、首次 panic 和退出摘要共三条记录。Windows 本机另启动开发版服务进程，以回环地址访问隔离临时库。默认启动未产生诊断文件；开启 `--debug` 后首分钟的 21 个请求汇成一条记录，资料库状态为 ready，HTTP 408/5xx 为零。此进程冒烟在采样后结束测试进程，正常退出摘要由子进程回归覆盖。
+
+本轮只调整服务端只读状态查询的调度和诊断。存储与扫描、音频和客户端继续沿用 1.1.5 对应的验收基线。线上故障没有日志或转储，原因待现场证据确认。
+
+## 1.1.5 发布与安装验收（2026-11-29）
+
+冻结的 macOS Beta 服务端通过健康及配置根实读。Windows Beta 远端冒烟通过 10/10，配置根内读取 20/20，隔离同步 909,342 条记录。Mac 独立 Debug target 上，资料库管理及目录身份分别通过 30 项和 7 项。Linux ARM64 原生迁移和 AI 转发回归分别通过 5 项和 9 项。正式七份归档全部通过本机验收。线上 14 项资产、七份下载校验文件和 Windows 固定安装的 908 项文件通过核对。 [1.1.5 发布记录](Rust_Release_1.1.5.md)
+
+## 桌面结果列表与目录刷新（2026-11-28）
+
+Windows x64 开发版使用 Rust 1.97.1 MSVC 和已验证的 ASIO SDK 2.3.4。格式检查、桌面包全目标严格 Clippy 和开发版构建通过。按测试名去重，共 58 项定向测试通过，含单独运行的静音指针试听、键盘试听与缩略图计时。
+
+- 在 200 行结果上，重新查询相同标签、全选、收藏和保存单条 Metadata 后检查标签模型、勾选、已播放标记及已加载缩略图。向前追加第 201 行保留原模型和前 200 行，过时的行号不能更新另一条记录。真实指针回归覆盖 Metadata 刷新间的双击，以及换序后的误播防护。
+- 用临时库模拟扫描根目录离线和重新上线。普通目录导航完成时保留根目录状态模型，显式刷新库信息后更新可用性，并保留已选根目录。另覆盖跨页选择、搜索页签恢复、数据源切换和滚动位置。
+- 使用 Slint 测试后端测量 UI 线程发布已解码 Waveform 缩略图。去掉首轮后每组取 100 次，200 行中更新 1 张和 32 张的 P95 分别为 0.074 ms 和 2.018 ms，1,000 行中分别为 0.062 ms 和 2.019 ms。计时范围仅含行定位、缩略图生成和模型更新。
+- 软件渲染通过了播放局部重绘、分数像素对齐和窗口重新显示后的完整帧检查。原生窗口验证在获取 Windows 输入桌面时返回 Win32 错误 5，两个主题的真实前台切换、遮挡恢复和最小化恢复均未完成。
+- 本轮调整局限于桌面展示和交互测试。数据库、音频后端和 IPC 的验证沿用下节开发基线。
+
+## 项目审查修复（2026-11-28，Windows 开发验证）
+
+在 `codex/subtle-played-state` 工作区使用 Rust 1.97.1 MSVC 验证。客户端启用 ASIO，服务端使用 `--no-default-features`。格式检查、受影响目标的严格 Clippy 及定向回归通过，共 303 项通过，21 项由测试框架标记为 ignored。覆盖目录移除的记录 ID、不可无损表示的路径、目录扫描索引、远端凭据与下载的库身份、RIFF 边界、PCM 预览、Waveform 和配置目录之间的 IPC 隔离。
+
+- `validate-access-denial`、`validate-library-management`、`validate-review-fixes` 和 `validate-playback-ipc` 均通过。使用临时库、合成音频和当前开发二进制。两个不同数据目录的桌面实例同时运行时，各自 CLI 返回对应设置文件的身份。
+- 实际服务端 HTTP 回归中，`fact` 位于 `data` 之后的 μ-law WAV 返回 200 和 800 帧 Waveform。尾随 LIST 的空 PCM WAV 返回 200 和 44 字节 WAV 头，音频负载为零。
+- 本机临时目录的首次扫描中，每个子目录放置一个单帧 WAV，128 个目录耗时 0.46 秒，512 个目录耗时 1.23 秒，全部入库，零错误。计时包括 CLI 启动和扫描。此次变更涉及目录扫描，搜索查询和倒排索引继续沿用既有验证。
+- 当前检出缺少原始迁移数据库及 P-51 Mustang 素材，真实 legacy fixture 验证未运行。平台覆盖为 Windows x64。
+
+## 1.1.4 发布与安装验收（2026-11-28）
+
+冻结的 Windows Beta 实包通过新建库目标冲突、同路径重试和建库索引检查。库管理 CLI、跨进程及远端 Beta 验收各通过 10/10。macOS arm64 的 30 项库管理集成测试通过。正式各平台包通过验收，GitHub 14 项资产和 Windows 固定安装的 908 项包文件通过复核。 [1.1.4 发布记录](Rust_Release_1.1.4.md)
+
+## 本地数据库位置与音频路径重新匹配（2026-11-27）
+
+Windows x64 MSVC 使用独立工作树和临时 schema 8 库。数据库导出、位置迁移和路径匹配通过桌面管理入口执行。导出副本可独立读出最新标注；设置保存失败时，原库继续使用，已生成的数据库副本可打开。迁移后，登记 ID、播放记录、搜索工作区和厂商导入任务均可从新位置读取。
+
+库管理集成测试通过 25 项，覆盖旧盘符、目录重组、新旧目录同时在线、部分文件缺失、同名候选和目标已被占用。批量提交在第一条更新后请求取消，事务结束后两条记录均保留原路径。真实 FLAC、Ogg 和 WAV 样本用于核对路径和音频属性；Windows 目录联接样本用于检查越界目标。跨进程回归使用 2,000 个合成文件制造扫描重叠。Windows ACL 回归在临时目录内实际拒绝访问并恢复权限，扫描期间保留了两条记录。
+
+三个受影响包通过严格 Clippy 和格式检查。另通过 10 项本地库登记测试、33 项厂商导入测试、3 项 Ogg/FLAC 测试及 8 项桌面本地数据源测试。桌面测试向文件选择回调提供临时路径，从搜索结果启动试听并核对播放器加载的新路径。Windows 原生桌面用中英文分别打开本地设置和新建表单，通过 WASAPI 播放隔离 WAV，六个窗口关闭样例均正常退出并重新打开数据库。
+
+本次检查使用默认 Windows 音频配置。音频驱动、服务端 HTTP 接口和远程缓存沿用 1.1.3 的验收基线；这些实现与特性配置均未变更。功能与回退操作见[音效库管理](Rust_Library_Management.md)。
+
+## 1.1.3 发布与安装验收（2026-11-23）
+
+冻结的 Windows Beta 用合成 PCM WAV 验证完整缓存和冷缓存。冷缓存两次 HTTP 206 共读取 447,560 字节，输出 1.9897 秒的精确选区。Windows 远端 Beta 冒烟通过 10/10，正式各平台包通过原生验收，GitHub 14 项资产和 Windows 固定安装的 908 项包文件通过复核。 [1.1.3 发布记录](Rust_Release_1.1.3.md)
+
+## 1.1.2 发布与安装验收（2026-11-23）
+
+Windows 远端 Beta 验收 10/10 通过。正式发布的 14 项资产以及 Windows 固定安装的 908 项包文件通过核对。各平台的验收范围和安装结果见 [1.1.2 发布记录](Rust_Release_1.1.2.md)。
+
+## 服务器模式下首次准备 WAV 切片（2026-11-23）
+
+在 Windows x64 上使用回环 HTTP 服务器，响应体限速 1 MiB/s，每个请求另加 75 ms 等待。同一个 48 kHz、双声道、16 位 PCM WAV 共 8,000,044 字节，选取第 20 至 22 秒。完整原件路径执行一次 HEAD 和一次 GET，下载并生成切片用时 7.790 秒。按范围读取路径用两次 GET 取得 65,536 字节文件头和 384,000 字节原始音频，生成并刷盘用时 0.583 秒。两份 WAV 逐字节一致。计时从客户端请求开始，到切片写入磁盘结束。公网环境中从拖动到 REAPER 接收的时间仍待实测。
+
+从选区提交入口运行的冷缓存回归另用 4,000,044 字节合成 WAV，核对下载 69,536 字节、精确选区及重复拖出。端点下线且接收方已改写第一次交付的 WAV 后，第二次交付仍与预期一致。HTTP 回归覆盖版本改变、错误区间、短响应、忽略 Range 和完整原件的单次版本探测。PCM 字节回归覆盖 8 位、有符号 24 位、浮点及多声道可扩展格式。Windows x64 上格式检查、受影响包的严格 Clippy 及 81 项相关测试通过，包含中英文和两种布局的底部状态栏。合入 beta 前修正了缓存命中判断，空目录、临时文件和长度不符的文件都会继续按选区读取。审查修改后的远端下载测试通过 21 项，包含新增的缓存回归。服务器 API、Windows OLE 和音频驱动沿用 1.1.2 的回归基线。
+
+## Windows 服务器模式选区拖出（2026-11-23）
+
+Windows x64 MSVC 上，对桌面 ASIO 配置与 Windows 拖放包的严格 Clippy、格式检查通过。选区回归通过 33 项，光标测试通过 4 项，Windows 文件拖放测试通过 3 项。回环 HTTP fixture 核对了按显示源版本裁出的 400 帧 WAV。关闭 fixture 并改写首次交付的文件后，再次拖出仍获得独立且逐字节正确的切片。两种播放器布局都覆盖按住手柄移出波形后的等待指针和原生拖放接管。
+
+Windows Shell 先用同一个临时目录验证了路径差异，普通盘符路径可以打开，带 `\\?\` 前缀的目录无法通过 `Shell.Application.Namespace` 打开。文件夹投放回归直接调用系统目录的 `IDropTarget`，核对 `CF_HDROP` 给出的普通路径及目标副本内容。另以临时拖动窗口调用实际的 `drag_files`，将 48 kHz、单声道、16 位合成源的 2 秒选区投到 REAPER 7.82 x64 的隔离工程轨道。OLE 返回复制成功，工程引用 `Media` 内的 WAV，其 192044 字节与导出文件 SHA256 相同。REAPER 在 `Media/peaks` 写出 2610 字节的 `.reapeaks`，读回 64 个峰值采样，最大幅度约 0.7324。
+
+此开发验证基于 `beta` 的 `d9393e5`。冷缓存下载耗时取决于服务器、网络及原件大小，以上测试使用回环服务器和本机投放，未测生产网络端到端耗时。服务器 API、音频驱动与库写入沿用 1.1.1 基线。
+
+## 1.1.1 发布与安装验收 (2026-11-21)
+
+冻结的 Windows Beta 从实包生成详情面板与服务器管理截图，键鼠交互沿用开发阶段实测。Mac Beta 管理页与 Windows 远端冒烟通过，七份正式归档及十四项线上资产通过核验，固定安装的 908 项包文件、CLI 版本与隔离启动通过。Mac 预编译、AMD64 缓存复用和 Docker 等待在途任务后补传的实测见 [1.1.1 发布记录](Rust_Release_1.1.1.md)。
+
+## 服务端管理页与桌面服务器设置（2026-11-21）
+
+Windows x64 MSVC 验证覆盖 `audiolib-server`（无默认 feature）、`audiolib-remote` 与 `audiolib-desktop`（ASIO）。格式与三个包的严格 Clippy 通过。桌面用中英文 Slint 交互测试检查四个页签、当前数据源、只读权限、缓存页与快照切换，并检查了 1080 × 700 的数据库页截图。
+
+浏览器以隔离的管理接口样例检查五个页签、键盘导航、目录选择、跨页保留草稿、迁移操作和 370 像素宽布局。服务端路由测试覆盖管理权限、迁移保护、旧快照协商和设置写入，远程客户端测试核对两个开关独立提交的字段。另用临时 schema 8 库启动实际服务进程，验证重启后保留覆盖值、只读连接收到 403、单项恢复使用 TOML 值。数据库存储格式、扫描和音频驱动沿用 1.1.0 基线，本次没有改动这些实现。
+
+审查时在 Chromium 中让扫描进度请求返回一次 HTTP 503，并分别延迟运行状态和设置写入的响应。修复后，扫描页会自动重试并清除读取错误；快速切换页签和连续修改两个开关后，界面均保留最新状态。
+
+## 1.1.0 发布与安装验收 (2026-11-20)
+
+Windows 搜索任务与 Waveform 交互、双端 Beta、七份正式归档和固定安装均通过。Mac 预编译、AMD64 缓存及 Docker 上传恢复实测见 [1.1.0 发布记录](Rust_Release_1.1.0.md)。
+
+## 1.0.9 发布与安装验收 (2026-11-20)
+
+Windows 侧栏与试听控件、双端 Beta、七份正式归档和固定安装均通过。Mac 预编译、AMD64 持久缓存和 Docker 上传分段实测见 [1.0.9 发布记录](Rust_Release_1.0.9.md)。
+
+## 1.0.8 发布与安装验收 (2026-11-19)
+
+Windows 侧栏与搜索交互、双端 Beta、七份正式归档和固定安装均通过。Mac 预编译、AMD64 持久缓存和 Docker 上传分段实测见 [1.0.8 发布记录](Rust_Release_1.0.8.md)。
+
+## 1.0.7 发布与安装验收 (2026-11-19)
+
+Windows 播放 IPC 与原生关闭、macOS 音频和双端 Beta 均通过。七份正式归档、首次同草稿并行上传的计时、线上 14 项资产和固定安装详见 [1.0.7 发布记录](Rust_Release_1.0.7.md)。
+
+## 1.0.6 发布与安装验收 (2026-11-19)
+
+青碧经典和 Waveform 拖动提示沿用相同测试输入的通过记录。Mac Beta 服务端和 Windows 冒烟均通过。原生包、离线 Docker、分批上传、编译缓存测量、线上资产及固定安装详见 [1.0.6 发布记录](Rust_Release_1.0.6.md)。
+
+## 青碧经典配色（2026-11-19，开发验证）
+
+新增 `jade-classic`，用于在现行经典工作台和播放器中选用 `v1.0.3`（`130a644`）的默认配色。27 个 ARGB 值逐项与标签源码匹配。使用合成数据渲染并检查中英文主题菜单、外观预设和暂停状态，截图保存在 `.rust-validation/jade-classic/screenshots/`。背景、面板、搜索按钮、选中行及播放器底色的取样与历史截图一致。
+
+在原开发工作区（`3366b74` 加主题改动，工作区版本 1.0.4），Windows Rust 1.97.1 MSVC 格式检查、核心与桌面全目标 strict Clippy、33 项桌面 ASIO 定向测试和 1 项核心配置回读测试通过。首轮旧预设计数断言在更新后通过单项复测。验证了中文和英文菜单、100% 和 200% 外观预设、实际控制器选择及关闭后的设置回读。主题注册和选择复用既有设置写入与关闭排空路径，数据库、扫描、Metadata、音频后端及 IPC 沿用 1.0.4 基线。本次为开发验证，未更新固定本地安装。编译中间文件清理通过，逻辑空间估计移除 47.84 GiB。
+
+在 `beta` 基线 `82f8496` 上验证主题源码提交 `3b60258`（工作区版本 1.0.5）。Windows 格式检查、核心与桌面全目标 strict Clippy、7 项桌面 ASIO 定向测试和 1 项核心配置回读测试通过。覆盖中英文主题菜单、100% 和 200% 外观预设、实际控制器保存、默认主题像素一致性和各主题的 Waveform 选区取消。
+
+## 1.0.5 发布与安装验收（2026-11-19）
+
+Windows 19 项桌面定向与 4 项扫描回归、播放和 IPC 20 项、Mac 定向 Waveform API、Beta 10 项及正式七份归档通过。修正的扫描测例和复用证据、分批上传计时、线上 14 项资产与固定安装核验见 [1.0.5 发布记录](Rust_Release_1.0.5.md)。
+
+## RIFF 长度少写 4 字节的 WAV（2026-11-18，开发验证）
+
+普通 RIFF 的最后一个 `data` 块超出容器声明时，仅在容器短报 4 字节、PCM 帧完整对齐且数据和所需填充正好到达文件末尾的情况下兼容读取。回归覆盖单帧 WAV 的 data 块头跨越短报边界、实际截断、不完整 PCM 帧、额外尾部字节及 Metadata 块越界。
+
+合入前复核在 Windows Rust 1.97.1 MSVC 上通过格式检查、音频包全目标 strict Clippy 和 194 项单测，4 项 ignored。初版验证中的无默认 features 服务端 Waveform 端点测试通过。使用初版桌面和 CLI 开发版运行 `validate-playback-ipc.ps1 -CleanCheckout`，20 项通过。本轮验证集中在 RIFF 读取及其调用方，其他数据安全、ASIO 后端与平台交付沿用 1.0.4 基线。
+
+The Surge SFX 同组 7 条 NAS 原件在隔离桌面实例中以静音 WASAPI 播放，均到达实际 PCM 帧数对应的结尾，验收前后 SHA256 一致。服务器的 7 个原始流均返回 HTTP 206，字节与 NAS 原件一致。分别保留短报和标准 RIFF 长度的两个真正截断的临时样本，CLI 检测和桌面播放均拒绝。复核版又用音频引擎对 7 条原件完成静音 WASAPI 播放，全部到达末尾且 SHA256 一致。线上检查覆盖原始流字节，固定安装仍使用发布版。
+
+## 1.0.4 发布与安装验收（2026-11-18）
+
+Windows format、桌面 ASIO strict Clippy 与 17 项定向测试通过。beta 10 项通过，包括完整同步 909,342 条与配置根内流式读取 20/20。最终 main/tag、七份正式归档平台验收、线上 14 项资产和发布后固定安装身份见 [1.0.4 发布记录](Rust_Release_1.0.4.md)。
+
+## OpenAI 官方独立入口（2026-11-18，开发验证）
+
+在 `v1.0.3` 发布后新增独立的“OpenAI 官方”选项，本地协议索引 8、保存值 `open_ai_official`。旧 0–7 索引、默认 Chat、新建配置默认值及已有供应商保持不变。官方配置只接受固定 `https://api.openai.com/v1`（或一个末尾斜线），界面锁定地址；请求复用现有 Responses 严格 JSON Schema、`store=false` 和输出上限，不增加自动重试、模型替换或预算。转发先验证原始配置，再映射为既有 `responses` 合同，避免将新本地类型传给旧服务器。旧客户端不能读取新官方类型的本地配置，边界见 [AI 智能搜索](Rust_AI_Search.md)。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1，客户端使用已核验 ASIO SDK 2.3.4。AI 库格式、all-targets strict Clippy 与 63 项单测通过，记录 `0b576bd2bbfd47d1a727680b1d6312e9`。新增覆盖官方地址约束、Responses 请求／解析一致性、旧转发合同及凭据隔离。Mac arm64 的 remote/server no-default-features strict Clippy 通过于 `8a1544aabc1343c993d9e22e8953cf51`；remote `ai_relay` 9 项、server integration `ai_relay` 9 项分别通过于 `52ec52643da24a77b1299057358d2596` 和 `4dd1a9a33daa4066859f9b1ac82a1ab4`，均 0 ignored。两端相应许可证预检通过。
+
+桌面组合为 2 个不同父测试通过、1 个由父测试实际启动的 ignored 子入口。真实 Controller 回归通过于 `f8ab6d1f7a624fd889a34ad42ff72681`，覆盖旧配置保留、官方配置单独保存、协议切换清空草稿密钥、拒绝复用旧凭据及重载恢复。中英文 100%／200% 的独立软件渲染与保存点击通过于 `dde100f142f940cfb351bd4a83a3b12b`，同次最终格式与 desktop ASIO all-targets strict Clippy 通过。四张最终截图在 `.rust-validation/openai-official/screenshots-final/`，已检查代表帧。首轮测试误用私有密钥接口，改为通过公开 relay 序列化合同验证自有测试密钥；没有扩大接口可见性。首轮 200% 用例未先滚动到屏幕外地址框，补有界真实滚轮后通过，原断言保留。失败、通过及忽略入口分别保留，不重复计数。
+
+AI 与 Mac 调用方检查的应用输入为 `6d068b5`；后续仅修正桌面测试夹具，相关 AI/remote/server 输入未变，保留原通过身份。数据库、扫描、Metadata、配置原子写入与关闭排空机制、音频、IPC、更新器和依赖闭包未改，沿用 `v1.0.3` 通过基线；未扩展到无关 workspace、数据安全全套或百万条基准。源码回归仅使用自有临时资料库与合成密钥，不使用真实账户或工作库。
+
+实网范围仅确认已安装 `v1.0.3` 的 Chat 模型列表成功；模型调用与关键词生成尚未实测，新官方入口尚无真实账号推理验收。这是开发变更，未重打包、发版或更新 `local_release/`，已发布标签及二进制身份保持不变。
+
+所有相关 Rust 检查结束后，Windows 与 Mac 各对本轮已核验归属的 target 执行一次 `Intermediate / 0`，均通过。按逻辑大小分别删除 30,090,052,818 与 6,004,392,049 字节，分别保留 198,453,328 与 240,101,583 字节；正式产物、SDK、下载缓存、工作数据和验证证据保留。以上不等于物理空闲增量，也不覆盖其他项目或历史缓存；后续纯文档和 PR 操作不再次扫描。
+
+## 1.0.3 beta 审查与发布准备（2026-11-18）
+
+从 beta `bd1225f` 审查外观、字体、AI Skill 与全局设置改动，候选修复为 `b83d834`。发现并修复 Skill 实际写入失败被无关保存成功掩盖的问题：新增 customization 操作按 Skill ID、搜索行为、兼容选择和导入分别记录失败，只有对应重试成功或明确放弃才解除关闭保护。供应商和兼容提示词的既有错误独立保留。真实 Controller 回归使用自有临时目录制造原子保存失败，验证草稿、磁盘内容、关闭屏障及同文件／跨文件无关操作。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。AI 控制器组合为 39 个不同父测试通过，39 个 ignored 子入口由父测试启动；新增保存失败回归通过。首次完整所选运行 `8a354ef9f8264e36a162bf7bc1cb68bf` 为 38 passed／1 failed／39 ignored，原零命中剪枝用例早于目录模型完整发布取值，单独重跑 `76c90114d1a84e95871d71c5c275f055` 通过。最终仅为四个受影响等待增加既有完整发布条件，数量、顺序和超时断言不变；格式、ASIO all-targets strict Clippy 及修正用例通过于 `ce200eae0d2744c1bedcae1d9e8da3fc`。其他 38 项的应用及测试输入未变，复用原通过身份。更早测试访问私有字段的编译失败单独保留，改为通过公开 ProfileStore 查找 Skill 后编译通过。
+
+外观检查保留真实点击和主题／预设断言，将已经失效的整页跳到底部前置条件改为有界真实滚轮寻找控件。Mac arm64 上的中英文 100%／200%、收起／展开共 8 张软件渲染截图及对应测试通过；Windows 同一修正用例通过于 `8ec134c922694c5dad224ffa3b6ef883`，复用上述静态检查。初始 Mac 用例在改版后的滚动位置找不到控件，其失败与中间尝试均保留，不计为成功。
+
+Linux arm64 使用 Rust 1.97.1、server no-default-features，所选配置 44、外观 2、AI customization/storage/relay 17、remote relay 9、server relay 9，共 81 passed／0 ignored；core/AI/remote/server strict Clippy 通过。Linux x64 在 ARM64 OrbStack 上仿真，同一所选依赖闭包 strict Clippy 通过；功能测试按平台无关输入复用 arm64 和 Windows 证据，未声称 x64 执行 81 项。候选与原检查身份的 crates/server/tools/资源 Git 对象一致，Cargo.lock 仅 11 个本地 workspace 包版本变更，外部依赖不变。
+
+Mac `b83d834` 所选 AI 59、desktop 47 个不同父测试、remote 9、server 9，共 124 passed／39 ignored；重叠过滤器只计一次。较早 `bd1225f` 的 core 配置 44 和外观 2 项通过，相关输入未变，保留原检查身份。严格 Clippy 通过；零匹配过滤器的失败与修正后 9 项 remote 通过分别保留。中英文 200% 的额外软件渲染诊断通过真实横向滚轮和坐标点击验证右侧主题、预设名称与保存按钮，未确认为产品缺陷；该私有实验单独记录，不增加已提交测试计数，也不代表物理鼠标或不同系统 DPI 验收。
+
+复用本报告 2026-11-16／17 的配置持久化、受争用偏好、AI 设置／Skill 文件夹、主题与固定设置导航的原通过身份。数据库、扫描、Metadata、音频引擎、IPC、更新器和查询性能实现未改，相关 `v1.0.2` 数据安全及平台基线继续适用；本轮不执行无关 workspace 或百万条基准。新增 AI 写入错误归类已有专门回归，Windows WM_CLOSE／SC_CLOSE 各 3 轮也通过。最终 main/tag `130a644` 的七份归档、十四项实际线上资产、七份下载校验文件、完整 beta 同步与发布后固定安装均已验收；范围与限制见 [1.0.3 发布记录](Rust_Release_1.0.3.md)。源码检查复用和实际最终包验收分别保留身份，后续文档闭环不重建或再次清理。
+
+## 全局设置固定标题与操作区（2026-11-17，开发验证）
+
+基于 beta `5bfa04f`，分支 `codex/settings-scroll-layout`。全局设置的标题、右上快捷关闭、分类导航和底部关闭／应用操作固定，右侧设置项独立滚动并预留滚动条间距。切换分类从内容开头显示并保留草稿；底部应用提交当前音频或同步页，保存后保持打开，其他偏好继续即时保存。两处关闭入口共用已有未应用草稿确认。200% 小窗口使用紧凑导航，避免最后一个分类进入底部操作区。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。最终格式、desktop ASIO all-targets strict Clippy 和 8 个不同测试通过，0 ignored：全局设置草稿／应用／关闭 4 项，五个设置页的中英文 200% 滚动及按钮实际点击 1 项，隐藏页焦点 1 项，分类键盘操作 1 项，模态焦点边界 1 项。最终静态检查及缩放测试为 `.rust-validation/local-checks/1f3a057115eb44e190d7ee82b06c4e91/`；其余最终测试依次为 `6ad8f0ac27db48e8a93433ce05cc3863`、`a0f9fe774635466c913209015f4995f7`、`600188768f814ecf9d4fe9b3fd189efd`、`81ab0dc4094e4079aef4d8b55f720b18`。后四次只执行所选测试，复用同一份最终静态检查。
+
+最终 20 张 1080×700 中英文 200% 软件渲染截图在 `.rust-validation/settings-scroll/screenshots/`，已核对代表截图；断言覆盖滚动前后标题／导航／操作区位置不变、内容末端可达、导航完整处于底部操作区上方，以及底部应用和右上关闭的真实坐标点击。另构建 ASIO debug 开发载荷，在隔离 `AUDIOLIB_DATA_DIR` 中实际检查原生 200% 滚动、右上关闭及底部应用同步草稿成功后保持打开，并正常退出；随后只收紧导航尺寸，最终源码由上述软件渲染与完整所选测试核验。原生观察、开发构建日志及清理日志在 `.rust-validation/settings-scroll/`。
+
+范围复用：本报告原始默认／黑曜设置验证及推荐主题重构的配置、数据库、扫描、Metadata、IPC／音频后端基线仍适用。本轮仅调整设置布局和复用既有回调，存储、配置写入排序、关闭排空、依赖及后端实现不变；未重复 workspace、跨进程数据安全全套、性能基准或真实 ASIO 硬件验收。本轮为开发验证，未打包、发布或更新 `local_release/`，工作资料库与偏好保持原状。完成全部检查后统一执行已登记目标的 `Intermediate` 零中间文件预算清理，通过；逻辑空间估计移除 35.79 GiB，保留最终产物约 2.77 GiB，无阻塞维护项。
+
+## Skill 本地文件夹快捷入口（2026-11-17，beta）
+
+基于 beta `3607fce`，分支 `codex/ai-skill-open-folder`。Skill 页新增“打开本地文件夹”，在后台为当前内置／自定义内容准备本地查看副本，并复用已有 Explorer／Finder 文件夹入口。查看副本包含三份编辑文档及完整内置参考文件，位于数据目录 `ai/skill-files/`；按内容复用，后续修订使用不同目录，已有外部编辑不覆盖。草稿不因此保存或启用，外部编辑可显式重新导入；原供应商、密钥和配置格式不变。
+
+Windows Rust 1.97.1 MSVC、已核验 ASIO SDK 2.3.4；格式、desktop ASIO all-targets strict Clippy 与 `--bin AudioLibExplorer skill_` 对应的 4 项测试通过，记录 `.rust-validation/local-checks/157ee8228524441f9e11ea7912b4d8ee/`。两项新增回归覆盖参考文件齐全、重复打开保留外部编辑、修订隔离、导入衔接及未知缓存拒绝；既有 Skill 保存/兼容父测试和界面测试也通过。1 个 ignored 入口由父测试实际启动，不属于缺失覆盖。中英文、100%/150%/200% 组合共 20 张截图位于 `.rust-validation/ai-skill-folder/screenshots/`，已检查代表截图，实际按钮点击正确派发打开操作。
+
+本轮仅改变桌面设置与附属查看文件；配置保存、关闭排空、业务数据、AI 协议及平台文件夹打开实现未改动，复用下面 AI 设置记录的后端、remote/server、原生关闭与兼容验证，未重复无关全包或数据安全全套。Explorer／Finder 由已有原生入口打开，未新增平台 shell 实现；Mac 原生交互本轮未验证。沿用已授权的 beta 和本地交付流程，从最终合并身份运行 `windows-local`，实际包验收、固定安装及统一缓存清理以该次管线收据为准。
+
+## AI 设置与 Skill 文档管理（2026-11-17，开发验证）
+
+基于 beta `8c344c2`，分支 `codex/ai-settings-skill-editor`。AI 设置拆为供应商、Skill 与文件、搜索行为；自定义方案支持复制、改名、三份 Markdown 文档编辑、逐文件启用、合并预览、保存/启用、删除确认及文件夹导入导出。搜索行为可保存分层、自动搜索开关和 1–3 个自动任务数量。说明见 [AI 智能搜索](Rust_AI_Search.md)。
+
+旧 `ai/profiles.json` 的供应商、加密密钥和 2000 字兼容提示词格式不变；新增 `ai/customization.json` 原子保存文档及行为，不改工作库。无新增配置文件时保留当前会话控制值，避免首次加载覆盖旧行为。已保存的启用方案参与生成，草稿不发送；输入校验拒绝不阻止正常关闭，也不会清除先前真正的写入失败状态。实际持久化失败保留原配置和关闭保护，重试后解除。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。最终格式检查、desktop ASIO all-targets strict Clippy、AI/remote/server no-default-features all-targets strict Clippy 均通过。功能验证使用隔离目录、本机 HTTP mock 和现有测试入口：
+
+| 范围 | 结果与证据（`.rust-validation/local-checks/`） |
+| --- | --- |
+| AI 后端 | 59 项通过，初始 `e10248e2b5c54bb98da66ba087d79dfc`；最终存储/兼容补修后重新验证 customization 4 项 `87f26ff6c1674ea19dcd31ee9671ea58`、storage 7 项 `6fbb7d1d2f1b436e8e9b4765014ee1a7`、relay 6 项 `7b465836c52a4fda8c27aa9da6d38007`。未变的参考检索、Jev 和供应商协议测试复用首轮结果，不重复计数 |
+| 桌面 AI 控制器 | 38 个不同父测试通过：37 项 `3b461096740243cea8f905cd930d1207`，转发生成补修 `b691932af45f44fbbe5651205b0da631`；最终 Skill 编辑/保存失败/无效导入回归及 strict Clippy 为 `9e0fc7672b3c4ab2bb476fa26b8ee06e`。父测试实际启动相应隔离子测试，忽略标记仅用于避免直接重复运行子入口 |
+| 远程与服务器直接调用方 | remote AI relay 9 项 `02d59ad3c4a04d65a838337fa6cf2db8`，server `--test ai_relay` 9 项 `b393e5854640478dab2082538cc5b8eb`；三包 strict Clippy `1d6737e26a974427b60072f4153fa1b6` |
+| 界面 | 最终 1 项真实 Slint 软件渲染/按钮点击检查 `983785f58c72416b9193c647e273b88e`。中英文、1080×700/1440×900 与 100%/150%/200% 组合共 20 张截图在 `.rust-validation/ai-settings/screenshots/*-x*.png`；已查看，保存/管理按钮固定底部，高缩放采用单行导航和更高设置面板 |
+| 原生关闭 | 当前开发源码构建 desktop/CLI ASIO debug 载荷，许可证预检通过；`validate-desktop-close.ps1` 的 WM_CLOSE/SC_CLOSE 各 3 次通过，正常排空且空库可重开。构建、验收及二进制哈希证据在 `.rust-validation/ai-settings/native-build.log`、`native-close.log`、`native-close-report.json` |
+
+初轮控制器回归发现首次加载错误覆盖会话中的自动搜索/分层选择，已修复并覆盖旧默认与显式保存两条路径。Windows mock relay 接受的 socket 改为显式阻塞读取配合已有超时，消除非阻塞读竞争；随后端到端检查确认合并的自定义 Skill 实际随转发生成请求发送。两个问题均已重跑相应检查，不将初轮失败当作通过。
+
+稳定范围：数据库、扫描、Metadata、普通配置写入机制、IPC、音频后端及离线参考数据均未改动；复用本文 2026-11-16/17 设置和关闭基线，以及 AI 搜索文档中的既有子系统验收。新增文档写入及关闭错误归类已由上述专门回归和原生关闭覆盖；没有变更跨实例锁或 release CLI 数据保全路径，因此未重跑完整 review-fixes、音库管理、workspace 或百万条基准。实际付费供应商及线上服务器未调用；旧转发服务器使用超过 2000 字的新 Skill 需升级，64 KiB 请求体上限仍保留。
+
+上述开发验证未发布、打包或部署；原生启动和保存检查均使用临时数据，未修改日常音库与设置。随后用户要求合入 beta 并本地交付，沿用 `windows-local` 计划从最终合并身份更新固定 `local_release/`；实际包验收、安装身份/启动和交付后的统一缓存清理以该次管线收据为准，复用上述输入未变的源码验证。
+
+任务结束执行已登记目标的 `Intermediate` / 0 GiB 中间产物清理，通过；按逻辑大小删除约 43.97 GiB，保留约 2.76 GiB 的根级最终产物等受保护内容。无维护阻塞或未核验目标；SDK、dist、安装及音源保留。证据 `.rust-validation/ai-settings/cache-cleanup.log`。
+
+## 原始默认预设与 OLED 纯黑黑曜（2026-11-17，beta）
+
+基于 beta `934f362`，分支 `codex/oled-obsidian-classic-preset`。主题设置新增紧凑的「原始默认」入口，复用既有 `default` 标识、原始 palette 和 Classic 布局，无新增存储格式；通过已有推荐主题回调应用，清除文字覆盖并保留字体。黑曜将窗口、素材导航、结果列表底层、播放器和空波形改为不透明 `#000000`，详情/对话框面板为 `#0C0C0C`，浮层为 `#181818`；柔白文字和选中灰阶独立保留。纯黑工作区标志在切换到其他主题时复位。设计继续使用架构说明链接的 frontend-design 与 Carbon 方法，不改变音频频谱的数据颜色。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。最终格式及 desktop all-targets strict Clippy 通过；11 个不同测试通过、0 ignored：外观 4，主题注册/切换 3，Rust 默认主题与 Slint 默认渲染逐像素一致 1，200% 设置页滚动 1，隐藏设置页键盘焦点 1，受争用偏好保存/关闭 1。控制器回归同时覆盖原始默认的命名预设保存/加载和最终持久化，并保留字体及关闭排空断言。
+
+实际软件渲染截图位于 `.rust-validation/oled-classic/screenshots/`：已检查纯黑工作区、原始默认和五个预设入口，以及中英文 100%/200% 设置布局。1280×800 空工作区断言超过 35% 的像素为不透明黑色，避免仅 token 值正确或被背景贴图抬亮。黑曜主文字/面板对比度 12.68:1，弱化文字/浮层 6.00:1；四套重设计主题保留完整状态文字对比度检查，原始默认 palette 按用户要求保持原样。像素验证针对渲染输出，未测量实体 OLED 面板。
+
+首轮 `.rust-validation/local-checks/beaf347ca35e4ad2acf958be15c69589` 的两个截图测试因执行环境把 PowerShell provider 前缀写入输出路径而失败；改用 `$PWD.ProviderPath` 构造原生 UNC 路径后重跑通过，无应用逻辑补丁。最终日志：外观/静态检查 `f0a70868ef1e4b4889a4cf94c5a39f84`、主题 `5ac2a1baabe740a3be823e9ce56d9454`、默认像素 `83630d9d5aa54d099e0f000251286adf`、缩放 `cb13ea1e1a8346db97a77d8a2729ea96`、焦点 `77c9a6ab38ac4770bedc097f66fd93c9`、保存 `c15dd641d9694b799054bece8493f936`，均在 `.rust-validation/local-checks/`。
+
+范围复用：`934f362` 的 core/CLI、配置规范化和保存机制，以及前两节经典播放器、数据库、扫描、Metadata、IPC/音频后端基线仍适用；本轮只扩展既有 UI 选择入口及配色/布局，没有修改依赖、业务数据或存储边界。未重复 workspace、数据安全全套、性能基准或真实 ASIO 硬件验收。沿用 `windows-local` 计划从最终合并身份交付固定 `local_release/`，实际包验收、安装身份/启动和统一缓存清理以该次管线收据为准。
+
+## 其余三套推荐主题优化（2026-11-16，beta）
+
+在护眼黑曜 PR #323 合并后的 `9741cca` 上，按用户追加要求优化石墨、深海蓝和暖砂琥珀，分支 `codex/recommended-palette-refinement`。沿用 frontend-design 与 Carbon 的设计方法：石墨为冷灰/雾银，深海蓝为低饱和蓝灰，琥珀为暖灰/淡砂金；完整 token 表及参考链接见 [架构说明](Rust_Architecture.md)。主题标识、字体、预设及设置结构不变。石墨也停用旧 Studio 背景贴图，四张推荐卡片与主界面、播放器和空波形共用配色。
+
+Windows Rust 1.97.1 MSVC，Slint 1.17.1，已核验 ASIO SDK 2.3.4。最终 desktop all-targets strict Clippy、格式检查通过。外观 4 passed、主题注册/切换 3 passed、受争用偏好保存/关闭 1 passed，共 8 个不同测试、0 ignored；源码未变化的 core/CLI 检查与前节 46 个配置测试、3 个经典播放器回归沿用 `9741cca` 基线。无新依赖、持久化或播放算法变化，不扩大到 workspace、数据安全脚本或硬件验收。
+
+四套实际主界面和中英文 100%/200% 设置截图已检查，保存在 `.rust-validation/refined-themes/screenshots/`。三套新主文字/面板对比度分别为 11.19、11.41、11.31:1，弱化文字/浮层至少 5.25:1；全部推荐主题的选中、勾选、强调背景和语义状态文字通过 4.5:1 检查，强边框/面板至少 3:1。每套均检查空波形采用深色画布且不显示固定频谱底色。首轮设置交互测试因写死旧 Ocean RGB 失败，改为验证鼠标/辅助功能选中后实际背景匹配卡片预览，保留主题身份及可达性断言；最终回归通过。
+
+日志在 `.rust-validation/local-checks/`：首轮 `0cd1481e9fa04c97b21760df203c5afe`，最终外观/静态检查 `441d486954d84940ac435ef4ebfea7d0`，主题切换 `d18db3b431ad446297a5b09838b96427`，偏好保存 `65320911f8ed44e78f63c54da5bb5110`。黑曜单独交付的 `windows-local-obsidian-9741cca` 构建因用户追加三套配色而主动取消，未打包或安装；保留完成的依赖产物供最终四主题交付复用。最终交付在新的合并身份下使用 `windows-local` 原生计划，仍安装到固定 `local_release/` 并统一清理缓存，结果以最终管线收据为准。
+
+## 护眼黑曜替换静谧森林（2026-11-16，beta）
+
+基于 beta `056621e`，分支 `codex/obsidian-theme`。推荐列表和视图菜单以护眼黑曜 / Obsidian 替换森林；背景、面板、文字、强调与选中态使用中性灰阶，保留低饱和语义状态色。旧 `forest` 配置和命名预设自动规范化为 `obsidian`，保留字体、自定义颜色和其他偏好。设计依据及颜色值见 [架构说明](Rust_Architecture.md)。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1；desktop/CLI 检查使用已核验 ASIO SDK 2.3.4。core、desktop、CLI all-targets strict Clippy 通过；最终 UI 补修后重新通过 desktop strict Clippy 与格式检查。core `config::` 46 passed，desktop 外观 4 passed、受争用偏好保存/立即关闭 1 passed、经典播放器 3 passed（共 54 个不同测试，0 ignored）。源码及测试使用隔离数据，无工作库、音频素材或真实音频设备操作。
+
+真实 Slint 软件渲染截图发现经典播放器空波形错误使用固定频谱底色，已对齐现有现代播放器的就绪判断：空白/加载态使用主题普通画布，真实频谱继续使用数据画布。按钮切换动画不再影响配色截图的最终状态。最终截图 `.rust-validation/obsidian/screenshots/theme-3.png` 已人工检查；四套推荐卡片与实际界面颜色一致。黑曜普通文字/面板对比度 12.11:1，弱化文字/浮层 5.03:1，选中行、勾选态、强调背景及语义状态文字均通过相应 4.5:1 检查，强边框/面板至少 3:1。中英文设置及 100%/200% 外观交互截图继续通过。
+
+日志位于 `.rust-validation/local-checks/`：初始三包 Clippy `eb9a5546d1a146f9869d6c187a328ec5`、core `d70ee825ff1842af9bc4a73024c7d34b`、最终 desktop 外观/静态检查 `e0b8e1e0ab6a4cafa57f898b9040dfb4`、偏好保存 `88b6116f037e497fb4dd96d7ef3201b5`、经典播放器 `3a22a6619b2142d9b237654d126cae9f`。末次补修只改变空画布显示与截图测试，不影响此前 core/CLI 或偏好写入证据。
+
+范围复用：`056621e` 的设置结构、缩放、语言、后台写入与关闭排空基线，以及此前数据库、扫描、Metadata、IPC 和音频后端基线仍适用；这些实现、依赖和平台配置没有变化。未重复 workspace、完整数据安全脚本、百万条基准或真实 ASIO 硬件验收。沿用 `windows-local` 计划交付固定 `local_release/`，实际构建、portable 验收、安装身份/启动和统一缓存清理以本次管线收据为准。
+
+## 推荐主题与高级外观设置重构（2026-11-16，beta）
+
+基于 beta `2c5da47`，分支 `codex/appearance-settings-redesign`。设置页先展示石墨、静谧森林、深海蓝、暖砂琥珀四张主题缩略卡片，再按需展开字体与阅读、文字颜色、个人预设。推荐主题现在统一改变界面底色、强调色、选中背景和文字；点击时清除旧的文字覆盖，保留字体与用户预设。原 `default-v2` 标识及配色不变，显示名改为石墨；原默认和工作室主题继续保留。新纯色主题跳过不可见的旧 SVG 背景栅格化，避免首次选择时阻塞界面。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。最终 `cargo fmt --all -- --check`、core/desktop/CLI all-targets strict Clippy 通过，desktop/CLI 选择 ASIO。没有改动依赖或持久化格式。
+
+| 验证范围 | 实际结果 |
+| --- | --- |
+| core `config::` | 45 passed，0 ignored |
+| desktop 外观、主题控件、缩放、设置分类/草稿、受争用偏好保存 | 27 个不同测试通过，0 ignored；最终布局修正重跑相关设置页测试，不重复计数 |
+| 四套主题实际主界面渲染及预览一致性 | 通过；主文字、次要文字、选中行和主题强调背景上的文字对比度均至少 4.5:1 |
+| 中英文、1080×700、100%/200% 设置截图 | 通过；真实鼠标选主题、高级展开、滚动到底、预设操作可达；卡片与分类导航不重叠 |
+| 推荐主题/字体/自定义覆盖/命名预设保存及立即关闭 | 通过；保持已有写锁争用断言，未放宽等待条件 |
+
+证据在 `.rust-validation/appearance-redesign/test-results.json`、`fmt.log`、`screenshots/`；最终 strict Clippy 为 `.rust-validation/local-checks/52c2634ea514463193ca4b8adb4d5565/asio-clippy.log`。设置只使用已有后台写入与关闭排空机制；测试使用隔离数据，没有访问工作库或源音频。
+
+范围复用：此前系统字体与配色任务以及 `2c5da47` 本地交付的数据库、扫描、Metadata 写入、跨进程数据安全和 ASIO 配置基线仍适用，相关存储、租约、音频和 IPC 实现没有变化。本轮配置变化仅扩展既有主题标识，已覆盖配置往返及直接消费者编译；不重跑整个 workspace、百万条性能、真实 ASIO 硬件或其他平台验收。Slint 原生输入/菜单仍使用平台控件配色，应用绘制区域采用所选主题。
+
+本轮沿用 `windows-local` 原生计划交付至固定 `local_release/`；构建、portable 验收、安装身份/启动及统一缓存清理结果以该次管线收据为准，不用源码检查代替实际包验收。
+
+## 系统字体、文字配色预设与跟随系统语言（2026-11-16，beta 开发工作区）
+
+基于 `origin/beta` 的 `ba45837`，功能分支 `codex/appearance-font-presets`。新增系统字体搜索/选择、8 个文字模块及 15 类状态色、恢复当前主题默认文字配色、3 套内置文字配色，以及自定义主题/字体/字号/颜色预设的保存、加载、更新、重命名、删除。语言新增默认 `system`，保留已有显式中英文偏好；启动、设置页、视图菜单与启动错误提示使用一致的系统语言解析。功能范围及原生控件配色边界见 [架构说明](Rust_Architecture.md)。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已核验 ASIO SDK 2.3.4。`cargo fmt --all -- --check`、core/desktop/CLI 的 all-targets strict Clippy 通过，desktop/CLI 选择 ASIO。新增直接引用的是锁文件已有的 `fontdb 0.23.0`（fs）和 `sys-locale 0.3.2`，没有升级依赖版本。
+
+| 本次实际验证 | 结果 |
+| --- | --- |
+| core lib：`config::`、`appearance::` | 47 passed，0 ignored |
+| desktop ASIO：新增 appearance、`ui_scale_tests`、通用主题控件、语言菜单、受争用的偏好保存/关闭回归 | 24 passed，0 ignored |
+| `validate-review-fixes.ps1 -CleanCheckout`，使用本次源码构建的开发 CLI | 10 checks passed；2000 条隔离扫描夹具，无实际音频输出 |
+| 中英文、小窗口 1080×700、100%/200% 新设置截图检查 | 通过；底部预设操作、关闭按钮可滚动访问 |
+| Windows 字体发现 | 实际发现 257 个已安装字体名称 |
+
+上表 71 个 Rust 测试不重复计算其隔离子进程的 1 passed。配置覆盖默认系统语言、显式语言保留、异常颜色/预设恢复、持久化往返；桌面覆盖模块颜色继承和恢复、底色不受影响、主题切换保留字体/配色、预设增改删与加载、连续语言修改后关闭仍保存 `system`、配置写锁争用时字体/配色回调仍返回且关闭保存最终值。首轮发现原生 ComboBox 的 `current-value` 写入不会改变选中项，已改为 `current-index` 并检查选中字体模型；最终日志无该警告。字体扫描仅在首次进入通用设置时于后台运行，读取字体期间不持有界面筛选锁。
+
+最终证据：`.rust-validation/appearance/fmt-final.log`、`clippy-verified.log`、`core-tests.log`、`desktop-verified.log`、`review-regression.json` 与 `screenshots/`。旧 `doc/Rust_Review_Regression.json` 已保持原内容，本次隔离报告单独保存。配置安全脚本跳过真实旧库只读拒绝/整库哈希检查；没有打开工作库、修改源音频或发起服务器请求。
+
+范围选择：core 设置契约及桌面/CLI 消费者本次重新检查。`e19f4d0` / `b8b3e22` 与下节 1.0.2 记录中的数据库、扫描、Metadata 写入、音频后端和 IPC 基线对本次未变化的存储/租约/播放实现仍适用；本次只复用其机制，没有重跑整个 workspace、百万条基准、真实 ASIO 硬件或 Mac/Linux 原生验收。桌面偏好采用现有后台写入及关闭保存，并新增针对性争用回归；没有删除任何正式测试。
+
+本次没有打包、部署 beta、发布或更新 `local_release/`。缓存清理通过，移除 **31.33 GiB 逻辑大小**的已核验归属编译中间文件；目标中保留 2.72 GiB 最终产物/元数据。结果记录于 `.rust-validation/appearance/cleanup.json`，最终二进制、截图及日志保留。
+
+## 1.0.2 发布前 IPC／OpenAI 补修（2026-11-16）
+
+对 beta `944bdf3` 相对 main 的独立审查发现：显式 IPC Load 当前选中素材会取消在途 Waveform，而状态观察因素材仍被选中跳过替代渲染。补修保留过期任务取消，并按新的音频 generation 补发渲染；真实解码、Slint 排队发布回归同时检查同素材重载和异素材旧结果拒绝。
+
+用户报告官方 OpenAI URL 下的通用配置错误。该 URL 本身有效；密钥尾随换行的本地拒绝路径已由隔离 HTTP 夹具复现并修复，内部控制字符继续拒绝。官方 Chat 请求按其 API 使用 `max_completion_tokens`，其他兼容供应商保持 `max_tokens`；新增固定字段诊断，不含输入值或密钥。未持有原失败草稿／密钥、未执行真实付费 API，不能将可复现路径认定为用户当时唯一原因。
+
+Windows 新源码为 `87a994edd6158ae3ac45145613b00f4fb2978a38`，Rust 1.97.1 MSVC；desktop 使用 ASIO SDK 2.3.4，remote/server 使用 no-default-features。格式检查通过；desktop/AI ASIO 与 remote/server no-default-features 的 all-targets strict Clippy 均通过。外部依赖、工具链和 feature 选择未变，Cargo.lock 只更新 11 个工作区 package 的版本。
+
+| 本次定向测试 | passed | ignored |
+| --- | ---: | ---: |
+| audiolib-ai lib | 55 | 0 |
+| desktop `controller::ipc_load_tests` | 4 | 2 |
+| desktop `controller::search_tasks::tests::ai_search` | 37 | 37 |
+| remote AI relay lib | 9 | 0 |
+| server `ai_relay` integration | 9 | 0 |
+| 合计（不重复计算子进程） | 114 | 39 |
+
+ignored 均保留原含义，不计为通过。桌面新回归覆盖无模型发现、剪贴板密钥、失败保存不落盘、有效保存和跨端点凭据隔离。原始检查证据在本次隔离源码目录的 `.rust-validation/local-checks/` 与 `.rust-validation/release-102/`；严格 Clippy 的单阶段报告仍标记 format/tests 为 not-requested，格式与测试通过由上述独立记录证明。
+
+下两节 `e19f4d0`／`b8b3e22` 开发验证的原身份继续适用于未改变的 core/db/audio、扫描／Metadata／库管理和 UI 布局实现；本次没有改变其写入顺序、租约、存储或关闭契约。UI 布局原组合为 192 passed、2 ignored，保留失败后的修复记录；未为了新版本重复全工作区、ASIO 硬件或旧库 fixture 验收。新公共 AI 错误类型的实际消费者已经重新检查。Mac/Linux 原生检查、beta 环境、最终 main/tag 产物验收及固定安装仍按 [1.0.2 发布记录](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Release_1.0.2.md) 分别完成和记录；本节不是已发布证明。
+
+## 主界面与主题审查（2026-11-16，1.0.1 开发工作区）
+
+基于 `e19f4d0` 的开发工作区，修复九项布局、控件输入及辅助功能问题，见 [审查修复记录](Rust_Review_Fixes.md#主界面与主题边缘情况2026-11-16开发工作区)。本轮没有打包、发布或更新 `local_release/`，所有窗口、合成音频展示及设置均来自隔离测试，未使用工作库或源 WAV。
+
+Windows Rust 1.97.1 MSVC、Slint 1.17.1、已校验 Steinberg ASIO SDK 2.3.4。最终 `cargo fmt --all -- --check`、桌面包 ASIO all-targets strict Clippy 和定向 UI 回归通过。UI 组合证据为 **192 passed、2 ignored**：`final-ui.log` 中 191 项通过，最后一项 Studio 大字号用例修正夹具后在 `dock-fixed.log` 单独通过，没有重复计数或将原失败报告改成成功。最终静态检查日志为 `.rust-validation/local-checks/8eb72c801729459aa396e828ee8485d6/`；UI 命令、原失败、定向诊断和软件渲染截图保留于 `.rust-validation/gui-review-20261116/`。
+
+实际范围包含主题/字体与通用控件、响应布局和窗口宽度偏好、面板拖动、原生重复键适配、菜单/模态与结果行输入、搜索任务及 AI 面板、Studio 切换/试听和 Waveform 选择等现有 UI 测试。覆盖 Default、Studio、Default v2、中英文、1080×700 与常规窗口、100%～200% 应用内缩放，以及 10/13/24 等字号；新的 Studio 可达性用例逐一检查 150%/200% 与 13/24 字号组合，最右操作实际可点击，Tab 可显示并激活左侧播放按钮。已检查三个主题的代表性主界面和小窗口加载/错误状态截图。
+
+首轮回归暴露隐藏侧栏仍保留布局宽度，已改为零宽度并保留原生列表；滚动位置保留回归通过。另有旧结果行测试误点独立收藏格，以及拖动状态测试仍查询旧可访问标签，现改为实际行主体和状态栏可访问描述，并增加收藏不能选中/试听行的独立检查。最终唯一失败是 Studio 夹具在主题的两阶段视口恢复结束前请求最大滚动，被旧位置覆盖；有界等待恢复后，保留原边界、点击与键盘断言并通过。此前的 GNU 宿主 `dlltool` 缺失和新测试浮点类型推断错误均未计为通过；仅在本次检查进程中选择 MSVC，没有改全局 Rustup 或仓库工具链配置。
+
+两项 ignored 分别为需要交互式 Windows 桌面的连接编辑器入口和显式 Waveform 指针 PNG 导出入口，均未计为通过。原生重复键适配覆盖映射和真实 Slint 控件合成交互，未声称已执行物理键盘/不同系统 DPI 或 macOS/Linux 原生 GUI 验收；Ctrl+Alt/AltGr 特殊组合继续保留后端路径，不在适配器修正范围。
+
+本轮只改变桌面呈现、UI 偏好宽度换算及窗口输入适配，未改变配置写入 worker、Metadata 保存、数据库/迁移、音频引擎或 IPC 协议。未变化模块沿用下节全面审查的原通过基线及原身份，未重跑 CLI、core/db/audio/server/remote 功能套件、百万记录基准或发布验收；桌面相关调用及交互已纳入上述检查。
+
+全部检查与截图检查结束后，统一执行一次受管 `Intermediate -MaxGiB 0` 清理，通过并删除 `29,785,315,401` 逻辑字节（约 **27.74 GiB**），保留 `2,919,562,257` 字节（约 2.72 GiB）的 profile-root 最终产物等非候选内容。没有终止进程或触及 SDK、安装和应用数据；逻辑大小不表示精确物理空闲增量。清理证据为 `.rust-validation/gui-review-20261116/cleanup.log`，未对已完成清理重复扫描。
+
+## 全面审查修复的开发验证（2026-11-16，1.0.1）
+
+基于 `a5a587d` 的开发工作区修复，问题与实现见 [审查修复记录](Rust_Review_Fixes.md#全面审查修复2026-11-16101-开发工作区)。本轮为源码修复验证，不是发布、打包或固定安装验收。Windows Rust 1.97.1 MSVC；客户端/audio 使用已校验 ASIO SDK 2.3.4，server/remote 使用 no-default-features；所有写入使用自有临时库、音频、缓存或配置。
+
+最终格式检查、core/db/audio/desktop/CLI ASIO 组合与 server/remote no-default-features 的 all-targets strict Clippy 均通过。以下是定向命令的组合证据，未执行全工作区功能套件；嵌套子进程摘要不重复计数。
+
+| 实际测试范围 | passed | ignored |
+| --- | ---: | ---: |
+| core lib，包含大小写敏感 URL 前缀 | 204 | 0 |
+| db `vendor_import`、`tag_term_tests`、`source_tags_search` | 45 | 0 |
+| audio lib / ASIO，包含大回调、Seek、EOF 与网络预缓冲 | 192 | 4 |
+| remote lib，包含流、下载、续传、身份与缓存复用 | 322 | 0 |
+| server `auth::tests`、`security`、`api`、`ai_relay` | 101 | 1 |
+| desktop / ASIO 的 IPC Load、source-transition、remote-output、source-consistency 模块（含提交前 CR 补测） | 33 | 33 |
+| 合计 | 897 | 38 |
+
+ignored 未计为通过，包含隔离子进程入口、fixture 导出和真实 BOOM/SMED 素材入口。首次 auth 回归发现新增严格校验与派生 Default 的版本 0 冲突，导致缺少 `tokens.json` 时首次创建失败；改为版本 1 的显式 Default，并补首次创建/验证/重载回归后，重跑格式、server/remote strict Clippy 及整个 auth 模块通过。未变化的 core/db/audio/remote 通过项保持原结果，没有重启这些套件。全部日志和逐项命令保留于 `.rust-validation/review-fixes-20261115/`，原失败记录没有覆盖为成功。
+
+提交前独立 CR 发现：旧 Slint 选择回调通过入口检查后仍可能在 Metadata 捕获处等待，IPC Load 已确认 B 后，旧回调继续发布 A 的 reload。补修在捕获结束后持 admission 重验代际并原子发布 selected/reload/job；新增真实 Slint 队列与 Metadata mutex 的确定性回归，同时验证当前备注落盘。`check-local.ps1 -Package audiolib-desktop -Bin AudioLibExplorer -TestFilter controller::ipc_load_tests -Asio -CleanBuildArtifacts:$false` 的格式、strict Clippy 和 3 项测试通过；source-transition/remote-output/source-consistency 再跑 30 项通过。上述 33 passed / 33 ignored 替代原桌面 32 / 32，没有将重跑或嵌套子进程重复计数；其余 864 passed / 5 ignored 的源码、feature、工具链与调用契约未变，复用原证据。CR 日志为 `.rust-validation/local-checks/47d6198c893a47b09068db8256965eb7/`，首次新测试格式失败保留在 `ad37f30af2624117b86c8a0ccc49f217/`，统一格式后通过；原和补修两轮的检查身份分别保留。
+
+`test-build-environment.ps1` 与 `test-build-artifacts.ps1` 合成回归通过；后者确定性地在 `deps`/`.fingerprint` 已被删除后模拟编译器出现，并验证重新续跑、编译器摘要变化/越界证明/All 模式拒绝，以及最终 EXE/PDB 和未知 owner 字段保留。证据分别位于 `%TEMP%/AudioLibBuildEnvironmentTest-240ab4da21894962babfe4ef08e6303b/` 和 `%TEMP%/AudioLibCacheTest-5f68f4ed899848d2a09e0ded79704124/`。
+
+首次修复源码的 desktop/CLI ASIO 开发版构建通过，实际 EXE 位于受管 target 的 `x86_64-pc-windows-msvc/debug`。对这两个新 EXE 执行 `validate-library-management.ps1`（10 项）、`validate-review-fixes.ps1 -CleanCheckout`（10 项）和 `validate-playback-ipc.ps1 -CleanCheckout`（20 项），均通过。验证保留用户标注、库身份、源 WAV 字节与客户端播放历史，覆盖跨实例写入/扫描排他、真实静音 WASAPI 播放和受控关闭；不把设备报告的缓冲当作声学延迟测量。首轮三个脚本各只运行一次，没有打包、安装或更新 `local_release/`。
+
+提交前 CR 补修后，单独重建 desktop ASIO 开发版，再对更新后的 EXE 执行 `validate-playback-ipc.ps1 -CleanCheckout`，20 项通过。CLI 和两项库管理/跨进程数据库验证的实现、配置及数据边界未变化，复用其原通过结果；未重跑无关套件。补修构建证据在 `.rust-validation/cr-beta-20261116/`，播放脚本的独立新运行记录在上述逐项证据目录中；独立复核未发现剩余 P1/P2。此处仅记录开发验证，不代表 beta 环境部署。
+
+首次修复验证结束的 `Intermediate -MaxGiB 0` 维护成功：删除逻辑字节 `43,019,516,385`（约 40.06 GiB），保留 `2,919,512,593`（约 2.72 GiB）的最终 EXE/库/PDB 等非候选内容。所有选定中间文件均已清理，没有强制终止进程或扩大删除范围；逻辑大小不是精确物理空闲增量。实际清理记录及原始验证日志仍在上述私有证据目录，未对已完成清理再做一次扫描。
+
+CR 补修产生的新中间产物在定向检查、桌面构建和 IPC 验收结束后统一再清理一次：`Intermediate -MaxGiB 0` 通过，删除 `26,995,430,332` 逻辑字节，保留 `2,919,562,257` 字节的最终产物等非候选内容。没有重扫原已清理结果；这是补修重新编译后的独立清理周期，未终止进程或触及 SDK、安装和应用数据。
+
+稳定基线采用 [v1.0.1 发布记录](Rust_Release_1.0.1.md) 的 `21a0e1c` 原身份；`a5a587d` 至本工作区的 AI、Windows、IPC、update 源码及 Cargo.toml/Cargo.lock 均无变化。保留其已通过的 update 40 项、Windows 33 项及相关平台发布证据；受修改公共调用链影响的客户端、CLI、server 与 remote 已重新纳入上述检查。不重新执行无关发布、迁移、权限、全量扫描或百万记录性能验收。当前 Windows 结果不代替 macOS/Linux 原生锁、真实 ASIO 设备或按钮到声学输出延迟测量。
+
+## 本机构建目录与成功后自动清理（2026-11-14）
+
+基于 `6e4ea1d` 的工作流脚本变更。Windows 开发检查和 release 构建默认解析到本机固定磁盘 `%LOCALAPPDATA%/AudioLibExplorerBuild/<checkout-hash>/target`，构建期间的 `TEMP`/`TMP` 同步到该 target，退出后恢复；独立打包和验证脚本使用同一解析规则。工作区已有的其他 Rust 改动保留，本节不为这些改动提供验收结论。
+
+PowerShell 语法检查、`git diff --check`、`test-build-environment.ps1`、`test-validator-build-routing.ps1`、`test-development-pipeline.ps1`、`test-build-artifacts.ps1`、`test-release-pipeline.ps1`（All）、`test-package-boundary.ps1` 和 `test-server-package.ps1` 的合成回归通过。覆盖本地/显式/相对目录、所有权及链接拒绝、环境恢复、成功清理/失败保留、占用和租约、最终 EXE 保留、清理后的 build/交付收据复用，以及客户端/服务端包边界。目录与验证路径辅助测试另外通过 Windows PowerShell 5.1 兼容检查；自动清理执行仍要求 PowerShell 7.3+。
+
+`windows-local` 的实际 Plan 预览解析为 C 盘的 `%LOCALAPPDATA%/AudioLibExplorerBuild/<checkout-hash>/target`，在 install 后列出清理；只读 `release-assets` 预览不含清理。预览未创建该构建目录。清理器以 `Intermediate -MaxGiB 0` 删除中间目录和 tmp，保留最终 EXE/库/PDB；下一次实际编译需要重新生成依赖缓存。未运行 Rust 编译、应用回归或重新安装；脚本路由变更按工作流验证范围检查，不重跑未涉及的应用功能矩阵，也不触发真实缓存扫描。
+
+清理与续跑证据：`%TEMP%/AudioLibCacheTest-c7ca4b2e01a043d2ae4f44aff762142d/`；完整管线路由证据：`.rust-validation/release-pipeline-tests/fca7365385f44388b8ba6ae95c1a317f/repo with spaces/`。首次新增清理收据复用测试发现 PowerShell 普通 hashtable 参数顺序导致身份不稳定，改为 ordered dictionary 后通过；原失败证据保留在自有临时目录。最终审查补充了独立初始化锁和双进程首次启动回归，PowerShell 7/5.1 helper 验证通过，确保并行构建不会读到部分归属标记；该修复不改变已经通过的显式 target 路由及包边界行为。
+
+## 0.8.4 开发与平台交付（2026-10-29）
+
+发布基线为已经发布的 `v0.8.3`（最终提交 `f8c213f`）；其正式包、本机固定安装及人工验收结果见对应 GitHub Release。0.8.4 保留 API v1、schema 8 和原存储格式，新增 Linux x64 与 Docker 双架构交付，并修复侧栏箭头。
+
+箭头旧实现使用 `transform-rotation`，但固定的 Slint 1.17.1 软件渲染器旋转操作尚未实现，展开状态变化后图标仍朝下。当前改为按状态选择两张统一细线、圆角的 12×12 SVG。Windows 工作区格式、桌面 all-targets 严格 Clippy 和六项侧栏回归通过；新增回归在 1×/1.5× 实际渲染中检查展开/收起图标的方向，并保留已有键盘、模态和分区布局覆盖。展开与收起的截图已经查看，原目录行、筛选和高度持久化契约不变。
+
+Linux arm64 正式工具扩展的四个脚本语法检查与 Windows 合成服务端包边界回归通过；发布资产验证器的 41 项离线回归通过，覆盖历史四/六项及 0.8.4 十二项、缺少新增平台包、命名、重复、标签身份和摘要拒绝。Docker release 文件的 YAML 与 RUN shell 语法检查通过。实际 OrbStack 导出包含 OCI/legacy 混合元数据，最初按预期在加载前拒绝；生产端现仅重建明确的单镜像 manifest/config/引用层，校验 config digest 与解压层 DiffID，并删除 OCI 索引、attestation 和无引用 blob。49 项离线 Docker 回归通过；ARM64 实际镜像的版本/提交、鉴权、RIFF 206、非 root/只读边界、卷持久化、SIGTERM/restart 和缺库 unhealthy 验收通过，日志保持私有。以上结果不代替 Linux/Docker 的实际构建和运行验收。
+
+初始候选 `cde2ed0` 已通过 `tools/check-local.ps1 -Asio`：默认及 ASIO 两种配置分别为 87 个顶层目标、1812 passed、0 failed、164 ignored，嵌套子进程摘要未重复计数；日志为 `.rust-validation/local-checks/777c01d819b74c3aaa8d0d361439035b/`。Mac 候选的严格桌面 Clippy、六项侧栏测试、原生签名、完整隔离启动与退出保存验收通过。Windows `f526a80` 候选构建、1247 文件兼容/隐私边界、完整便携验收及固定 `local_release` 的 1249 文件哈希、CLI 版本和隔离启动通过，另行安装了 `0.8.4-0` beta。Linux ARM64 的 server/db 严格 Clippy、all-targets 功能测试、原生包和 ABI、合成 WAV fixture 通过；AMD64 的 server/db 功能矩阵、包验收及 ABI 通过；x64 updater 的严格 Clippy 与 26 项测试另行通过。Docker AMD64 构建、离线加载和完整运行验收也通过，两个架构的测试容器/卷均清理成功。上述结果绑定候选应用代码，最终提交仍须重嵌版本身份并重新打包与运行验收；不重复未修改的功能矩阵。Linux amd64 在 ARM64 OrbStack 上执行时必须记录仿真条件，不能声称真实 x86_64 硬件覆盖。正式 Docker 包仅消费已验收的公开 Linux payload，不从开发工作目录构建发布镜像。最终提交产物、beta 人工验收、发布及固定安装结果以对应 Release 的说明和实际产物为准。
+
+## macOS 客户端发布准备（2026-10-29，0.8.3）
+
+本轮将 macOS arm64 客户端加入发布范围，补齐 per-user 数据目录、beta/rc 数据隔离、原生文件选择与启动错误提示、Finder 定位、CoreAudio 设置及手动更新入口。Windows 的偏好目录和既有更新包边界保持原样；服务端不使用客户端新增的数据目录解析器。
+
+Windows 默认配置的 core/desktop/windows/cli 四包 all-targets 严格 Clippy 与测试通过：587 passed、0 failed、149 ignored；desktop/cli 的 ASIO 配置严格 Clippy 与测试通过：424 passed、0 failed、149 ignored，使用已校验的 SDK 2.3.4。纯行为测试覆盖 Mac 路径选择、合法/损坏包标记、beta 覆盖及跨平台音频设置适配，但不冒充这些分支已经在 Mac 原生执行。前一轮候选的全工作区默认/ASIO 矩阵作为未受修改子系统的基线复用，本轮按影响范围复跑。忽略项仍是子进程入口及需专项环境的用例，未计入通过。
+
+新增发布资产验证器的 34 项合成回归通过；Mac ZIP 边界验证器的 19 个实际归档用例通过，包括精确大小写、Unicode 规范化与冲突、路径逃逸、符号链接、权限和私有文件拒绝。三个 Mac PowerShell 脚本语法检查通过。普通 CI 与 verify-only release workflow 不承担原生运行验收。
+
+SSH 恢复后已在 Apple Silicon、macOS 27.0.1、Rust 1.97.1 原生环境执行验证。首次检查实际发现 Windows 测试导入范围、关闭测试缺少隔离 backend、Mac 文本导航快捷键及可恢复 CoreAudio 通知分类问题；原失败日志保留，修复后按影响范围重跑。未修改的 core/db/CLI 在 `46731b7` 通过；audio、407 项桌面测试的组合证据以及其余包分别绑定 `32c03ca` 和 `2e4c62f`。同一 87 个顶层测试目标去重合计 1801 passed、158 ignored，原失败项均由修复后的回归通过；10 项 responsive 重跑及嵌套子进程摘要未额外计数。全工作区基线和当前受影响包的严格 Clippy 通过，不将组合证据描述为最终提交单次全量运行。
+
+新回归还覆盖 CoreAudio 欠载计数、非致命优先级通知、真正设备错误的粘性失败状态，以及原生退出夹具的所有权拒绝。Windows 默认/ASIO 的 audio/desktop/windows 严格 Clippy、音频测试及受影响的关闭/夹具/滚动交互回归通过。原生测试链接器曾提示 debug 测试程序的 `__eh_frame` 超过 compact-unwind 编码范围；测试通过不构成真实声学性能测量。
+
+`ddda976` 将包标记迁入签名资源目录；新增三项隔离文件系统回归通过，Mac core/CLI 复跑合计 158 passed（其中 core 138），Windows core 140 项通过。当前组合矩阵去重为 1804 passed、158 ignored、87 个顶层目标。初次签名因版本标记误放入代码目录而失败，修复后重新构建和打包；旧失败 stage 保留。
+
+该提交的 Mac arm64 release 构建、ad-hoc 签名、两个标记的资源 seal、Mach-O/系统依赖、包边界与完整原生合成运行验收通过。真实 `NSApplication terminate:` 后，通过 CLI 回读确认 dirty Metadata 备注已经落盘；还覆盖空库首次启动、合成 WAV、中文界面、坏偏好诊断、只读 app/CWD、临时 HOME 默认 beta 目录和导入 ASIO 设置的 CoreAudio 启动。候选证据保留于 `.rust-validation/release-083/native-8b14a8ef98f643a4b59811ee3d336b2b/`，不是最终 main/tag 产物证明。
+
+截至上述候选记录，人工 GUI/声学播放、完整 beta 流程、最终提交产物及发布后的固定安装同步仍待完成。`MACOS_README.md` 记录原生命令和验收限制；最终验收结果以对应 GitHub Release 为准，不能把 `-StructureOnly` 或 Windows 结果记为 Mac 运行验收通过。
+
+## 0.8.3 发布准备（2026-10-28）
+
+以已发布的 `v0.8.2` 为基线，工作区及 10 个包的版本同步为 0.8.3；API `/api/v1/`、schema 8、快照兼容范围和完整存储格式保持不变。两项独立 CR 未发现阻止提交的问题；侧栏交互已经人工界面验收。
+
+`tools/check-release.ps1 -Tag v0.8.3 -BaseTag v0.8.2` 与锁文件元数据检查通过。准备提交 `37a6c18` 已完成 `tools/check-local.ps1 -Asio`：格式检查、默认及 ASIO 配置的全工作区/all-targets 严格 Clippy 与测试全部通过。两种配置各 87 个顶层测试目标、1791 passed、0 failed、164 ignored；每套日志中两条嵌套子进程摘要均未重复计数。ASIO 使用已校验的 Steinberg SDK 2.3.4。
+
+每套 164 个 ignored 中，143 个是子进程或 fixture 辅助入口；其余 21 项需要交互式 Windows、静音输出、真实服务器/BOOM SMED WAV/v6 快照、完整库或性能专项环境，或用于 fixture 导出。这些入口未计入通过；部分辅助入口对应的人工父用例未运行，真实 ASIO 硬件输出也未据此验收。完整日志保留于 `.rust-validation/local-checks/23d329dc6fad43599f7312b71376b898/`。
+
+本次版本的 Windows 候选构建、打包与固定安装遵循 AGENTS.md 的顺序和隔离数据要求，实际便携启动结果由 `doc/Rust_Portable.json` 记录。下方 0.8.2 开发验证不冒充 0.8.3 发布验收。beta 服务端刷新、客户端同步/流读取冒烟、音量与服务器同步人工清单、Mac arm64 正式产物仍需绑定后续候选或最终发布提交。
+
+## 左侧目录分区折叠与高度调整（2026-10-28，0.8.2）
+
+基于 `5688876` 的工作区变更。Folders 与 Libraries 标题独立展开/收起；双展开时拖动水平分隔条或用上下方向键调整高度，单展开时利用剩余空间。展开状态与高度比例通过既有偏好写入流程保存，保留目录/音效库筛选、选择与目录滚动位置。
+
+Rust 1.97.1 MSVC 下，格式检查、受影响 core/desktop 包的 all-targets 严格 Clippy 与 `git diff --check` 通过。core 全部 130 项测试通过；桌面新增 5 项交互测试及原有 responsive layout 10 项、pane review 4 项、window layout 4 项、search task UI 9 项，共 32 项通过。覆盖中英文、不同界面缩放、小窗口、鼠标/键盘、模态禁用、比例恢复及滚轮位置保留。本轮未运行无关的工作区测试、真实音频硬件或百万记录性能验收。
+
+## 0.8.1 共享专辑与原始 Metadata TEXT（2026-10-28，新候选待验收）
+
+当前可写目标为 schema 8 / `ale-s8-cld1-t3-m2-p1-a1`，仅增加共享专辑
+`album_entities=1`，Metadata 保持原始 JSON TEXT，快照外层 zstd 保留。
+用户已选择暂缓 Metadata 压缩；新库、扫描、迁移输出和新服务端快照不创建压缩值。
+旧实验 `a1-z1` 只保留严格只读兼容和受保护的 owned TEXT 转换入口。
+
+已完成的 TEXT 证据分别绑定原生迁移提交 `7f1dfda` 和 Windows 候选
+`4c468dd`。Windows 默认配置的全工作区严格 Clippy、全部 target 测试在
+`7f1dfda` 通过；新增取消检查后，完整 ASIO 配置在 `4c468dd` 通过，包含
+无 BLOB 行时仍响应取消的新回归。随后默认配置的 db/remote 全 target
+严格 Clippy、两项 `legacy_metadata_budget` 回归和全工作区格式检查通过。
+这是默认全量基线、当前 ASIO 全量和默认定向差异检查的组合证据，不宣称
+取消检查修改后重新执行了默认配置全工作区测试。
+
+`4c468dd` 的正式 Windows release 构建、portable 打包，以及库管理、
+review-fixes、播放 IPC、桌面关闭和 portable 启动七步均以实际进程退出码 0
+完成。私有汇总器曾因 SHA256 大小写比较错误报失败；严格检查 64 位十六进制
+并统一摘要大小写、精确匹配文件名后，复核原日志、源码和产物身份通过，
+未重写原失败记录，也未重复已通过的构建与安全测试。
+
+Mac arm64 使用匹配的 `7f1dfda` CLI，按显式离线 plan/apply 完成 schema 7→8
+迁移和独立 verify：909,342 条音频、20,248 个文件夹、6,910 个共享专辑，
+无活动迁移标记；beta 保持停止，生产库及原文件访问授权链指纹不变。
+该 beta 的只读 SQLite online backup 已独立取得并验证，不等同于服务器启动、
+客户端完整同步或人工 beta 验收。
+
+Windows 对迁移前备份与迁移后只读快照，按音频 ID 逐条比较实际 TEXT 的
+UTF-8 字节、长度和摘要，全部 909,342 条原始 Metadata 一致；两库均为
+909,342 个 TEXT 值，目标压缩策略为 0。数据库主文件由 10,611,302,400
+变为 10,643,787,776 字节，增加 32,485,376 字节（约 0.306%），输入数据库
+及 WAL 条件在测量前后不变。本次共享实体调整未得到下方实验的 49.11% 压缩。
+同参数 zstd level 3 / 8 threads 的只读体积测量通过：旧库 950,903,523 字节，
+TEXT 库 959,144,742 字节，增加 8,241,219 字节（约 0.867%），源文件 stat
+前后不变。这是压缩输出大小，未测实际网络同步耗时。图片本身不写入 SQLite、
+FTS5 或数据库快照；新增专辑归属、索引和查询仍有空间及计算成本，不能据此
+宣称封面功能完全没有开销。
+
+真实库的原生搜索使用同一组 100 查询，按 schema7、TEXT、TEXT、schema7
+顺序执行，909,342 条记录的原始结果如下。Metadata 全量核对先于计时，
+因此 OS 缓存已暖；结果页采用 DataProvider 计时，含目录分面为顺序调用计时，
+均排除进程启动和 provider 打开。
+
+| 顺序 | 结果页 P95（ms） | 含目录分面 P95（ms） |
+| --- | ---: | ---: |
+| schema7-a | 98.9516 | 176.2659 |
+| TEXT-a | 102.7350 | 178.0795 |
+| TEXT-b | 101.3661 | 177.4423 |
+| schema7-b | 99.7523 | 176.9803 |
+
+补充的原生 `album_facets` 测量在同一份已验证 TEXT 副本上通过：空查询、
+`wind`、`金属` 各 100 轮，专辑/匹配计数均稳定；暖调用 P95 分别为
+27.2540、43.7681、0.2222 ms，首次调用分别为 29.8088、105.5711、0.5092 ms。
+空查询覆盖全部 6,910 个专辑和 909,342 条记录。计时仅含专辑 SQL 与 owned DTO
+构造，排除 provider 打开、前置检查和 GUI/图片；共享 provider 和已读索引
+不构成磁盘冷缓存条件。源库、WAL 和 journal 的 stat 条件前后不变；这项
+测量不替代已单独完成的 Metadata 逐字节核对。
+
+前述 ABBA 是单轮暖缓存后端结果，不是冷启动、GUI、专辑侧栏、封面、网络或
+播放延迟，也不足以单独证明统计显著的性能变化。独立 1,000,000 条合成记录
+runner 以退出码 0 完成，结果页 P95 110.8558 ms、含目录分面 P95 200.1038 ms，
+原始计时低于 **P95 latency <500ms for 1M+ records** 目标。但主文件
+1,012,006,912 字节之外仍有 260,524,112 字节非空 WAL，最终 helper 在
+后置物理 TEXT 审计前拒绝继续，整体状态为失败；未 checkpoint 或删除 sidecar。
+不能将这些计时写成百万库自包含快照、物理格式审计或完整性能验收通过。
+
+前一 `4a0ee72` 阶段在上述基线上新增 SMED 封面解析，当时仍需补齐新候选
+验收；上述迁移和搜索记录不冒充这一提交的重新实测。当时尚未完成本轮 beta
+服务刷新、客户端 smoke 或人工 GUI 全流程；后续目录候选进度见下节，正式 Release 未发布。
+下方压缩实验记录仅适用于已暂缓的候选；无关源码与环境未变的结果按验证范围
+复用，受修改影响的检查重新执行。最终发布结论以本版本 Release 的验收说明为准。
+
+### BOOM 封面兼容调查（2026-10-28）
+
+只读、有界 Range 采集跳过原 WAV 音频 data，仅保存 Metadata 和用静音帧
+重建的自有测试夹具。Alien Life 的 ID 1、2、3 同时含 ID3 APIC 和 SMED
+`Picture type="NSData"`，三条均为同一张 1024×1024 JPEG；携带正确库身份的
+旧 0.8.0 服务接口均返回 200，响应含正确的 `X-Library-Id`，旧 0.8.0 GUI
+复查可见三条封面。这不能解释或否定此前“只有第一条显示”的现象，客户端
+当时的选择、请求和缓存状态仍需对应证据。
+
+P-51 Mustang 样本 ID 72829 没有 ID3 图片，仅在 SMED 中含 512×512 JPEG，
+旧服务接口返回 404。`4a0ee72` 新解析器的真实 tag 夹具测试已通过；以下为部署前
+调查记录，后续真实目录接口验证见下节。新增 Windows 集成回归已通过：先扫描无图代表，再扫描同专辑
+的 SMED-only 成员，直接 HTTP 与真实 loopback `RemoteClient` 的单文件及
+共享专辑取图均返回有效图片，200/304 身份、缩略图、源文件不变和数据库检查
+均通过；纯合成 fixture 与显式提供的真实 P-51 tag fixture 分别运行，服务端
+全部 target 严格 Clippy 通过。采集前后原文件大小及服务端文件身份信息保持一致，未下载
+原音频样本，也未修改素材、服务配置或现有封面覆盖缓存。
+
+### 直接父目录封面候选（2026-10-28，beta `0262003`）
+
+该候选保留共享 Album、schema 8 和原始 Metadata TEXT，不启用压缩。自动取图、
+手动指定/隐藏及恢复默认均按专辑内 WAV 的直接父目录区分；目录恢复标记阻止旧
+全专辑选择重新生效，旧偏好保留供其他目录只读继承。
+
+Mac arm64 的相关原生检查及 server/CLI 构建通过，随后使用正式
+`beta-refresh --no-build` 完成 beta 刷新：健康接口为 `ok`、提交 `0262003`、
+schema 8，配置根的真实 206 读取通过；原有五个 launcher/启动脚本/配置/token/plist
+授权链文件摘要保持一致，生产 schema-7 实例未更新。本次没有迁移数据库或重新授权。
+
+真实 HTTP 验证覆盖九条已知记录：Construction Kit 三条、Designed 五条与 P-51
+一条，返回有效 JPEG；CK 与 Designed 在同名 Alien Life 下返回各目录自己的不同
+海报，P-51 的 SMED-only 图片正确。这是九条样本的实际结果；图片解码与 HTTP
+成功不代替 Windows GUI 或实际音频输出验收。
+
+Windows 默认配置相关包的严格 Clippy 通过；数据库专辑 37 项、remote 目录封面
+10 项、server 目录封面 4 项，以及修正目录语义和窗口重开顺序后的 desktop 管理
+17 项通过。先前失败记录保留；桌面父回归串行执行，避免隔离 CPAL/Slint 实例
+并发争用。`19ab068` 的默认与 ASIO 全工作区结果仅为历史基线，不宣称目录候选
+重新执行了这些全量检查。当前候选的 Windows 正式打包及安装验收、客户端 smoke、
+人工 beta 全流程与正式 Release 仍待完成，不能由上述定向结果推定通过。
+
+## 暂缓的 Metadata 压缩实验（2026-10-28，历史证据）
+
+以下实验格式为 schema 8 / `ale-s8-cld1-t3-m2-p1-a1-z1`，未正式发布。
+该结构实验发生在 0.8.1 发布前，前一 schema-7 候选的产物与人工 beta 结论
+未被用于替代此次验收。
+实施阶段已通过 core 127 项、Metadata codec 5 项、专辑 29 项、remote 262 项
+（首轮失败修正后定向复测）、服务器封面/兼容/升级 12 项、CLI 20 项；
+桌面旧有封面定向回归 12 项、专辑条件绑定 5 项与旧源到原生实体的偏好迁移回归通过。
+新增导入身份事务提交/job 保存中断后的恢复、验证及回退两项通过；STRICT TEXT、
+唯一索引和 COLLATE 策略保留原语义。个人工作区读取格式 1、保存格式 2，
+阻止旧程序忽略新增条件。默认及 ASIO 全工作区严格 Clippy 已通过，完整 ASIO
+工作区全部 target 测试通过，桌面为 377 项通过，隔离辅助用例由父测试执行。
+默认配置按原始通过记录及修正后的定向回归续跑，失败记录保留。该实验候选已
+停止晋级；其打包及人工结论不能替代 TEXT 候选，最终发布结论以本版本 Release
+的验收说明为准。
+
+Mac arm64 原生 core、db、remote 严格 Clippy 和全部 target 测试通过。
+server 原有两项历史格式 fixture 经实际 schema-v5 检查替代后定向通过，
+其余已通过单元结果、后续全部 binary/integration target、最终严格 Clippy
+共同组成原生验收。续跑证明只涉及桌面变化和 server 测试模块，核心业务代码
+未变，原失败日志未改写。原生 CLI/server release 构建及服务器包隔离启动、
+哈希、健康接口、schema 8 能力检查通过；真实 Mac beta 流程未通过，见下述超时记录。
+
+909,342 条记录的自有副本已通过迁移后独立 verify；原始副本大小及精确修改时间
+不变。全部 Metadata 按 ID、原始字节长度和解压 UTF-8 字节逐条比较一致，
+累计摘要为 `350a6ba397f82bf1ae9d2528222958580e5e1471d24ece1b6cdd8d3d547c275e`。
+SQLite 从 10,611,302,400 降至 5,400,199,168 字节（49.11%）；Metadata 值的
+物理字节减少 77.35%，6,910 个共享实体覆盖全部成员，孤立归属为零。
+早期演练使用的旧回填 recipe 已被索引修复替代，因此该演练不用于报告最终
+迁移速度；已索引回填的真实 Mac beta 迁移未完成验收。
+
+9800X3D / Windows 本机 SSD、暖 OS 缓存、相同 100 查询混合的 ABBA 对照中，
+结果页 P95 为旧库 99–101 ms、新库 109–113 ms。独立百万合成记录的结果页
+P95 为 117.7 ms，含目录分面为 212.2 ms，符合 **P95 latency <500ms for 1M+ records**。
+百万合成库只有一个文件夹回退专辑；真实库覆盖更高专辑基数。结果页计时不含
+provider 打开，也不代表冷启动或整段 GUI 交互。独立 `albums` CLI 的总计时包含
+多个连接首读，其百万库未 checkpoint WAL 对启动计时有影响，不能当成交互分面耗时。
+
+同参数 zstd level 3 / 8 workers 的快照从 950,903,523 增至 2,033,256,351 字节。
+这是压缩实验明确的传输取舍；用户已选择暂缓该方案，不作为当前 TEXT 候选的
+空间或同步结果，也不宣称同步更快。
+
+该实验的 Mac beta 刷新在启动等待预算内未完成迁移，脚本判为失败并回退二进制；
+当时源库仍为 schema 7、候选尚未发布。启动中的目标 schema 标记未被计为验收通过。
+旧迁移须按匹配 recipe 安全完成或回退，新 TEXT 候选将重新执行 beta 流程。
+
+大库演练确认 owned 候选在建立目录后代索引前回填专辑，会按 WAV 重复扫描
+`folder_closure`。修复只在候选事务中建立唯一覆盖索引，回填后移除自己创建的
+索引；未知对象保留，取消时整体回滚。原生 bundled SQLite 回归以 4,097 个
+文件夹、14,337 个闭包行、2,049 个 WAV 和 400 万 VM 指令预算验证归属与复杂度，
+另验证取消回滚，两项通过。这是回填路径的规模回归，不代表整库迁移耗时。
+
+根目录覆盖说明：前轮记录中的 38 个数据库顶层文件夹不能等同于 38 个
+有效配置根。最近 schema-7 beta 检查按实际配置根取样，覆盖一个有效根内
+20 个 Range 音频请求；快照中其他兄弟目录的记录不代表已授予访问权。
+schema-8 beta 仍须重新按有效配置根检查，不扩大授权范围。
+
+## Mac 生产部署与真实客户端验收（2026-10-27，0.8.0 开发构建）
+
+经用户明确授权，将生产 Mac arm64 服务器更新为当前工作区版本。
+Rust 1.97.1 原生构建 server/CLI 通过；构建副本的 240 个相关输入 SHA256
+与工作区一致，基准提交为 `4d4b4ce`，包含本轮未提交补丁。
+部署服务器二进制 SHA256 为
+`36d77d53bd7d337e350396e7ebcdfd2a86ef70d3270c4fa494c547b0f08f4b3c`。
+
+先在生产库的一致性副本上完成 schema 6→7 升级、`quick_check` 和完整
+业务摘要比对，再制作独立 schema 6 回滚备份并验证。切换前后核对库文件
+指纹；旧服务日志确认 `Shutdown requested`、checkpoint 完成及
+`Server stopped`，随后通过原 plist 和 launcher 启动新服务器。
+原库在原路径就地升级，909,342 条音频、库 ID 和所有业务数据保持一致，
+revision 从 822 增至 823。升级后原库 `quick_check=ok`，完整业务摘要与
+升级前及回滚备份相同：
+`3f2fdbc27b29d971e3311b103e296f280a168f358663b67141bbd6b6fa9812d7`。
+该摘要比较原始 Metadata、标注及其他业务表，排除可重建派生列。
+
+launcher 的 SHA256、签名/CDHash、run.sh、plist、配置及 token 文件哈希
+均保持不变。新进程的 38 个配置根目录各有一次真实音频 Range 读取成功
+（206、4096 字节、RIFF/RF64）；验证了现有文件访问链仍可用。
+真实内嵌 JPEG 封面返回 200，缩略图为 512×512，库身份正确，ETag 条件
+请求为 304；无图记录为 404。PCM 预览起始及非零偏移 Range 均返回 206。
+
+Windows 使用现有 `local_release/` 的 0.8.0 EXE，在全新临时数据目录与
+独立 IPC 用户名下同步全部 909,342 条记录，未使用日常 v1 设置或库。
+普通 GUI 显示真实 “Alien Life” 封面，未用合成 smoke 视图或手动封面。
+客户端 PNG 与 HTTP 图片的尺寸、ETag 对应一致，平均像素差为 0.0093。
+实际预览虚拟源使用 `pcm-48000-16` 路由，Playing 位置从 0.262 推进至
+0.552 秒，无错误和缓冲。WASAPI 输出设备为 96 kHz、960 帧；暂停、定位
+至 5 秒、恢复保持会话，Stop→Play 建立新会话并从 0.05 推进至 0.42 秒。
+以 10% 音量验证设备播放状态和进度，未做现场听感或物理输出延迟测量。
+测试客户端正常关闭，环境恢复；生产服务继续健康运行，schema 6 备份保留。
+回退旧 0.7.8 时必须同时恢复对应 schema 6 备份，不能只换旧二进制。
+
+本轮没有发布 GitHub Release，未变动 Windows 应用源码或 EXE；沿用前述
+客户端构建及安装验证。生产地址、token、源音频路径及私有备份位置只保留
+在本机忽略的验收记录中，不进入公开文档。
+
+## 封面 CR 修复（2026-10-27，Windows x64，0.8.0 开发构建）
+
+审查并修复封面操作的来源绑定与关闭排空：任务在接收时捕获原始目标，
+切换来源后不会删除新库缓存；关闭在后台等待已接收的手动写入，真实保存
+失败会显示错误。取消选图、无效图片及可丢弃缓存操作失败不会变成未保存
+编辑，也会恢复先前取消的自动加载。慢 WAV 探测和 HTTP 不再占住缓存锁。
+
+缺失记录重新选中、重新关联后的保留选择均重新加载封面；相册侧栏用最多
+128 条小型代表提示复用已生成图片，搜索刷新和选择无图成员不再丢掉封面。
+提示通过当前 owned 记录、路径和来源版本验证；手动图片与隐藏标记优先。
+封面开关与动作在库操作、来源切换及关闭期间一致禁用。
+
+本轮仅修改桌面行为，不修改数据库 schema、源 WAV 或服务端部署。
+格式检查及桌面全目标严格 Clippy 通过；桌面全目标测试中 362 项通过，
+唯一失败是新增 relink 测试直接比较 Windows verbatim 路径与数据库显示路径。
+修正测试的路径规范化后该项单独重跑通过，共覆盖 363 项；132 个默认忽略项
+包括由父测试执行的隔离 child helper。其余已通过项按相同源码复用结果。
+新回归包括真实 loopback 慢 HTTP、持锁来源交换、关闭排空/失败重试、
+输入与缓存错误允许关闭、缺失/重新关联及中英文两种模式控件门禁。
+新 release CLI 的 `validate-review-fixes.ps1 -CleanCheckout` 通过，使用
+2000 条自有合成记录，未打开音频设备；真实 legacy 夹具仍不在本机。
+使用校验过的 ASIO SDK 2.3.4 完成 release 构建。原生标题栏
+`WM_CLOSE` / `SC_CLOSE` 各 3 轮（含重复关闭请求）正常退出并重开自有空库，
+没有强制终止进程；封面写入等待由前述持锁并发回归单独验证。
+未变动的数据库、远程和服务器实现复用接手验证部分的结果。
+
+## 服务器封面接手验证（2026-10-27，Windows x64，0.8.0 开发构建）
+
+基于 `handoff/codex-20261027` 的 `4d4b4ce`，开发分支为
+`codex/complete-artwork-playback`。本轮补齐服务器封面的能力检测、身份绑定、
+有界请求与缓存，以及本机手动指定、隐藏/恢复和清理缩略图管理。
+图片不写入素材库或源 WAV，schema 6 镜像不为封面升级。
+
+Rust 1.97.1 MSVC 的格式检查、工作区全目标严格 Clippy 通过。
+数据库、core、audio 和 CLI 的工作区测试结果通过并复用；桌面修正后重跑
+353 项通过，远程客户端 258 项通过，服务器单元 157 项、API 67 项、封面
+HTTP/loopback 集成 4 项通过，其余服务器集成、IPC、Windows 和更新组件
+测试通过。默认忽略的隔离 child helper 由父测试执行，不重复计数。
+真实素材、交互桌面或平台专用的按需测试仍按原门禁忽略。
+
+封面回归覆盖手动图片与缓存的独立生命周期、开关持久化、旧选择/来源拒绝、
+异步 capability 到达后重新加载、PNG/JPEG 解码上限、小图不放大、ETag/304、
+404/405 降级、服务器换库身份拒绝、已授权文件句柄复用、数据库无图片写入和
+原始音频 Range 仍返回 206。中英文、本地/服务器模式的新控件均可操作，
+忙碌时拒绝重复操作；常用扫描和试听设置保持可达。既有测试辅助 timer
+只发送一次 Quit，保留原超时与完成断言。
+
+另对本机既有 schema 6 镜像进行显式只读验收：原路径打开并成功读取目标
+音频，0.24 秒完成，文件大小和修改时间未变。该结果排除了这份镜像的
+全库复制/误升级假设，不代表百万条搜索性能验收。本轮不运行性能基准；
+主要目标仍为 **P95 latency <500ms for 1M+ records**。
+
+生产 0.7.8 服务器未升级或重启。先前原始流及 PCM 预览无响应头，另一次完整
+预算请求等待 110.036 秒仍无响应。经授权 SSH 只读诊断，Mac 日志确认服务端
+源文件打开曾长期挂起，约 19:05 集中恢复成功，原进程未重启。随后两份 WAV
+可在 Mac 直接读取，38 个根均在线；Windows 同一样本原始流返回 206/RIFF，
+首响应 53 ms、读取 4096 字节共 67 ms，PCM 预览首响应 2 ms、共 3 ms。
+用户随后确认约 19:05 允许过文件或网络宗卷访问，与 TCC 允许记录和文件打开
+集中恢复吻合，本次阻塞定位为源卷/文件访问授权等待；没有通过修改客户端
+解码器或重启服务来恢复。未来部署须保留持有授权的既有 launcher。
+端点响应时间不是物理播放延迟。
+
+已使用校验过的 ASIO SDK 2.3.4 构建 release。便携包、库管理、跨进程数据安全
+回归通过；静音合成音频的真实 WASAPI/IPC 播放、暂停、Seek、变换、循环、
+独立历史和关机保存通过。固定 `local_release/` 的 1250 个包文件 SHA256 匹配，
+CLI 为 0.8.0，隔离桌面启动通过；实际库和设置没有被测试夹具替换。
+另在 Mac 的独立源码副本与自有临时目录中，以 Rust 1.97.1 arm64 运行封面
+单元 7/7、HTTP 集成 4/4 通过，server release 构建通过。6 个关键源码文件
+与 Windows 当前源码哈希一致。该副本无 Git 元数据，内嵌 commit 为 unknown，
+产物仅供验证，未部署或发布；Mac 严格 Clippy、ASIO 硬件输出及物理延迟未验证。
+最后补修无专辑名记录保存标注后保留手动封面的界面状态；相关 4 项专辑/封面
+父回归通过，其他已通过的数据库与服务器结果未重复执行。
+客户端手动封面可用于旧服务器；远程内嵌封面需部署支持 `album_artwork` 的服务端。
+
+操作与缓存契约见[封面说明](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Artwork.md)。
+
 ## multi-search 最终 CR（2026-10-25，Windows x64，0.7.4）
 
 基于 `multi-search` 合入 beta `7b97a78`，修复代码提交为 `f81401a`。收藏复用现在关联正确收藏并保留已有任务名称；目录 ID 漂移按存储路径判断，大小写不同的 POSIX/Windows 目录项及模糊别名不会合并。目录与音频路径查找在同一读事务内完成 ID 解析和 owned 行读取，覆盖并发 ID 复用。显式名称记录来源，避免 `Search 2`、`default` 等用户名称被自动名称覆盖。切页后重排正确 Waveform，包括远程 Loading/Ready/Playing 来源，保持音频 generation/session/位置。
@@ -1467,3 +2196,11 @@ Windows 发布检查的快照回归已正确返回 `Cancelled`，失败的是 `<
 CR 补充修复同步门禁吞掉键盘输入及方向键停在中间服务器的问题，并保留“关闭→保存”的关闭意图，成功提交 provider 后关闭，导航或失败时取消。切回本地失败时先恢复原设置，等待旧同步缓存发布结束后再恢复 active cache；等待期间的原生关窗会进入既有的限时关闭流程，重启仍校验缓存端点。交叉复核未发现新的阻断问题。最终格式检查、桌面全部 targets 严格 Clippy 和桌面包测试通过（226 passed、0 failed、75 ignored；隔离 helper 由 parent 执行），覆盖上述键盘、晚到缓存发布、关闭意图及等待回滚时的原生关窗。此次复验使用原共享盘 target 的 UNC 路径，两个辅助 crate 采用命令行 `profile.dev.package.<crate>.opt-level=1`，未复制新的整份临时构建缓存。
 
 本轮构建、便携验收和固定 `local_release/` 安装的本机记录保存在忽略目录 `.rust-validation/sync-local-recovery/`；安装成功以 `installation.json` 中的文件身份和隔离启动结果为准。本次未申请发布 GitHub Release，未进行公网、百万条性能或物理音频延迟验收。
+
+## 2026-10-28 v0.8.1 后续客户端交叉索引修复
+
+复现顺序为共同关键词 → 选择音效库 → 全部声音。旧入口仅清除目录范围，留下 Album 筛选，因此结果和文件夹索引仍限于旧音效库，按钮却显示全库状态。修复同步清除请求、UI 和搜索任务的目录/Album 范围，保留关键词及其他过滤条件；全库按钮高亮同时检查 Album 范围。
+
+新增本地可写库及实际只读 SQLite 快照两项真实 Controller 回归，旧代码均失败于残留 Album 断言，修复后均通过。覆盖目录与 Album 双向交叉、关键词和收藏条件保留、失效任务绑定清除及旧 generation 的目录成功/错误发布拒绝。测试使用 owned 临时 WAV、SQLite 和 Slint 事件循环，未访问工作库或真实 HTTP 服务。
+
+Rust 1.97.1 MSVC：格式、桌面全部 targets 严格 Clippy、54 项搜索任务测试、3 项目录检索测试和 1 项收藏 UI 入口测试通过（隔离 child 由 parent 执行，不重复计数）。此次没有数据库格式、SQL 查询或服务端协议变更；未重新执行百万条基准或宣称新的网络/物理音频延迟结果。本地构建、便携校验及固定安装结果另记录于忽略目录 `.rust-validation/cross-index-fix/`。

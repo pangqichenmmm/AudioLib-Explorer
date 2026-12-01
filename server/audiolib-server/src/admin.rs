@@ -2,14 +2,15 @@
 //! LAN-only web admin page (`/admin`) and its JSON API (`/admin/api/...`): public URL,
 //! authentication mode, library management mode, generated tokens, the optional
 //! native TLS listener and the library roots (server disk browser, add / remove roots,
-//! scans of a root; none of these depend on `manage_mode` or the authentication mode:
-//! the admin guard below is the authority).
+//! scans of a root; the admin guard below is the authority).
 //!
-//! Guard (every admin request): the request must be LAN-direct (socket peer in a private
+//! The default guard requires LAN-direct access (socket peer in a private
 //! range and no forwarding header, see [`crate::auth::classify`]; public peers of the TLS
 //! listener are external) and its `Host` must be an IP address or a LAN name (DNS
 //! rebinding protection). Changing requests additionally need `X-AudioLib-Admin: 1` and,
 //! when the browser sends `Origin`, the same origin. Otherwise 403. There is no password.
+//! Native loopback migration requests with authentication explicitly off have the
+//! narrow exception documented by [`crate::migration::local_admin`].
 use crate::{
     ApiError, VERSION,
     auth::{
@@ -57,6 +58,11 @@ pub fn router(security: Arc<crate::Security>) -> Router<Service> {
         .route("/admin/admin.js", get(script))
         .route("/admin/api/status", get(status))
         .route("/admin/api/runtime", get(runtime))
+        .route("/admin/api/migration/status", get(crate::migration::status))
+        .route(
+            "/admin/api/migration/{action}",
+            post(crate::migration::action),
+        )
         .route("/admin/api/update", get(update_status))
         .route("/admin/api/update/check", post(check_update))
         .route("/admin/api/update/install", post(install_update))
@@ -87,11 +93,16 @@ pub fn router(security: Arc<crate::Security>) -> Router<Service> {
 /// anti-framing headers to every admin response.
 async fn guard(
     State(security): State<Arc<crate::Security>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     if let Err(error) = check(&request, &security) {
         return with_admin_headers(error.into_response());
+    }
+    if !request.uri().path().starts_with("/admin/api/migration/")
+        && let Some(response) = crate::migration::switching_write(&mut request).await
+    {
+        return with_admin_headers(response);
     }
     with_admin_headers(next.run(request).await)
 }
@@ -99,7 +110,8 @@ async fn guard(
 fn check(request: &Request, security: &crate::Security) -> Result<(), ApiError> {
     let headers = request.headers();
     let connection = request.extensions().get::<ConnectionInfo>();
-    if security.classify(headers, connection) == RequestOrigin::External {
+    let local_migration = crate::migration::local_admin(request, security);
+    if !local_migration && security.classify(headers, connection) == RequestOrigin::External {
         return Err(ApiError::admin_lan_only(
             "The admin page is only available directly from the LAN (not through a proxy)",
         ));
@@ -113,7 +125,7 @@ fn check(request: &Request, security: &crate::Security) -> Result<(), ApiError> 
         }
     {
         return Err(ApiError::admin_lan_only(
-            "Open the admin page by IP address (e.g. http://192.0.2.10:8790/admin), localhost or a .local name",
+            "Open the admin page directly using the server's IP address, localhost or a LAN hostname, with the configured port",
         ));
     }
     let changing = !matches!(
@@ -125,7 +137,7 @@ fn check(request: &Request, security: &crate::Security) -> Result<(), ApiError> 
             .get(ADMIN_HEADER)
             .is_some_and(|value| value.as_bytes() == b"1");
         let same_origin = crate::auth::same_request_origin(request);
-        if !marked || !same_origin {
+        if (!marked && !local_migration) || !same_origin {
             return Err(ApiError::admin_header_required());
         }
     }
@@ -204,6 +216,10 @@ struct AdminStatus {
     pregenerate_list_waveforms: bool,
     pregenerate_list_waveforms_source: Source,
     list_waveform_rate: u32,
+    legacy_snapshot_enabled: bool,
+    legacy_snapshot_enabled_source: Source,
+    list_waveform_pause_stats_on_playback: bool,
+    list_waveform_pause_stats_on_playback_source: Source,
     list_waveform_rate_source: Source,
     public_url: Option<String>,
     public_url_source: Source,
@@ -225,6 +241,10 @@ fn admin_status(service: &Service) -> AdminStatus {
     let (manage_mode, manage_mode_source) = security.manage_mode_with_source();
     let (pregenerate_list_waveforms, pregenerate_list_waveforms_source) =
         security.pregenerate_list_waveforms_with_source();
+    let (legacy_snapshot_enabled, legacy_snapshot_enabled_source) =
+        security.legacy_snapshot_enabled();
+    let (list_waveform_pause_stats_on_playback, list_waveform_pause_stats_on_playback_source) =
+        security.list_waveform_pause_stats_on_playback();
     let (list_waveform_rate, list_waveform_rate_source) = security.list_waveform_rate_with_source();
     let (public_url, public_url_source) = security.public_url_with_source();
     let (configured, source) = security.tls_with_source();
@@ -259,6 +279,10 @@ fn admin_status(service: &Service) -> AdminStatus {
         pregenerate_list_waveforms,
         pregenerate_list_waveforms_source,
         list_waveform_rate,
+        legacy_snapshot_enabled,
+        legacy_snapshot_enabled_source,
+        list_waveform_pause_stats_on_playback,
+        list_waveform_pause_stats_on_playback_source,
         list_waveform_rate_source,
         public_url,
         public_url_source,
@@ -387,6 +411,18 @@ struct RuntimeStatus {
 }
 
 async fn runtime(State(service): State<Service>) -> Result<Json<RuntimeStatus>, ApiError> {
+    // The counters are in memory, but their owners also hold locks during SQLite
+    // writes and cache flushes. Keep a timed-out poll from queuing another worker.
+    static RUNTIME_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = RUNTIME_SLOT.acquire().await.expect("never closed");
+    run_blocking(move || {
+        let _permit = permit;
+        runtime_status(&service)
+    })
+    .await
+}
+
+fn runtime_status(service: &Service) -> Result<Json<RuntimeStatus>, ApiError> {
     let update = service.updates().status();
     let skip_reason = match update.state.as_str() {
         "disabled" => Some("disabled"),
@@ -461,6 +497,10 @@ async fn runtime(State(service): State<Service>) -> Result<Json<RuntimeStatus>, 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SettingsBody {
+    #[serde(default, deserialize_with = "bool_or_empty")]
+    legacy_snapshot_enabled: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "bool_or_empty")]
+    list_waveform_pause_stats_on_playback: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
     public_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
@@ -503,7 +543,7 @@ fn bool_or_empty<'de, D: Deserializer<'de>>(
         Some(serde_json::Value::Bool(value)) => Ok(Some(Some(value))),
         Some(serde_json::Value::String(text)) if text.is_empty() => Ok(Some(None)),
         Some(other) => Err(serde::de::Error::custom(format!(
-            "pregenerate_list_waveforms must be true, false, null or \"\", got {other}"
+            "Boolean setting must be true, false, null or \"\", got {other}"
         ))),
     }
 }
@@ -609,6 +649,12 @@ async fn update_settings(
             if let Some(value) = manage_mode {
                 settings.manage_mode = value;
             }
+            if let Some(value) = body.legacy_snapshot_enabled {
+                settings.legacy_snapshot_enabled = value;
+            }
+            if let Some(value) = body.list_waveform_pause_stats_on_playback {
+                settings.list_waveform_pause_stats_on_playback = value;
+            }
             if let Some(value) = pregenerate {
                 settings.pregenerate_list_waveforms = value;
             }
@@ -666,10 +712,11 @@ struct TokenList {
     tokens: Vec<TokenInfo>,
 }
 
-async fn list_tokens(State(service): State<Service>) -> Json<TokenList> {
-    Json(TokenList {
-        tokens: service.security().tokens(),
-    })
+async fn list_tokens(State(service): State<Service>) -> Result<Json<TokenList>, ApiError> {
+    let security = service.security().clone();
+    Ok(Json(TokenList {
+        tokens: run_blocking(move || security.current_tokens()).await?,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -866,6 +913,75 @@ async fn cancel_scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn status_probes_yield_the_http_worker_while_database_locks_are_held() {
+        use crate::{AppState, ServerConfig, router_with_request_timeout, wfdb};
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.db");
+        drop(audiolib_db::SqliteProvider::open(&db).unwrap());
+        let config =
+            ServerConfig::from_toml_str("library_db='library.db'\nauth_mode='off'", dir.path())
+                .unwrap();
+        let state = AppState::open(&config, None).unwrap();
+        let app = router_with_request_timeout(state.clone(), Duration::from_millis(250));
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            let cache = state.list_waveforms().wfdb().unwrap();
+            cache.queue(wfdb::Row {
+                file_id: 1,
+                etag: "test".into(),
+                src_mtime: 0,
+                src_size: 0,
+                n: 0,
+                blob: vec![0; wfdb::BLOB_BYTES],
+            });
+            state
+                .tracker()
+                .record_own_write_if(
+                    || {
+                        // retain invokes the predicate while holding the waveform connection.
+                        let locked = std::cell::Cell::new(Some(locked));
+                        cache.retain(|_| {
+                            locked.take().unwrap().send(()).unwrap();
+                            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                            true
+                        });
+                        Ok(())
+                    },
+                    |_| false,
+                    || Ok(0),
+                )
+                .unwrap();
+        });
+        ready.await.unwrap();
+        let get = |path: &'static str| {
+            app.clone().oneshot(
+                Request::get(path)
+                    .header(header::HOST, "localhost")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let (runtime, capabilities) =
+            tokio::join!(get("/admin/api/runtime"), get("/api/v1/capabilities"));
+        release.send(()).unwrap();
+        holder.await.unwrap();
+        assert_eq!(runtime.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(capabilities.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(
+            get("/admin/api/runtime").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            get("/api/v1/capabilities").await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
 
     #[tokio::test]
     async fn hung_file_system_calls_cannot_pile_up_threads() {

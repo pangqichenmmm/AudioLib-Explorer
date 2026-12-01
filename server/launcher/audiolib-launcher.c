@@ -76,9 +76,11 @@ int main(int argc, char *argv[]) {
     for (;;) {
         pid_t done = waitpid(pid, &status, 0);
         if (done == pid) {
+            child_pid = 0;
             break;
         }
         if (done < 0 && errno != EINTR) {
+            child_pid = 0;
             perror("audiolib-launcher: waitpid");
             return 1;
         }

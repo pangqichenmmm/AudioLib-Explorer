@@ -19,10 +19,24 @@ use crate::stream::{MemoryCache, StreamSource};
 use crate::sync::directory_name;
 use crate::util::fnv64;
 use audiolib_core::AudioFile;
+use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
+
+fn fallback_audio_filename(file: &AudioFile) -> String {
+    let extension = [file.filename.as_str(), file.file_path.as_str()]
+        .into_iter()
+        .filter_map(|name| Path::new(name).extension()?.to_str())
+        .find(|extension| {
+            audiolib_core::SUPPORTED_AUDIO_EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+        .unwrap_or("audio");
+    format!("audio-{}.{}", file.id, extension.to_ascii_lowercase())
+}
 
 /// How long revalidating an existing complete download may take before the cached copy
 /// is used as is: a drag must not wait for a sleeping NAS disk when the file is at hand.
@@ -34,6 +48,65 @@ pub const DEFAULT_DOWNLOAD_CACHE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const MARKER_FILE: &str = ".audiolib-downloads";
 const STALE_PART_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_NAME_CHARS: usize = 180;
+const SOURCE_VERSION_DIRECTORY: &str = ".source-versions";
+
+/// A complete original pinned in a caller-owned staging directory, independently
+/// of cache eviction. Keep this value while reading `path`; dropping it closes the
+/// read-only guard but leaves directory/file cleanup to the caller's owner.
+#[derive(Debug)]
+pub struct OwnedOriginal {
+    /// Complete original in the caller's independently owned staging directory.
+    pub path: PathBuf,
+    /// Server validator captured from the download/probe, never a cache-name hash.
+    /// Older offline caches without a version receipt explicitly return `None`.
+    pub etag: Option<String>,
+    /// Validated complete byte length of the pinned original.
+    pub length: u64,
+    /// True when an existing original was used after server revalidation failed.
+    pub offline: bool,
+    _guard: std::fs::File,
+}
+
+/// Strong, original-byte identity suitable for binding a displayed Waveform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OriginalVersion {
+    /// Opaque, quoted strong validator of the original file bytes.
+    pub etag: String,
+    /// Complete original length checked alongside its validator.
+    pub length: u64,
+    /// Identity was recovered from an exact, verified original cache receipt.
+    pub offline: bool,
+}
+
+fn strong_etag(etag: Option<String>) -> Result<String> {
+    etag.filter(|etag| {
+        etag.len() >= 2
+            && etag.starts_with('"')
+            && etag.ends_with('"')
+            && !etag.chars().any(char::is_control)
+    })
+    .ok_or_else(|| {
+        RemoteError::Protocol(
+            "Original source has no verified strong ETag; reload when the server is available"
+                .into(),
+        )
+    })
+}
+
+struct EnsuredOriginal {
+    path: PathBuf,
+    etag: Option<String>,
+    length: u64,
+    offline: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourceVersion {
+    version: u8,
+    filename: String,
+    etag: Option<String>,
+    length: u64,
+}
 
 /// `HEAD ...?download=1` result.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -208,6 +281,14 @@ pub fn probe_download(source: &StreamSource) -> Result<DownloadProbe> {
     probe_download_with(source, &AtomicBool::new(false), &mut |_| {})
 }
 
+/// Cancellable HEAD retaining a representation's actual server ETag.
+pub fn probe_download_with_cancel(
+    source: &StreamSource,
+    cancel: &AtomicBool,
+) -> Result<DownloadProbe> {
+    probe_download_with(source, cancel, &mut |_| {})
+}
+
 /// [`probe_download`] that stops waiting when `cancel` is set and reports the wait.
 fn probe_download_with(
     source: &StreamSource,
@@ -226,6 +307,9 @@ fn head(source: &StreamSource, abort: &crate::abort::Abort) -> Result<DownloadPr
         if let Some(value) = source.auth.header() {
             request = request.header("Authorization", &value);
         }
+        if let Some(identity) = &source.library_id {
+            request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
+        }
         request
     })
     .map_err(|error| first_byte_error(error, source))?;
@@ -234,7 +318,7 @@ fn head(source: &StreamSource, abort: &crate::abort::Abort) -> Result<DownloadPr
     if status >= 400 {
         // A HEAD reply has no body; for a 503 (e.g. an offline root) the reason is only in
         // the GET body, which the server answers at once without touching the disk.
-        let body = if status == 503 {
+        let body = if matches!(status, 409 | 503) {
             error_body(source)
         } else {
             String::new()
@@ -274,8 +358,11 @@ fn error_body(source: &StreamSource) -> String {
     if let Some(value) = source.auth.header() {
         request = request.header("Authorization", &value);
     }
+    if let Some(identity) = &source.library_id {
+        request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
+    }
     match request.call() {
-        Ok(mut response) if response.status().as_u16() == 503 => response
+        Ok(mut response) if response.status().as_u16() >= 400 => response
             .body_mut()
             .with_config()
             .limit(64 * 1024)
@@ -283,6 +370,101 @@ fn error_body(source: &StreamSource) -> String {
             .unwrap_or_default(),
         _ => String::new(),
     }
+}
+
+/// Maximum bytes held by one original-range request for a short WAV slice.
+pub const MAX_SLICE_RANGE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a bounded interval of the displayed original. A server ignoring Range
+/// returns None without consuming its full body. Every accepted partial response
+/// must identify the same library request, strong validator, extent and total size.
+pub fn read_original_range(
+    source: &StreamSource,
+    version: &OriginalVersion,
+    bytes: std::ops::Range<u64>,
+    cancel: &AtomicBool,
+) -> Result<Option<Vec<u8>>> {
+    let count = bytes.end.saturating_sub(bytes.start);
+    if count == 0 || count > MAX_SLICE_RANGE_BYTES || bytes.end > version.length {
+        return Err(RemoteError::Protocol("Invalid slice byte range".into()));
+    }
+    let etag = strong_etag(Some(version.etag.clone()))?;
+    let length = version.length;
+    let source = source.clone();
+    call_cancellable(
+        move |abort| {
+            let agent = crate::abort::abortable_stream_agent(
+                source.first_byte_timeout,
+                crate::stream::READ_STALL_TIMEOUT,
+                abort,
+            );
+            let span = format!("{}-{}", bytes.start, bytes.end - 1);
+            let mut response = crate::abort::call_fresh(|| {
+                let mut request = agent
+                    .get(&source.url)
+                    .header("Range", format!("bytes={span}"))
+                    .header("If-Range", &etag);
+                if let Some(auth) = source.auth.header() {
+                    request = request.header("Authorization", &auth);
+                }
+                if let Some(id) = &source.library_id {
+                    request = request.header(crate::client::LIBRARY_ID_HEADER, id);
+                }
+                request
+            })
+            .map_err(|e| first_byte_error(e, &source))?;
+            let status = response.status().as_u16();
+            if status == 200 || status == 206 {
+                let actual = header(response.headers(), "etag");
+                if actual.as_ref().is_some_and(|actual| actual != &etag) {
+                    return Err(RemoteError::Changed(
+                        "Original differs from the displayed Waveform version".into(),
+                    ));
+                }
+                if status == 200 {
+                    return Ok(None);
+                }
+                if actual.is_none()
+                    || header(response.headers(), "content-range").as_deref()
+                        != Some(&format!("bytes {span}/{length}"))
+                    || header(response.headers(), "content-length")
+                        .is_some_and(|h| h.parse::<u64>().ok() != Some(count))
+                {
+                    return Err(RemoteError::Protocol(
+                        "Invalid versioned slice range response".into(),
+                    ));
+                }
+                let mut data = Vec::with_capacity(count as usize);
+                response
+                    .body_mut()
+                    .as_reader()
+                    .take(count + 1)
+                    .read_to_end(&mut data)?;
+                if data.len() as u64 != count {
+                    return Err(RemoteError::Protocol(
+                        "Incomplete or oversized slice range".into(),
+                    ));
+                }
+                return Ok(Some(data));
+            }
+            let retry = crate::client::retry_after(response.headers());
+            let body = response
+                .body_mut()
+                .with_config()
+                .limit(64 * 1024)
+                .read_to_string()
+                .unwrap_or_default();
+            let error =
+                RemoteError::from_audio_response(status, &body, "Original WAV range", retry);
+            Err(if matches!(source.auth, crate::stream::SourceAuth::None) {
+                error.without_token()
+            } else {
+                error
+            })
+        },
+        cancel,
+        &mut |_| {},
+    )
 }
 
 /// One record to make available locally.
@@ -344,6 +526,82 @@ impl DownloadCache {
     /// `<root>/<library>` for one server library.
     pub fn library_dir(&self, library_id: &str) -> PathBuf {
         self.root.join(directory_name(library_id))
+    }
+
+    /// Probe current original bytes without downloading them. Offline fallback is
+    /// allowed only for a complete original with an exact saved version receipt;
+    /// legacy/unknown cache names are never interpreted as server validators.
+    pub fn original_version(
+        &self,
+        library_id: &str,
+        id: i64,
+        source: &StreamSource,
+        cancel: &AtomicBool,
+    ) -> Result<OriginalVersion> {
+        self.original_version_checked(library_id, id, source, cancel, None)
+    }
+
+    /// As `original_version`, retaining an exact verified cached version offline
+    /// instead of substituting the most recently used version of the same record.
+    pub fn original_version_expected(
+        &self,
+        library_id: &str,
+        id: i64,
+        source: &StreamSource,
+        cancel: &AtomicBool,
+        expected: &OriginalVersion,
+    ) -> Result<OriginalVersion> {
+        self.original_version_checked(library_id, id, source, cancel, Some(expected))
+    }
+
+    fn original_version_checked(
+        &self,
+        library_id: &str,
+        id: i64,
+        source: &StreamSource,
+        cancel: &AtomicBool,
+        expected: Option<&OriginalVersion>,
+    ) -> Result<OriginalVersion> {
+        let cached = self.newest_complete(&self.library_dir(library_id), id);
+        let source = if cached.is_some() {
+            source
+                .clone()
+                .with_first_byte_timeout(source.first_byte_timeout.min(CACHED_REVALIDATE_TIMEOUT))
+        } else {
+            source.clone()
+        };
+        match probe_download_with(&source, cancel, &mut |_| {}) {
+            Ok(probe) => Ok(OriginalVersion {
+                etag: strong_etag(probe.etag)?,
+                length: probe.length.ok_or_else(|| {
+                    RemoteError::Protocol("Original source has no complete byte length".into())
+                })?,
+                offline: false,
+            }),
+            Err(error)
+                if error.is_offline()
+                    || matches!(
+                        error,
+                        RemoteError::RootOffline { .. }
+                            | RemoteError::Starting { .. }
+                            | RemoteError::Busy { .. }
+                    ) =>
+            {
+                let library = self.library_dir(library_id);
+                let path = match expected {
+                    Some(expected) => self.exact_complete(&library, id, expected),
+                    None => self.newest_complete(&library, id),
+                }
+                .ok_or(error)?;
+                let length = std::fs::metadata(&path)?.len();
+                Ok(OriginalVersion {
+                    etag: strong_etag(self.read_source_version(&path, length))?,
+                    length,
+                    offline: true,
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Make every item available as a complete local file (in order) and return the
@@ -419,10 +677,23 @@ impl DownloadCache {
         report: &mut dyn FnMut(Event),
         cancel: &AtomicBool,
     ) -> Result<PathBuf> {
-        match self.ensure_once(library_id, item, playback, report, cancel) {
-            Err(RemoteError::Changed(detail)) => {
+        self.ensure_versioned(library_id, item, playback, None, report, cancel)
+            .map(|original| original.path)
+    }
+
+    fn ensure_versioned(
+        &self,
+        library_id: &str,
+        item: &DownloadItem,
+        playback: Option<&MemoryCache>,
+        expected: Option<&OriginalVersion>,
+        report: &mut dyn FnMut(Event),
+        cancel: &AtomicBool,
+    ) -> Result<EnsuredOriginal> {
+        match self.ensure_once(library_id, item, playback, expected, report, cancel) {
+            Err(RemoteError::Changed(detail)) if expected.is_none() => {
                 tracing::info!(%detail, "download changed on the server; retrying");
-                self.ensure_once(library_id, item, playback, report, cancel)
+                self.ensure_once(library_id, item, playback, expected, report, cancel)
             }
             other => other,
         }
@@ -433,9 +704,20 @@ impl DownloadCache {
         library_id: &str,
         item: &DownloadItem,
         playback: Option<&MemoryCache>,
+        expected: Option<&OriginalVersion>,
         report: &mut dyn FnMut(Event),
         cancel: &AtomicBool,
-    ) -> Result<PathBuf> {
+    ) -> Result<EnsuredOriginal> {
+        if item
+            .source
+            .library_id
+            .as_deref()
+            .is_some_and(|identity| identity != library_id)
+        {
+            return Err(RemoteError::LibraryChanged(
+                "The download source belongs to a different cached library".into(),
+            ));
+        }
         let library = self.library_dir(library_id);
         let file = &item.file;
         // With a complete earlier download at hand, revalidate briefly and fall back to it
@@ -464,10 +746,31 @@ impl DownloadCache {
                             | RemoteError::Busy { .. }
                     ) =>
             {
-                return self.newest_entry(&library, file.id).ok_or(error);
+                let path = match expected {
+                    Some(version) => self.exact_complete(&library, file.id, version),
+                    None => self.newest_entry(&library, file.id),
+                }
+                .ok_or(error)?;
+                let length = std::fs::metadata(&path)?.len();
+                let etag = self.read_source_version(&path, length);
+                return Ok(EnsuredOriginal {
+                    path,
+                    etag,
+                    length,
+                    offline: true,
+                });
             }
             Err(error) => return Err(error),
         };
+        // Validate against the same HEAD that selects the cache entry and binds the GET.
+        if let Some(expected) = expected
+            && (probe.etag.as_deref() != Some(&expected.etag)
+                || probe.length != Some(expected.length))
+        {
+            return Err(RemoteError::Changed(
+                "Original differs from the displayed Waveform version".into(),
+            ));
+        }
         let version = probe.etag.clone().unwrap_or_else(|| {
             format!(
                 "size-{}-{}",
@@ -475,7 +778,7 @@ impl DownloadCache {
                 file.file_path
             )
         });
-        let fallback = format!("audio-{}.wav", file.id);
+        let fallback = fallback_audio_filename(file);
         let name = sanitize_filename(
             probe.filename.as_deref().unwrap_or(&file.filename),
             &fallback,
@@ -489,7 +792,7 @@ impl DownloadCache {
             touch(&target);
             self.remove_other_versions(&library, file.id, &entry);
             report(Event::Bytes(metadata.len(), Some(metadata.len())));
-            return Ok(target);
+            return self.completed_original(target, &probe);
         }
         std::fs::create_dir_all(&entry)?;
         let marker = library.join(MARKER_FILE);
@@ -504,7 +807,7 @@ impl DownloadCache {
             self.remove_other_versions(&library, file.id, &entry);
             let length = std::fs::metadata(&target)?.len();
             report(Event::Bytes(length, Some(length)));
-            return Ok(target);
+            return self.completed_original(target, &probe);
         }
         if let Err(error) = download(&item.source, &partial, &probe, report, cancel) {
             if matches!(error, RemoteError::Changed(_)) {
@@ -514,13 +817,308 @@ impl DownloadCache {
         }
         std::fs::rename(&partial, &target)?;
         self.remove_other_versions(&library, file.id, &entry);
-        Ok(target)
+        self.completed_original(target, &probe)
+    }
+
+    fn source_version_path(&self, path: &Path) -> Option<PathBuf> {
+        let entry = path.parent()?;
+        let library = entry.parent()?;
+        let name = entry.file_name()?.to_str()?;
+        if !library.starts_with(&self.root) || !is_entry_name(name) {
+            return None;
+        }
+        let directory = library.join(SOURCE_VERSION_DIRECTORY);
+        if let Ok(metadata) = std::fs::symlink_metadata(&directory)
+            && (!metadata.is_dir() || metadata.file_type().is_symlink())
+        {
+            return None;
+        }
+        Some(directory.join(format!("{name}.json")))
+    }
+
+    fn read_source_version(&self, path: &Path, length: u64) -> Option<String> {
+        let receipt = std::fs::File::open(self.source_version_path(path)?).ok()?;
+        if receipt.metadata().ok()?.len() > 8192 {
+            return None;
+        }
+        let version: SourceVersion = serde_json::from_reader(receipt.take(8192)).ok()?;
+        if version.version != 1
+            || version.length != length
+            || path.file_name()?.to_str()? != version.filename
+        {
+            return None;
+        }
+        version.etag
+    }
+
+    fn completed_original(&self, path: PathBuf, probe: &DownloadProbe) -> Result<EnsuredOriginal> {
+        let length = std::fs::metadata(&path)?.len();
+        // Receipts live outside the audio entry: newest_complete must never see
+        // them as playable originals, and old download-cache layouts remain valid.
+        if let Some(receipt) = self.source_version_path(&path) {
+            let saved = (|| -> std::io::Result<()> {
+                let directory = receipt
+                    .parent()
+                    .ok_or_else(|| std::io::Error::other("Missing source receipt directory"))?;
+                std::fs::create_dir_all(directory)?;
+                let file = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&receipt)
+                {
+                    Ok(file) => file,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let version = SourceVersion {
+                    version: 1,
+                    filename: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    etag: probe.etag.clone(),
+                    length,
+                };
+                serde_json::to_writer(file, &version).map_err(std::io::Error::other)
+            })();
+            // The receipt enriches future offline use; inability to add one must
+            // not invalidate an existing complete download used by older callers.
+            if let Err(error) = saved {
+                tracing::debug!(%error, "Could not save original source version receipt");
+            }
+        }
+        Ok(EnsuredOriginal {
+            path,
+            etag: probe.etag.clone(),
+            length,
+            offline: false,
+        })
+    }
+
+    fn remove_source_version(&self, entry: &Path) {
+        if let Some(receipt) = self.source_version_path(&entry.join("audio")) {
+            let _ = std::fs::remove_file(receipt);
+        }
+    }
+
+    /// Whether a selection should prefer the full-file cache path. This is a routing
+    /// hint only. The normal download path revalidates before publishing any bytes.
+    pub fn has_slice_original(
+        &self,
+        item: &DownloadItem,
+        version: &OriginalVersion,
+        memory: &MemoryCache,
+    ) -> bool {
+        let Some(library) = item.source.library_id.as_deref() else {
+            return false;
+        };
+        let entry = self.library_dir(library).join(format!(
+            "{}-{}",
+            item.file.id,
+            etag_token(&version.etag)
+        ));
+        // Interrupted downloads leave the version directory and a resumable .part.
+        // Only a published file can avoid fetching the selected range.
+        let published = std::fs::read_dir(entry).is_ok_and(|files| {
+            files.flatten().any(|file| {
+                !file.file_name().to_string_lossy().ends_with(".part")
+                    && file
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == version.length)
+            })
+        });
+        published
+            || memory
+                .complete_original(
+                    item.source
+                        .url
+                        .split('?')
+                        .next()
+                        .unwrap_or(&item.source.url),
+                    Some(library),
+                    &version.etag,
+                    Some(version.length),
+                    None,
+                )
+                .unwrap_or(false)
+    }
+
+    /// Prepare a real original in a new path inside an existing caller-owned staging
+    /// directory. A hard link pins immutable cached bytes where supported; otherwise
+    /// a bounded copy reads an already opened source handle. Concurrent LRU deletion
+    /// can cause one retry before opening, but can never substitute another version.
+    /// The destination is never overwritten, and incomplete copies are removed.
+    pub fn prepare_owned_original(
+        &self,
+        library_id: &str,
+        item: &DownloadItem,
+        playback: Option<&MemoryCache>,
+        destination: &Path,
+        progress: &mut dyn FnMut(DownloadProgress),
+        cancel: &AtomicBool,
+    ) -> Result<OwnedOriginal> {
+        self.prepare_owned_original_checked(
+            library_id,
+            item,
+            playback,
+            (destination, None),
+            progress,
+            cancel,
+        )
+    }
+
+    /// Pin exactly the displayed source version. Online replacements are rejected;
+    /// offline lookup can reuse any complete cache entry with the exact receipt.
+    pub fn prepare_owned_original_version(
+        &self,
+        library_id: &str,
+        item: &DownloadItem,
+        playback: Option<&MemoryCache>,
+        (destination, expected): (&Path, &OriginalVersion),
+        progress: &mut dyn FnMut(DownloadProgress),
+        cancel: &AtomicBool,
+    ) -> Result<OwnedOriginal> {
+        self.prepare_owned_original_checked(
+            library_id,
+            item,
+            playback,
+            (destination, Some(expected)),
+            progress,
+            cancel,
+        )
+    }
+
+    fn prepare_owned_original_checked(
+        &self,
+        library_id: &str,
+        item: &DownloadItem,
+        playback: Option<&MemoryCache>,
+        (destination, expected): (&Path, Option<&OriginalVersion>),
+        progress: &mut dyn FnMut(DownloadProgress),
+        cancel: &AtomicBool,
+    ) -> Result<OwnedOriginal> {
+        if let Some(expected) = expected {
+            strong_etag(Some(expected.etag.clone()))?;
+        }
+        for attempt in 0..2 {
+            if cancel.load(Ordering::Acquire) {
+                return Err(RemoteError::Cancelled);
+            }
+            let original = self.ensure_versioned(
+                library_id,
+                item,
+                playback,
+                expected,
+                &mut |event| {
+                    let (received, total, waiting) = match event {
+                        Event::Bytes(received, total) => (received, total, None),
+                        Event::Waiting(waited) => (0, None, Some(waited)),
+                    };
+                    progress(DownloadProgress {
+                        index: 0,
+                        count: 1,
+                        received,
+                        total,
+                        waiting,
+                    });
+                },
+                cancel,
+            )?;
+            if let Some(expected) = expected
+                && (original.etag.as_deref() != Some(&expected.etag)
+                    || original.length != expected.length)
+            {
+                return Err(RemoteError::Changed(
+                    "Original differs from the displayed Waveform version".into(),
+                ));
+            }
+            let mut input = match open_pinned(&original.path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && attempt == 0 => {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let before = input.metadata()?;
+            if !before.is_file() || before.len() != original.length {
+                return Err(RemoteError::Changed(
+                    "Cached original changed before staging".into(),
+                ));
+            }
+            let staged = stage_original(
+                &mut input,
+                &original.path,
+                destination,
+                original.length,
+                cancel,
+            )?;
+            let after = input.metadata()?;
+            if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
+                drop(staged);
+                let _ = std::fs::remove_file(destination);
+                return Err(RemoteError::Changed(
+                    "Cached original changed during staging".into(),
+                ));
+            }
+            return Ok(OwnedOriginal {
+                path: destination.to_owned(),
+                etag: original.etag,
+                length: original.length,
+                offline: original.offline,
+                _guard: staged,
+            });
+        }
+        Err(RemoteError::Changed(
+            "Original cache was evicted while staging".into(),
+        ))
     }
 
     /// The newest complete download of `id` (offline use), marked as recently used.
     fn newest_entry(&self, library: &Path, id: i64) -> Option<PathBuf> {
         self.newest_complete(library, id)
             .inspect(|path| touch(path))
+    }
+
+    fn exact_complete(
+        &self,
+        library: &Path,
+        id: i64,
+        expected: &OriginalVersion,
+    ) -> Option<PathBuf> {
+        let prefix = format!("{id}-");
+        for entry in std::fs::read_dir(library).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(&prefix) || !is_entry_name(&name) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(entry.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let path = file.path();
+                let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if metadata.is_file()
+                    && !metadata.file_type().is_symlink()
+                    && metadata.len() == expected.length
+                    && self.read_source_version(&path, expected.length).as_deref()
+                        == Some(expected.etag.as_str())
+                {
+                    return Some(path);
+                }
+            }
+        }
+        None
     }
 
     /// The newest complete download of `id` in any version folder.
@@ -558,8 +1156,12 @@ impl DownloadCache {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if name.starts_with(&prefix) && is_entry_name(&name) && path != keep {
-                remove_entry(&self.root, &path);
+            if name.starts_with(&prefix)
+                && is_entry_name(&name)
+                && path != keep
+                && remove_entry(&self.root, &path)
+            {
+                self.remove_source_version(&path);
             }
         }
     }
@@ -638,9 +1240,99 @@ impl DownloadCache {
             }
             if remove_entry(&self.root, &path) {
                 total = total.saturating_sub(size);
+                self.remove_source_version(&path);
             }
         }
     }
+}
+
+fn open_pinned(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Keep cached/staged bytes stable while still allowing playback readers.
+        options.share_mode(1);
+    }
+    options.open(path)
+}
+
+fn same_open_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    let same = left.is_file()
+        && right.is_file()
+        && left.len() == right.len()
+        && left.modified().ok() == right.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        same && left.dev() == right.dev() && left.ino() == right.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        same
+    }
+}
+
+fn stage_original(
+    input: &mut std::fs::File,
+    source: &Path,
+    destination: &Path,
+    length: u64,
+    cancel: &AtomicBool,
+) -> Result<std::fs::File> {
+    // On Windows a conflicting writer/deleter is prevented by open_pinned.
+    // Unix permits removing a cache path while a handle is held: compare the
+    // hard-linked inode to that handle and fall back to copying the handle.
+    let mut owns_destination = false;
+    let result = (|| -> Result<std::fs::File> {
+        match std::fs::hard_link(source, destination) {
+            Ok(()) => {
+                owns_destination = true;
+                let staged = open_pinned(destination)?;
+                if same_open_file(&input.metadata()?, &staged.metadata()?) {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(RemoteError::Cancelled);
+                    }
+                    return Ok(staged);
+                }
+                drop(staged);
+                std::fs::remove_file(destination)?;
+                owns_destination = false;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(error.into());
+            }
+            Err(_) => {}
+        }
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)?;
+        owns_destination = true;
+        input.seek(SeekFrom::Start(0))?;
+        let mut copied = 0_u64;
+        let mut bytes = [0; 256 * 1024];
+        while copied < length {
+            if cancel.load(Ordering::Acquire) {
+                return Err(RemoteError::Cancelled);
+            }
+            let count = (length - copied).min(bytes.len() as u64) as usize;
+            input.read_exact(&mut bytes[..count])?;
+            output.write_all(&bytes[..count])?;
+            copied += count as u64;
+        }
+        output.sync_all()?;
+        drop(output);
+        if cancel.load(Ordering::Acquire) {
+            return Err(RemoteError::Cancelled);
+        }
+        Ok(open_pinned(destination)?)
+    })();
+    if result.is_err() && owns_destination {
+        let _ = std::fs::remove_file(destination);
+    }
+    result
 }
 
 /// `<id>-<16 hex>` version folder names.
@@ -693,7 +1385,13 @@ fn copy_from_memory(
 ) -> Result<bool> {
     let url = source.url.split('?').next().unwrap_or(&source.url);
     let mut buffer = Vec::new();
-    if !playback.copy_complete(url, etag, length, &mut buffer)? {
+    if !playback.complete_original(
+        url,
+        source.library_id.as_deref(),
+        etag,
+        length,
+        Some(&mut buffer),
+    )? {
         return Ok(false);
     }
     let mut file = std::fs::File::create(partial)?;
@@ -740,6 +1438,9 @@ fn download(
                 let mut request = agent.get(&owned.url);
                 if let Some(value) = owned.auth.header() {
                     request = request.header("Authorization", &value);
+                }
+                if let Some(identity) = &owned.library_id {
+                    request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
                 }
                 if let Some((range, etag)) = &range {
                     request = request.header("Range", range).header("If-Range", etag);
@@ -929,6 +1630,7 @@ mod tests {
     }
 
     struct Fixture {
+        library_id: Option<String>,
         etag: String,
         body: Vec<u8>,
         gets: Vec<Option<String>>,
@@ -943,6 +1645,20 @@ mod tests {
     fn server(fixture: Arc<Mutex<Fixture>>) -> TestServer {
         TestServer::start(move |request| {
             let mut fixture = fixture.lock().unwrap();
+            if fixture
+                .library_id
+                .as_deref()
+                .is_some_and(|expected| request.header("x-audiolib-library-id") != Some(expected))
+            {
+                return TestResponse::json(
+                    409,
+                    if request.method == "HEAD" {
+                        ""
+                    } else {
+                        r#"{"error_code":"LIBRARY_CHANGED","message":"sync first"}"#
+                    },
+                );
+            }
             if request.path != "/api/v1/audio/7/stream?download=1"
                 && request.path != "/api/v1/audio/7/stream"
             {
@@ -999,13 +1715,31 @@ mod tests {
     }
 
     fn record() -> AudioFile {
-        AudioFile {
+        AudioFile::from(audiolib_core::AudioFileData {
             id: 7,
             file_path: "/Volumes/SFX/thunder.wav".into(),
             filename: "雷声 近.wav".into(),
             file_size: 300_000,
-            ..AudioFile::default()
+            ..audiolib_core::AudioFileData::default()
+        })
+    }
+
+    #[test]
+    fn empty_download_names_retain_the_supported_original_type() {
+        for extension in ["MP3", "aif", "aiff", "bwf", "flac", "ogg"] {
+            let mut file = record();
+            file.filename.clear();
+            file.file_path = format!("/sounds/source.{extension}");
+            let name = sanitize_filename("", &fallback_audio_filename(&file));
+            assert_eq!(
+                Path::new(&name).extension().unwrap().to_str().unwrap(),
+                extension.to_ascii_lowercase()
+            );
         }
+        let mut unknown = record();
+        unknown.filename.clear();
+        unknown.file_path = "/sounds/unknown.exe".into();
+        assert!(fallback_audio_filename(&unknown).ends_with(".audio"));
     }
 
     fn item(server: &TestServer) -> DownloadItem {
@@ -1020,6 +1754,7 @@ mod tests {
 
     fn fixture(etag: &str, fill: u8) -> Arc<Mutex<Fixture>> {
         Arc::new(Mutex::new(Fixture {
+            library_id: None,
             etag: etag.into(),
             body: vec![fill; 300_000],
             gets: Vec::new(),
@@ -1237,6 +1972,318 @@ mod tests {
     }
 
     #[test]
+    fn owned_original_retains_exact_version_across_eviction_and_offline_use() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fixture("\"owned-v1\"", 6);
+        let server = server(state.clone());
+        let cache = DownloadCache::new(directory.path().join("cache"), 0);
+        let stage = tempfile::tempdir_in(directory.path()).unwrap();
+        let first_path = stage.path().join("original.wav");
+        let first = cache
+            .prepare_owned_original(
+                "lib-1",
+                &item(&server),
+                None,
+                &first_path,
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(first.path, first_path);
+        assert_eq!(first.etag.as_deref(), Some("\"owned-v1\""));
+        assert_eq!(first.length, 300_000);
+        assert!(!first.offline);
+        let cached = cache
+            .newest_complete(&cache.library_dir("lib-1"), 7)
+            .unwrap();
+        // The version receipt is outside each audio entry and cannot win the
+        // newest-original selection even if its mtime is newer than the WAV.
+        assert_eq!(cached.file_name().unwrap(), "雷声 近.wav");
+        state.lock().unwrap().root_offline = true;
+        let second_path = stage.path().join("offline.wav");
+        let second = cache
+            .prepare_owned_original(
+                "lib-1",
+                &item(&server),
+                None,
+                &second_path,
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(second.offline);
+        assert_eq!(second.etag, first.etag);
+        cache.evict(&[]);
+        assert_eq!(std::fs::read(&first.path).unwrap(), vec![6; 300_000]);
+        assert_eq!(std::fs::read(&second.path).unwrap(), vec![6; 300_000]);
+        assert_eq!(state.lock().unwrap().gets.len(), 1);
+    }
+
+    #[test]
+    fn staging_does_not_replace_files_or_publish_cancelled_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fixture("\"owned-v1\"", 4);
+        let server = server(state);
+        let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
+        let target = directory.path().join("keep.wav");
+        std::fs::write(&target, b"keep").unwrap();
+        assert!(
+            cache
+                .prepare_owned_original(
+                    "lib-1",
+                    &item(&server),
+                    None,
+                    &target,
+                    &mut |_| {},
+                    &AtomicBool::new(false),
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        let cancelled = directory.path().join("cancelled.wav");
+        let cancel = AtomicBool::new(false);
+        assert!(matches!(
+            cache.prepare_owned_original(
+                "lib-1",
+                &item(&server),
+                None,
+                &cancelled,
+                &mut |progress| {
+                    if progress.total == Some(progress.received) {
+                        cancel.store(true, Ordering::Release);
+                    }
+                },
+                &cancel,
+            ),
+            Err(RemoteError::Cancelled)
+        ));
+        assert!(!cancelled.exists());
+    }
+
+    #[test]
+    fn an_offline_legacy_cache_reports_unknown_etag_without_inventing_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fixture("\"legacy\"", 5);
+        let server = server(state.clone());
+        let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
+        let cached = cache
+            .ensure(
+                "lib-1",
+                &item(&server),
+                None,
+                &mut |_, _| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        std::fs::remove_file(cache.source_version_path(&cached).unwrap()).unwrap();
+        state.lock().unwrap().root_offline = true;
+        let owned = cache
+            .prepare_owned_original(
+                "lib-1",
+                &item(&server),
+                None,
+                &directory.path().join("legacy.wav"),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(owned.offline);
+        assert_eq!(owned.etag, None);
+        assert_eq!(std::fs::read(&owned.path).unwrap(), vec![5; 300_000]);
+    }
+
+    #[test]
+    fn exact_offline_version_can_use_an_older_verified_original_and_reject_unknown_receipts() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fixture("\"v2\"", 2);
+        let server = server(state.clone());
+        let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
+        let library = cache.library_dir("lib-1");
+        let first = library
+            .join(format!("7-{}", etag_token("\"v1\"")))
+            .join("original.wav");
+        let second = library
+            .join(format!("7-{}", etag_token("\"v2\"")))
+            .join("original.wav");
+        for (path, etag, fill) in [(&first, "\"v1\"", 1), (&second, "\"v2\"", 2)] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, vec![fill; 300_000]).unwrap();
+            cache
+                .completed_original(
+                    path.clone(),
+                    &DownloadProbe {
+                        etag: Some(etag.into()),
+                        length: Some(300_000),
+                        filename: Some("original.wav".into()),
+                    },
+                )
+                .unwrap();
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(cache.newest_complete(&library, 7).unwrap(), second);
+        state.lock().unwrap().root_offline = true;
+        let expected = OriginalVersion {
+            etag: "\"v1\"".into(),
+            length: 300_000,
+            offline: false,
+        };
+        assert_eq!(
+            cache
+                .original_version_expected(
+                    "lib-1",
+                    7,
+                    &item(&server).source,
+                    &AtomicBool::new(false),
+                    &expected
+                )
+                .unwrap()
+                .etag,
+            expected.etag
+        );
+        let path = directory.path().join("exact-v1.wav");
+        let original = cache
+            .prepare_owned_original_version(
+                "lib-1",
+                &item(&server),
+                None,
+                (&path, &expected),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert!(original.offline);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![1; 300_000]);
+        std::fs::remove_file(cache.source_version_path(&first).unwrap()).unwrap();
+        assert!(
+            cache
+                .original_version_expected(
+                    "lib-1",
+                    7,
+                    &item(&server).source,
+                    &AtomicBool::new(false),
+                    &expected
+                )
+                .is_err(),
+            "A legacy filename token cannot stand in for the missing v1 receipt"
+        );
+    }
+
+    #[test]
+    fn only_published_originals_skip_the_slice_range_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
+        let memory = MemoryCache::new(crate::DEFAULT_MEMORY_CACHE_BYTES);
+        let file = record();
+        let version = OriginalVersion {
+            etag: "\"v1\"".into(),
+            length: 40,
+            offline: false,
+        };
+        let mut source = StreamSource::new("http://localhost/unused", SourceAuth::None);
+        source.library_id = Some("lib-1".into());
+        let entry =
+            cache
+                .library_dir("lib-1")
+                .join(format!("{}-{}", file.id, etag_token(&version.etag)));
+        let item = DownloadItem { file, source };
+        let cached = || cache.has_slice_original(&item, &version, &memory);
+        std::fs::create_dir_all(&entry).unwrap();
+        assert!(!cached());
+        let partial = entry.join("original.wav.part");
+        std::fs::write(&partial, [0; 40]).unwrap();
+        assert!(!cached());
+        let published = entry.join("original.wav");
+        std::fs::write(&published, [0; 20]).unwrap();
+        assert!(!cached());
+        std::fs::write(&published, [0; 40]).unwrap();
+        assert!(cached());
+    }
+
+    #[test]
+    fn versioned_slice_reuses_one_head_and_rejects_a_changed_file_before_get() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = fixture("\"v1\"", 1);
+        let server = server(state.clone());
+        let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
+        let version = OriginalVersion {
+            etag: "\"v1\"".into(),
+            length: 300_000,
+            offline: false,
+        };
+        let pin = |path: &Path| {
+            cache.prepare_owned_original_version(
+                "lib-1",
+                &item(&server),
+                None,
+                (path, &version),
+                &mut |_| {},
+                &AtomicBool::new(false),
+            )
+        };
+        let first = pin(&directory.path().join("first.wav")).unwrap();
+        assert_eq!(first.length, 300_000);
+        assert_eq!(state.lock().unwrap().heads, 1);
+        state.lock().unwrap().etag = "\"v2\"".into();
+        assert!(matches!(
+            pin(&directory.path().join("second.wav")),
+            Err(RemoteError::Changed(_))
+        ));
+        let state = state.lock().unwrap();
+        assert_eq!(state.heads, 2);
+        assert_eq!(state.gets.len(), 1);
+    }
+
+    #[test]
+    fn slice_ranges_require_matching_validator_extent_and_body() {
+        let server = TestServer::start(|request| {
+            assert_eq!(request.header("Range"), Some("bytes=10-13"));
+            assert_eq!(request.header("If-Range"), Some("\"v1\""));
+            assert_eq!(
+                request.header(crate::client::LIBRARY_ID_HEADER),
+                Some("wave-library")
+            );
+            let (status, tag, span, data) = match request.path.as_str() {
+                "/ok" => (206, "\"v1\"", "bytes 10-13/40", vec![1; 4]),
+                "/changed" => (206, "\"v2\"", "bytes 10-13/40", vec![1; 4]),
+                "/wrong" => (206, "\"v1\"", "bytes 11-14/40", vec![1; 4]),
+                "/short" => (206, "\"v1\"", "bytes 10-13/40", vec![1; 3]),
+                "/ignored" => (200, "\"v1\"", "", vec![1; 40]),
+                _ => unreachable!(),
+            };
+            TestResponse::bytes(status, data)
+                .with_header("ETag", tag)
+                .with_header("Content-Range", span)
+        });
+        let read = |route: &str| {
+            let mut source = StreamSource::new(format!("{}/{route}", server.url), SourceAuth::None);
+            source.library_id = Some("wave-library".into());
+            let version = OriginalVersion {
+                etag: "\"v1\"".into(),
+                length: 40,
+                offline: false,
+            };
+            read_original_range(&source, &version, 10..14, &AtomicBool::new(false))
+        };
+        assert_eq!(read("ok").unwrap(), Some(vec![1; 4]));
+        assert!(matches!(read("changed"), Err(RemoteError::Changed(_))));
+        assert!(matches!(read("wrong"), Err(RemoteError::Protocol(_))));
+        assert!(matches!(read("short"), Err(RemoteError::Protocol(_))));
+        assert!(read("ignored").unwrap().is_none());
+    }
+
+    #[test]
+    fn weak_or_missing_source_etags_are_never_export_identities() {
+        assert!(strong_etag(None).is_err());
+        assert!(strong_etag(Some("W/\"source\"".into())).is_err());
+        assert!(strong_etag(Some("\"source\"".into())).is_ok());
+    }
+
+    #[test]
     fn complete_in_memory_original_with_the_same_etag_is_reused() {
         let directory = tempfile::tempdir().unwrap();
         let state = fixture("\"v1\"", 3);
@@ -1289,11 +2336,14 @@ mod tests {
         let state = fixture("\"v1\"", 0);
         state.lock().unwrap().body = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         state.lock().unwrap().cut_first_get = Some(100_000);
+        state.lock().unwrap().library_id = Some("lib-1".into());
         let server = server(state.clone());
+        let mut bound_item = item(&server);
+        bound_item.source.library_id = Some("lib-1".into());
         let cache = DownloadCache::new(directory.path().join("cache"), u64::MAX);
         let cancel = AtomicBool::new(false);
         let error = cache
-            .ensure("lib-1", &item(&server), None, &mut |_, _| {}, &cancel)
+            .ensure("lib-1", &bound_item, None, &mut |_, _| {}, &cancel)
             .unwrap_err();
         assert!(
             matches!(
@@ -1303,7 +2353,7 @@ mod tests {
             "{error:?}"
         );
         let path = cache
-            .ensure("lib-1", &item(&server), None, &mut |_, _| {}, &cancel)
+            .ensure("lib-1", &bound_item, None, &mut |_, _| {}, &cancel)
             .unwrap();
         let expected = state.lock().unwrap().body.clone();
         assert_eq!(std::fs::read(&path).unwrap(), expected);
@@ -1324,6 +2374,13 @@ mod tests {
                 .flatten()
                 .all(|entry| !entry.file_name().to_string_lossy().ends_with(".part"))
         );
+        // A cached complete file cannot turn an explicit identity rejection into
+        // offline success; HEAD's empty 409 is classified through a bound GET.
+        state.lock().unwrap().library_id = Some("lib-2".into());
+        assert!(matches!(
+            cache.ensure("lib-1", &bound_item, None, &mut |_, _| {}, &cancel),
+            Err(RemoteError::LibraryChanged(_))
+        ));
     }
 
     #[test]

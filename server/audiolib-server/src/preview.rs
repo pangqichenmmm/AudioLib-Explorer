@@ -359,6 +359,8 @@ impl FlacPlan {
         }
         args.extend(
             [
+                "-protocol_whitelist",
+                "file,pipe",
                 "-i",
                 input,
                 "-map",
@@ -869,7 +871,9 @@ mod tests {
             .ffmpeg_args("/dev/fd/0");
         let text = args.join(" ");
         assert!(
-            text.starts_with("-nostdin -hide_banner -loglevel error -ss 2.500000 -i /dev/fd/0 "),
+            text.starts_with(
+                "-nostdin -hide_banner -loglevel error -ss 2.500000 -protocol_whitelist file,pipe -i /dev/fd/0 "
+            ),
             "{text}"
         );
         assert!(

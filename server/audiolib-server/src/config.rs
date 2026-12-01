@@ -29,6 +29,8 @@ pub const DEFAULT_FFMPEG_PATH: &str = "/opt/homebrew/bin/ffmpeg";
 pub const DEFAULT_MAX_TRANSCODES: usize = 4;
 /// Default limit of concurrent `/audio/{id}/preview` responses (both codecs).
 pub const DEFAULT_MAX_PREVIEWS: usize = 8;
+/// Default bound on in-flight AI upstream calls.
+pub const DEFAULT_MAX_AI_REQUESTS: usize = 4;
 /// Minimum accepted bearer token length in characters.
 pub const MIN_TOKEN_CHARS: usize = 32;
 
@@ -37,6 +39,9 @@ pub const MIN_TOKEN_CHARS: usize = 32;
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    /// Offer derived read-only schema-8 snapshots during the client-upgrade transition.
+    #[serde(default = "default_legacy_snapshot_enabled")]
+    pub legacy_snapshot_enabled: bool,
     /// Listen address, default [`DEFAULT_BIND`].
     #[serde(default = "default_bind")]
     pub bind: SocketAddr,
@@ -77,6 +82,14 @@ pub struct ServerConfig {
     /// Name of the environment variable holding the token, default [`DEFAULT_TOKEN_ENV`].
     #[serde(default)]
     pub token_env: Option<String>,
+    /// Explicit AI protocol/base URL allowlist. Empty (the default) disables AI relay.
+    /// These endpoints are trusted administrative network destinations, including any
+    /// configured LAN endpoint; client-supplied URLs cannot expand this list.
+    #[serde(default)]
+    pub ai_upstreams: Vec<AiUpstream>,
+    /// Concurrent AI upstream calls (1..=64, default 4); further calls get 503 `BUSY`.
+    #[serde(default = "default_max_ai_requests")]
+    pub max_ai_requests: usize,
     /// Seconds between background library change checks (1..=3600, default 3).
     #[serde(default = "default_poll_secs")]
     pub revision_poll_secs: u64,
@@ -147,6 +160,20 @@ pub struct ServerConfig {
     pub roots: Vec<RootConfig>,
 }
 
+fn default_legacy_snapshot_enabled() -> bool {
+    true
+}
+
+/// One administrator-approved AI endpoint; never contains provider credentials.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiUpstream {
+    /// Exact provider wire protocol, for example `magpie` or `chat_completions`.
+    pub protocol: audiolib_ai::config::Protocol,
+    /// Exact upstream base URL, including any reverse-proxy prefix.
+    pub base_url: String,
+}
+
 /// One configured scan root shared with clients.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -187,6 +214,9 @@ fn default_poll_secs() -> u64 {
 }
 fn default_max_streams() -> usize {
     DEFAULT_MAX_STREAMS
+}
+fn default_max_ai_requests() -> usize {
+    DEFAULT_MAX_AI_REQUESTS
 }
 fn default_root_check_secs() -> u64 {
     300
@@ -326,6 +356,7 @@ impl ServerConfig {
         if !(1..=1024).contains(&self.max_streams) {
             bail!("max_streams must be 1..=1024");
         }
+        crate::ai_relay::validate_config(self)?;
         if !(60..=86_400).contains(&self.root_check_secs) {
             bail!("root_check_secs must be 60..=86400");
         }
@@ -428,17 +459,15 @@ impl BearerToken {
         Self::new(value).with_context(|| format!("Invalid bearer token in {name}"))
     }
 
-    /// Compare a presented token without early exit on the first differing byte.
+    /// Compare a presented token in constant time via SHA-256 digests.
     pub fn matches(&self, presented: &str) -> bool {
-        let expected = self.0.as_bytes();
-        let presented = presented.as_bytes();
-        let mut difference = expected.len() ^ presented.len();
-        for index in 0..expected.len().max(presented.len()) {
-            let left = expected.get(index).copied().unwrap_or(0);
-            let right = presented.get(index).copied().unwrap_or(0);
-            difference |= usize::from(left ^ right);
+        let expected = ring::digest::digest(&ring::digest::SHA256, self.0.as_bytes());
+        let presented = ring::digest::digest(&ring::digest::SHA256, presented.as_bytes());
+        let mut diff = 0_u8;
+        for (&a, &b) in expected.as_ref().iter().zip(presented.as_ref().iter()) {
+            diff |= std::hint::black_box(a ^ b);
         }
-        difference == 0
+        std::hint::black_box(diff) == 0
     }
 }
 

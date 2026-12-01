@@ -1,10 +1,14 @@
 /target/
+/target-debug/
+/.audiolib-target-init.lock
 /dist/
 /local_release/
 /local_release.rar
 /beta_release/
 /release-upload/
 /tools/.build-tools/
+/tools/build-portable-local.cmd
+/tools/run-latest-local.cmd
 /.rust-validation/
 
 # User libraries, source audio fixtures, and generated runtime state.
@@ -37,3 +41,4 @@ __pycache__/
 # Generated validation reports (written by tools/validate-*.ps1; not tracked).
 /doc/Rust_*.json
 /doc/Rust_*.txt
+tmp/

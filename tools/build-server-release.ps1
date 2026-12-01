@@ -1,15 +1,22 @@
 # tools/build-server-release.ps1
-# Build the headless server on its native Unix release host. Packaging and
+# Build the headless server on its native release host (Unix or Windows MSVC). Packaging and
 # dependency installation belong to the caller; this script never installs a SDK.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('x86_64-unknown-linux-gnu', 'aarch64-apple-darwin')]
-    [string]$Target
+    [ValidateSet('x86_64-pc-windows-msvc', 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'aarch64-apple-darwin')]
+    [string]$Target,
+    [switch]$CleanBuildArtifacts = $true,
+    [switch]$BuildValidationFixture
 )
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-if ($IsWindows) { throw 'Use tools/build-release.ps1 for the Windows server release.' }
+. (Join-Path $PSScriptRoot 'build-cache.ps1')
+$buildLease = $null
+$buildEnvironment = $null
+if ($CleanBuildArtifacts -and !$env:AUDIOLIB_DEFER_BUILD_CLEANUP -and $PSVersionTable.PSVersion -lt [version]'7.3') { throw 'Use pwsh 7.3+ for automatic build cleanup, or -CleanBuildArtifacts:$false.' }
+$isWindowsTarget = $Target -ceq 'x86_64-pc-windows-msvc'
+if ($isWindowsTarget -ne [bool]$IsWindows) { throw 'The server release target must be built on its native OS.' }
 $compilerDetails = & rustc -vV
 if ($LASTEXITCODE -ne 0) { throw 'Could not determine the installed Rust host.' }
 $hostLine = @($compilerDetails | Where-Object { $_ -match '^host: ' })
@@ -24,71 +31,33 @@ $savedEnvironment = @{}
 foreach ($key in @($encodedFlagKey, $nativeFlagKey, $shellFlagKey)) {
     $savedEnvironment[$key] = [Environment]::GetEnvironmentVariable($key)
 }
+. (Join-Path $PSScriptRoot 'server-release-flags.ps1')
+$flags = Get-AudioLibServerReleaseFlags $taskRoot $Target
 $flagSeparator = [char]31
-$releaseFlags = [Collections.Generic.List[string]]::new()
-if ($savedEnvironment[$encodedFlagKey]) {
-    foreach ($flag in $savedEnvironment[$encodedFlagKey].Split($flagSeparator)) {
-        $releaseFlags.Add($flag)
-    }
-} elseif ($env:RUSTFLAGS) {
-    # Cargo also splits unencoded RUSTFLAGS on whitespace. Callers with a flag
-    # containing spaces must use CARGO_ENCODED_RUSTFLAGS instead.
-    foreach ($flag in ($env:RUSTFLAGS -split '\s+' | Where-Object { $_ })) {
-        $releaseFlags.Add($flag)
-    }
-}
-if (@($releaseFlags | Where-Object { $_.Contains('+crt-static') }).Count) {
-    throw 'GNU Linux and macOS server releases must not enable +crt-static.'
-}
-
-$userProfile = if ($env:USERPROFILE) {
-    $env:USERPROFILE
-} elseif ($env:HOME) {
-    $env:HOME
-} else {
-    [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
-}
-if (!$userProfile) { throw 'Could not determine the native user home for path remapping.' }
-$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userProfile '.cargo' }
-$rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $userProfile '.rustup' }
-$targetDirectory = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $taskRoot 'target' }
-$pathMappings = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
-$pathMappings[[IO.Path]::GetFullPath($taskRoot)] = '/audiolib/source'
-$pathMappings[[IO.Path]::GetFullPath($userProfile, $taskRoot)] = '/audiolib/user'
-$pathMappings[[IO.Path]::GetFullPath($cargoHome, $taskRoot)] = '/audiolib/cargo'
-$pathMappings[[IO.Path]::GetFullPath($rustupHome, $taskRoot)] = '/audiolib/rustup'
-$pathMappings[[IO.Path]::GetFullPath($targetDirectory, $taskRoot)] = '/audiolib/build'
-
-# Each remap is one encoded Rust argument, including when a source directory has
-# spaces. Native cc-rs flags use its shell parser and quoted individual arguments.
-function ConvertTo-NativeFlag([string]$Flag) {
-    $quote = [string][char]39
-    $escapedQuote = $quote + [char]34 + $quote + [char]34 + $quote
-    return $quote + $Flag.Replace($quote, $escapedQuote) + $quote
-}
-$nativeFlags = [Collections.Generic.List[string]]::new()
-$nativeFlags.Add('-DNDEBUG')
-foreach ($sourcePrefix in ($pathMappings.Keys | Sort-Object Length -Descending)) {
-    $releaseFlags.Add('--remap-path-prefix=' + $sourcePrefix + '=' + $pathMappings[$sourcePrefix])
-    $nativeFlags.Add('-ffile-prefix-map=' + $sourcePrefix + '=' + $pathMappings[$sourcePrefix])
-}
-$quotedNativeFlags = @($nativeFlags | ForEach-Object { ConvertTo-NativeFlag $_ }) -join ' '
-$combinedNativeFlags = ($savedEnvironment[$nativeFlagKey] + ' ' + $quotedNativeFlags).Trim()
 $enteredWorkspace = $false
 try {
+    $buildLease = Enter-AudioLibBuildLease $taskRoot
+    $buildEnvironment = Enter-AudioLibBuildEnvironment $taskRoot
     Push-Location -LiteralPath $taskRoot
     $enteredWorkspace = $true
-    [Environment]::SetEnvironmentVariable($encodedFlagKey, ($releaseFlags -join $flagSeparator))
+    [Environment]::SetEnvironmentVariable($encodedFlagKey, ($flags.rust_flags -join $flagSeparator))
     # Headless server features currently exclude SoundTouch. Keep native release
     # mode and __FILE__ remapping explicit if a dependency later enables it;
     # cc-rs retains caller global/target flags and appends these target flags last.
-    [Environment]::SetEnvironmentVariable($nativeFlagKey, $combinedNativeFlags)
+    [Environment]::SetEnvironmentVariable($nativeFlagKey, $flags.native_flags)
     [Environment]::SetEnvironmentVariable($shellFlagKey, '1')
-    cargo build -p audiolib-server --release --locked --no-default-features --target $Target
+    $buildArguments = @('build', '-p', 'audiolib-server', '-p', 'audiolib-db', '--bin', 'audiolib-server', '--bin', 'audiolib-migrate', '--release', '--locked', '--no-default-features', '--target', $Target)
+    if ($BuildValidationFixture) { $buildArguments += @('--bin', 'search-benchmark') }
+    cargo @buildArguments
     if ($LASTEXITCODE -ne 0) { throw 'Rust server release build failed.' }
 } finally {
+    if ($buildLease) { $buildLease.Dispose() }
+    if ($buildEnvironment) { Exit-AudioLibBuildEnvironment $buildEnvironment }
     foreach ($key in $savedEnvironment.Keys) {
         [Environment]::SetEnvironmentVariable($key, $savedEnvironment[$key])
     }
     if ($enteredWorkspace) { Pop-Location }
+}
+if ($CleanBuildArtifacts -and !$env:AUDIOLIB_DEFER_BUILD_CLEANUP) {
+    Invoke-AudioLibPostBuildCleanup $taskRoot $buildEnvironment.TargetDirectory
 }

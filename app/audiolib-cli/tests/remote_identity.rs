@@ -72,6 +72,55 @@ fn cli(root: &Path, args: &[&str]) -> Value {
     reply
 }
 
+#[test]
+fn temporary_url_uses_only_its_bound_credentials() {
+    let directory = tempfile::tempdir().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let requests = seen.clone();
+    let server = TestServer::start(move |request| {
+        if let Some(response) = test_server::marker_handshake(&request.path) {
+            return response;
+        }
+        requests.lock().unwrap().push((
+            request.path.to_owned(),
+            request.header("authorization").map(str::to_owned),
+        ));
+        TestResponse::json(200, "[]")
+    });
+    let original = format!("{}/saved", server.url);
+    let other = format!("{}/Other", server.url);
+    std::fs::write(
+        directory.path().join("settings.json"),
+        json!({
+            "data_source": {"mode":"server","server_url": original}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let config = audiolib_core::config::AppConfig::load_in(directory.path().into()).unwrap();
+    audiolib_remote::save_profile_secrets(
+        directory.path(),
+        &config.data_source,
+        &mut audiolib_remote::RemoteSecrets {
+            token: "test-only".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for url in [&original, &other] {
+        assert_eq!(
+            cli(directory.path(), &["remote", "roots", "--url", url])["success"],
+            true
+        );
+    }
+    let requests = seen.lock().unwrap();
+    assert!(requests.contains(&(
+        "/saved/api/v1/roots".into(),
+        Some("Bearer test-only".into())
+    )));
+    assert!(requests.contains(&("/Other/api/v1/roots".into(), None)));
+}
+
 fn rejected_id_commands(root: &Path, message: &str) {
     for args in [
         vec!["remote", "edit", "7", "--notes", "wrong notes"],
@@ -173,23 +222,26 @@ fn matching_library_with_normalized_url_allows_edits_plays_and_downloads() {
                     TestResponse::json(
                         200,
                         &json!({
-                            "file": audiolib_core::AudioFile {
+                            "file": audiolib_core::AudioFile::from(audiolib_core::AudioFileData {
                                 id: 7,
                                 file_path: "/A/original.wav".into(),
                                 filename: "original.wav".into(),
                                 notes: "saved notes".into(),
                                 attributes: json!({"modified_at":"2026-10-24 12:34:56.789"}),
                                 ..Default::default()
-                            },
+                            }),
                             "revision_before": before,
                             "revision": *revision
                         })
                         .to_string(),
                     )
                 }
-                (_, "/api/v1/audio/7/stream?download=1") => TestResponse::bytes(200, vec![42; 52])
+                (_, "/api/v1/audio/7/stream?download=1") => {
+                    assert_eq!(request.header(audiolib_remote::LIBRARY_ID_HEADER), Some(LIBRARY));
+                    TestResponse::bytes(200, vec![42; 52])
                     .with_header("ETag", "\"test-v1\"")
-                    .with_header("Content-Disposition", "attachment; filename=original.wav"),
+                    .with_header("Content-Disposition", "attachment; filename=original.wav")
+                },
                 _ => TestResponse::json(404, "{}"),
             }
         })
@@ -293,7 +345,7 @@ fn remote_test_reports_incompatible_schema_and_retains_api_and_cache_evidence() 
                 "/api/v1/health" => TestResponse::json(200, r#"{"status":"ok","version":"0.4.0"}"#),
                 "/api/v1/library" => TestResponse::json(
                     200,
-                    &json!({"library_id": LIBRARY, "schema_version":7,"revision":282}).to_string(),
+                    &json!({"library_id": LIBRARY, "schema_version":audiolib_db::MAX_SNAPSHOT_SCHEMA+1,"revision":282}).to_string(),
                 ),
                 "/api/v1/roots" => TestResponse::json(200, "[]"),
                 _ => TestResponse::json(500, "{}"),
@@ -306,7 +358,10 @@ fn remote_test_reports_incompatible_schema_and_retains_api_and_cache_evidence() 
     let reply = cli(directory.path(), &["remote", "test"]);
     assert_eq!(reply["success"], false, "{reply}");
     assert_eq!(reply["error_code"], "REMOTE_TEST_FAILED");
-    assert_eq!(reply["data"]["library"]["schema_version"], 7);
+    assert_eq!(
+        reply["data"]["library"]["schema_version"],
+        audiolib_db::MAX_SNAPSHOT_SCHEMA + 1
+    );
     assert_eq!(reply["data"]["server_version"], "0.4.0");
     assert!(reply["data"].get("unauthorized").is_none());
     let steps = reply["data"]["steps"].as_array().unwrap();
@@ -317,13 +372,16 @@ fn remote_test_reports_incompatible_schema_and_retains_api_and_cache_evidence() 
     );
     let library = steps.iter().find(|step| step["step"] == "library").unwrap();
     assert_eq!(library["ok"], false);
-    assert!(library["message"].as_str().unwrap().contains("schema 7"));
     assert!(
         library["message"]
             .as_str()
             .unwrap()
-            .contains("newer than this client supports (6)")
+            .contains(&format!("schema {}", audiolib_db::MAX_SNAPSHOT_SCHEMA + 1))
     );
+    assert!(library["message"].as_str().unwrap().contains(&format!(
+        "newer than this client supports ({})",
+        audiolib_db::MAX_SNAPSHOT_SCHEMA
+    )));
     assert_eq!(cache.active().unwrap(), state);
     assert_eq!(std::fs::read(cache.database_path(&state)).unwrap(), before);
     assert_eq!(

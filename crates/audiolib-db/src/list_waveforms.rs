@@ -16,7 +16,7 @@ use std::{
     fs,
     path::Path,
     sync::{
-        Mutex,
+        Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::UNIX_EPOCH,
@@ -54,15 +54,81 @@ impl FileVersion {
     }
 }
 
+/// Maximum entries retained in each per-session list-waveform memory map.
+#[cfg(feature = "scanner")]
+const MAX_LIST_WAVEFORM_MEMORY_ENTRIES: usize = 4_096;
+
 /// Session memory of the provider: file versions that differ from their (not yet
 /// rescanned) record but whose rows were computed from that version, and decode
 /// failures, so neither is recomputed while the file stays unchanged.
 #[derive(Default)]
 pub(crate) struct ListWaveformMemory {
     computed: Mutex<HashMap<i64, FileVersion>>,
-    // Written by the decoder (`scanner` feature) only.
-    #[cfg_attr(not(feature = "scanner"), allow(dead_code))]
     failed: Mutex<HashMap<i64, (FileVersion, String)>>,
+}
+
+impl ListWaveformMemory {
+    pub(crate) fn clear(&self) {
+        self.computed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    fn computed_matches(&self, id: i64, disk: FileVersion) -> bool {
+        self.computed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            == Some(&disk)
+    }
+
+    #[cfg(feature = "scanner")]
+    fn record_computed(&self, id: i64, version: FileVersion) {
+        let mut computed = self.computed.lock().unwrap_or_else(PoisonError::into_inner);
+        if computed.len() >= MAX_LIST_WAVEFORM_MEMORY_ENTRIES && !computed.contains_key(&id) {
+            computed.clear();
+        }
+        computed.insert(id, version);
+    }
+
+    #[cfg(feature = "scanner")]
+    fn remove_computed(&self, id: i64) {
+        self.computed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    #[cfg(feature = "scanner")]
+    fn get_failed(&self, id: i64) -> Option<(FileVersion, String)> {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .cloned()
+    }
+
+    #[cfg(feature = "scanner")]
+    fn record_failed(&self, id: i64, version: FileVersion, message: String) {
+        let mut failed = self.failed.lock().unwrap_or_else(PoisonError::into_inner);
+        if failed.len() >= MAX_LIST_WAVEFORM_MEMORY_ENTRIES && !failed.contains_key(&id) {
+            failed.clear();
+        }
+        failed.insert(id, (version, message));
+    }
+
+    #[cfg(feature = "scanner")]
+    fn remove_failed(&self, id: i64) {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
+    }
 }
 
 struct Record {
@@ -135,8 +201,8 @@ impl SqliteProvider {
                 };
             }
         };
-        let current = record.version.describes(disk)
-            || self.list_waveform_memory.computed.lock().unwrap().get(&id) == Some(&disk);
+        let current =
+            record.version.describes(disk) || self.list_waveform_memory.computed_matches(id, disk);
         match ListWaveform::from_min_max_le(samples_per_pixel, &min, &max) {
             // A damaged row is recomputed like a stale one.
             Ok(waveform) if current => ListWaveformState::Ready { waveform },
@@ -315,12 +381,10 @@ impl SqliteProvider {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some((version, message)) = self.list_waveform_memory.failed.lock().unwrap().get(&id)
-            && *version == before
+        if let Some((version, message)) = self.list_waveform_memory.get_failed(id)
+            && version == before
         {
-            return Ok(ListWaveformState::Failed {
-                message: message.clone(),
-            });
+            return Ok(ListWaveformState::Failed { message });
         }
         let waveform = match audiolib_audio::list_waveform_with_cancel(path, cancel) {
             Ok(waveform) => waveform,
@@ -329,10 +393,7 @@ impl SqliteProvider {
             Err(error) => {
                 let message = error.to_string();
                 self.list_waveform_memory
-                    .failed
-                    .lock()
-                    .unwrap()
-                    .insert(id, (before, message.clone()));
+                    .record_failed(id, before, message.clone());
                 return Ok(ListWaveformState::Failed { message });
             }
         };
@@ -340,13 +401,12 @@ impl SqliteProvider {
         if FileVersion::of(path).ok() != Some(before) {
             return Ok(ListWaveformState::Pending { previous: None });
         }
-        self.list_waveform_memory.failed.lock().unwrap().remove(&id);
+        self.list_waveform_memory.remove_failed(id);
         if self.store_list_waveform(id, record.version, &waveform)? {
-            let mut computed = self.list_waveform_memory.computed.lock().unwrap();
             if record.version.describes(before) {
-                computed.remove(&id);
+                self.list_waveform_memory.remove_computed(id);
             } else {
-                computed.insert(id, before);
+                self.list_waveform_memory.record_computed(id, before);
             }
         }
         Ok(ListWaveformState::Ready { waveform })

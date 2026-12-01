@@ -1,0 +1,420 @@
+{
+  "EM-01": {
+    "bext_invalid_utf8": {
+      "probe": {
+        "attributes_sha256": "3372b897efaf316303dab322879d935a79f85814153610a20e6dc4fd07c5e535",
+        "bext_description": "ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "bext_len_past_eof": {
+      "probe": {
+        "ok": false
+      },
+      "scan_added": 0,
+      "scan_errors": 1
+    },
+    "bext_odd_unpadded": {
+      "probe": {
+        "ok": false
+      },
+      "scan_added": 0,
+      "scan_errors": 1
+    },
+    "bext_short": {
+      "probe": {
+        "attributes_sha256": "3314ec81df0cdccd196cb6e612c2ee18dd54488c804ebad11c4034f8dcf6ee3e",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    }
+  },
+  "EM-02": {
+    "ixml_bad_encoding": {
+      "probe": {
+        "attributes_sha256": "8837b6e0ea020ff96a6144bb15c146770521980ddbeefbcd5dd3c60f57a0651a",
+        "bext_description": "bextsurvives",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "ixml_binary": {
+      "probe": {
+        "attributes_sha256": "17c4105def8ed1039e853c242372070c9781c6c405428ffbdddd6ec7deef746a",
+        "bext_description": "bextsurvives",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "ixml_unterminated": {
+      "probe": {
+        "attributes_sha256": "1af189fc3a1cc265cd2178655343b25f199befe92944c91985bfdfbe283f9132",
+        "bext_description": "bextsurvives",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "ixml_utf16_odd": {
+      "probe": {
+        "attributes_sha256": "70728a39979fbddefcf9330baf062c426362f0005705457f10949c2830d763b9",
+        "bext_description": "bextsurvives",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    }
+  },
+  "EM-03": {
+    "comm_size_overflow": {
+      "probe": {
+        "attributes_sha256": "b15125247326902202a1cb2c787f3bac18f386bdfa4e010554664cfd04189155",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "comm_truncated_lang": {
+      "probe": {
+        "attributes_sha256": "3d0b26f14c1f1927cef81639627be78982486a72d2eb291342e8471ffe8f9fc2",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "tag_size_lies": {
+      "probe": {
+        "attributes_sha256": "2b31c506d088dae10f005354031ba8004c7abec4871bb4648571a6748fefd2f0",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "txxx_bad_utf16": {
+      "probe": {
+        "attributes_sha256": "63a7d4b5f8082edfb58ca4b34ab84a9a4fe3fee0b7a6d6a415eec60e11254b04",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "txxx_no_separator": {
+      "probe": {
+        "attributes_sha256": "67aeec240a57312756464e2ac02e068dc54e659c9b3f9b920fca4d4ddccc910f",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "txxx_zero": {
+      "probe": {
+        "attributes_sha256": "eb50f8d8cdaaa6bece1af52dd991b30740d613bc33d5f24f8161ed6cf2db1075",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    }
+  },
+  "EM-04": {
+    "gbk": {
+      "attributes": {
+        "bwf_coding_history": "",
+        "bwf_description": "爆炸",
+        "bwf_origination_date": "",
+        "bwf_origination_time": "",
+        "bwf_originator": "",
+        "bwf_originator_reference": "",
+        "bwf_time_reference": 0,
+        "bwf_umid": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "bwf_version": 0,
+        "container": "RIFF",
+        "format_tag": 1,
+        "wav_metadata": {
+          "chunks": [
+            {
+              "bytes": 16,
+              "id": "fmt "
+            },
+            {
+              "bytes": 128,
+              "id": "data"
+            },
+            {
+              "bytes": 602,
+              "id": "bext"
+            },
+            {
+              "bytes": 18,
+              "id": "LIST"
+            }
+          ],
+          "fields": {
+            "description": "爆炸"
+          },
+          "riff_info": {
+            "ICMT": "爆炸"
+          },
+          "version": 5
+        }
+      },
+      "bext_description": "爆炸"
+    },
+    "latin1": {
+      "attributes": {
+        "bwf_coding_history": "",
+        "bwf_description": "café",
+        "bwf_origination_date": "",
+        "bwf_origination_time": "",
+        "bwf_originator": "",
+        "bwf_originator_reference": "",
+        "bwf_time_reference": 0,
+        "bwf_umid": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "bwf_version": 0,
+        "container": "RIFF",
+        "format_tag": 1,
+        "wav_metadata": {
+          "chunks": [
+            {
+              "bytes": 16,
+              "id": "fmt "
+            },
+            {
+              "bytes": 128,
+              "id": "data"
+            },
+            {
+              "bytes": 602,
+              "id": "bext"
+            },
+            {
+              "bytes": 18,
+              "id": "LIST"
+            }
+          ],
+          "fields": {
+            "description": "café"
+          },
+          "riff_info": {
+            "ICMT": "café"
+          },
+          "version": 5
+        }
+      },
+      "bext_description": "café"
+    },
+    "shift_jis": {
+      "attributes": {
+        "bwf_coding_history": "",
+        "bwf_description": "効果音",
+        "bwf_origination_date": "",
+        "bwf_origination_time": "",
+        "bwf_originator": "",
+        "bwf_originator_reference": "",
+        "bwf_time_reference": 0,
+        "bwf_umid": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "bwf_version": 0,
+        "container": "RIFF",
+        "format_tag": 1,
+        "wav_metadata": {
+          "chunks": [
+            {
+              "bytes": 16,
+              "id": "fmt "
+            },
+            {
+              "bytes": 128,
+              "id": "data"
+            },
+            {
+              "bytes": 602,
+              "id": "bext"
+            },
+            {
+              "bytes": 20,
+              "id": "LIST"
+            }
+          ],
+          "fields": {
+            "description": "効果音"
+          },
+          "riff_info": {
+            "ICMT": "効果音"
+          },
+          "version": 5
+        }
+      },
+      "bext_description": "効果音"
+    }
+  },
+  "EM-05": {
+    "ixml_101mb": {
+      "after_chunk_extracted": true,
+      "probe": {
+        "attributes_sha256": "e15653f9889371ddab86e95525f5fa1b4a1bded1184b790a1779c790f19df669",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "ixml_declared_4gb": {
+      "probe": {
+        "ok": false
+      },
+      "scan_added": 0,
+      "scan_errors": 1
+    },
+    "junk_101mb": {
+      "after_chunk_extracted": true,
+      "probe": {
+        "attributes_sha256": "cd76182c0c43a9bc19737ac82141cfb373bb6fda91b7b688bf12afc50e38dcb0",
+        "bext_description": "",
+        "ok": true
+      },
+      "scan_added": 1,
+      "scan_errors": 0
+    },
+    "list_declared_200mb": {
+      "probe": {
+        "ok": false
+      },
+      "scan_added": 0,
+      "scan_errors": 1
+    }
+  },
+  "EM-06": {
+    "electrovoice": {
+      "count": 41,
+      "paths_sha256": "1a7c5042bb566791652847b03db08503d96cfffb8e64689bc5d9200e9365871d"
+    },
+    "personage": {
+      "count": 148,
+      "paths_sha256": "1b3acf752fa5a5c37eb712ecb35a66397239ffb3029cce1e746f0f38e4d3b297"
+    },
+    "sortilege": {
+      "count": 120,
+      "paths_sha256": "0898a6a870ca56e427bc31c00ea14d3514bda89903d1ff9af3eb0506bdab11c4"
+    },
+    "zildjian": {
+      "count": 64,
+      "paths_sha256": "46e9682bf4a74cac582687ae61e5ec3029435e72b0c940fc97e5c814ec77277d"
+    }
+  },
+  "EM-07": {
+    "AMBUrbn": {
+      "hits": {
+        "count": 40,
+        "paths_sha256": "3d9522c99a56508ad621833f9c8d1e012421c18c5f841330cc343432a82f34bb"
+      },
+      "tokens": []
+    },
+    "DOORWood": {
+      "hits": {
+        "count": 41,
+        "paths_sha256": "4a3c51ae9cb7e176fe3c04e8942884bf88a33ec7fa60d49fac811ee857c663c5"
+      },
+      "tokens": []
+    },
+    "EXPLReal": {
+      "hits": {
+        "count": 39,
+        "paths_sha256": "4bbda91096944e8e9ebd6d6f0ac45360641d1e6b35c908336e42fd2f8616e15f"
+      },
+      "tokens": []
+    }
+  },
+  "EM-08": {
+    "notes": {
+      "count": 27,
+      "paths_sha256": "6830cccec898a2a5d224644ffb1844454afeafeee3915f2661a1e9c061f3d165"
+    },
+    "tags": {
+      "count": 35,
+      "paths_sha256": "f0e260b6fa171cf7c78bc683f8de867db65df962808bdd1a56bc2da90a78da12"
+    }
+  },
+  "EM-09": {
+    "\\u{30ab}\\u{3099}\\u{20}\\u{64}\\u{6f}\\u{6f}\\u{72}": {
+      "count": 2,
+      "filenames": [
+        "ガ_door.wav",
+        "ガ_door.wav"
+      ],
+      "query": "ガ door"
+    },
+    "\\u{30ac}\\u{20}\\u{64}\\u{6f}\\u{6f}\\u{72}": {
+      "count": 2,
+      "filenames": [
+        "ガ_door.wav",
+        "ガ_door.wav"
+      ],
+      "query": "ガ door"
+    },
+    "\\u{30ac}\\u{30e9}\\u{30b9}": {
+      "count": 1,
+      "filenames": [
+        "ガラス_ワレ.wav"
+      ],
+      "query": "ガラス"
+    },
+    "\\u{45}\\u{58}\\u{50}\\u{4c}\\u{4f}\\u{53}\\u{49}\\u{4f}\\u{4e}": {
+      "count": 1,
+      "filenames": [
+        "EXPLOSION_01.wav"
+      ],
+      "query": "EXPLOSION"
+    },
+    "\\u{53}\\u{46}\\u{58}": {
+      "count": 0,
+      "filenames": [],
+      "query": "SFX"
+    },
+    "\\u{63}\\u{61}\\u{66}\\u{65}\\u{301}": {
+      "count": 2,
+      "filenames": [
+        "café_ambience.wav",
+        "café_ambience.wav"
+      ],
+      "query": "café"
+    },
+    "\\u{63}\\u{61}\\u{66}\\u{e9}": {
+      "count": 2,
+      "filenames": [
+        "café_ambience.wav",
+        "café_ambience.wav"
+      ],
+      "query": "café"
+    },
+    "\\u{ff25}\\u{ff38}\\u{ff30}\\u{ff2c}\\u{ff2f}\\u{ff33}\\u{ff29}\\u{ff2f}\\u{ff2e}": {
+      "count": 1,
+      "filenames": [
+        "ＥＸＰＬＯＳＩＯＮ_０１.wav"
+      ],
+      "query": "ＥＸＰＬＯＳＩＯＮ"
+    },
+    "\\u{ff33}\\u{ff26}\\u{ff38}": {
+      "count": 0,
+      "filenames": [],
+      "query": "ＳＦＸ"
+    },
+    "\\u{ff76}\\u{ff9e}\\u{ff97}\\u{ff7d}": {
+      "count": 1,
+      "filenames": [
+        "ｶﾞﾗｽ_ﾜﾚ.wav"
+      ],
+      "query": "ｶﾞﾗｽ"
+    }
+  }
+}

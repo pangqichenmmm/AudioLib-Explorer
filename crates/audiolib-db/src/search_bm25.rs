@@ -21,18 +21,74 @@ const COLUMNS: usize = 12;
 const MAX_ROWS: usize = 2_097_152;
 const MAX_SLOTS: usize = 16 * 1024 * 1024 / std::mem::size_of::<u32>();
 const MIN_SPLIT_ROWS: usize = 65_536;
+const MIN_PARALLEL_ROWS: i64 = 262_144;
 const MAX_NATIVE_LENGTH_MATCHES: u64 = 65_536;
 const MISSING: u32 = u32::MAX;
+const LENGTH_BLOCK_SLOTS: usize = 4096;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+struct LengthBlocks {
+    len: usize,
+    blocks: Vec<Arc<Vec<u32>>>,
+}
+
+impl LengthBlocks {
+    fn new(len: usize) -> Option<Self> {
+        let mut blocks = Vec::new();
+        blocks
+            .try_reserve_exact(len.div_ceil(LENGTH_BLOCK_SLOTS))
+            .ok()?;
+        let mut remaining = len;
+        while remaining != 0 {
+            let count = remaining.min(LENGTH_BLOCK_SLOTS);
+            let mut block = Vec::new();
+            block.try_reserve_exact(count).ok()?;
+            block.resize(count, MISSING);
+            blocks.push(Arc::new(block));
+            remaining -= count;
+        }
+        Some(Self { len, blocks })
+    }
+
+    fn get(&self, offset: usize) -> Option<&u32> {
+        if offset >= self.len {
+            return None;
+        }
+        self.blocks
+            .get(offset / LENGTH_BLOCK_SLOTS)?
+            .get(offset % LENGTH_BLOCK_SLOTS)
+    }
+
+    fn set(&mut self, offset: usize, value: u32) -> Option<()> {
+        if offset >= self.len {
+            return None;
+        }
+        let block = self.blocks.get_mut(offset / LENGTH_BLOCK_SLOTS)?;
+        if Arc::strong_count(block) != 1 || Arc::weak_count(block) != 0 {
+            let mut owned = Vec::new();
+            owned.try_reserve_exact(block.len()).ok()?;
+            owned.extend_from_slice(block);
+            *block = Arc::new(owned);
+        }
+        *Arc::get_mut(block)?.get_mut(offset % LENGTH_BLOCK_SLOTS)? = value;
+        Some(())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.len
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Domain {
     first: i64,
-    values: Vec<u32>,
+    values: LengthBlocks,
 }
 
 /// Up to two dense row-ID domains, containing at most 16 MiB of owned lengths.
 /// A missing slot always asks SQLite for its original xColumnSize(-1) result.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Lengths {
     domains: [Option<Domain>; 2],
     split_points: Option<SplitPoints>,
@@ -67,9 +123,7 @@ fn domain(first: i64, last: i64) -> Option<Domain> {
     if count > MAX_SLOTS {
         return None;
     }
-    let mut values = Vec::new();
-    values.try_reserve_exact(count).ok()?;
-    values.resize(count, MISSING);
+    let values = LengthBlocks::new(count)?;
     Some(Domain { first, values })
 }
 
@@ -219,8 +273,10 @@ pub(crate) fn load_lengths(
         let mut stored = false;
         for domain in lengths.domains.iter_mut().flatten() {
             let offset = usize::try_from(i128::from(id) - i128::from(domain.first)).ok();
-            if let Some(slot) = offset.and_then(|offset| domain.values.get_mut(offset)) {
-                *slot = length;
+            if offset
+                .and_then(|offset| domain.values.set(offset, length))
+                .is_some()
+            {
                 stored = true;
                 break;
             }
@@ -231,6 +287,65 @@ pub(crate) fn load_lengths(
     }
     cancelled(cancel)?;
     Ok(Some(Arc::new(lengths)))
+}
+
+/// Apply a complete journal delta inside its caller's pinned transaction. Only
+/// changed document IDs are read; unchanged blocks remain shared with old readers.
+/// A row outside the cached domains requires the normal full-layout fallback.
+/// Missing/deleted/malformed sizes use native xColumnSize rather than a guessed
+/// length. Membership changes retire the previous exact quantile cuts; normal
+/// length-only changes preserve them without rescanning every document ID.
+pub(crate) fn apply_length_delta(
+    conn: &Connection,
+    previous: &Arc<Lengths>,
+    changed_ids: &[i64],
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Arc<Lengths>>> {
+    cancelled(cancel)?;
+    if conn.is_autocommit() || changed_ids.len() > MAX_ROWS {
+        return Ok(None);
+    }
+    let mut next = (**previous).clone();
+    let mut statement = conn
+        .prepare_cached("SELECT sz FROM audio_search_docsize WHERE id=?1")
+        .map_err(db_error)?;
+    for (index, id) in changed_ids.iter().enumerate() {
+        if index.is_multiple_of(1024) {
+            cancelled(cancel)?;
+        }
+        let observed = statement
+            .query_row([id], |row| {
+                Ok(match row.get_ref(0)? {
+                    ValueRef::Blob(blob) => decode_docsize(blob).unwrap_or(MISSING),
+                    _ => MISSING,
+                })
+            })
+            .optional()
+            .map_err(db_error)?;
+        let present = observed.is_some();
+        let length = observed.unwrap_or(MISSING);
+        if !present || previous.get(*id).is_none() {
+            next.split_points = None;
+        }
+        let mut stored = false;
+        for domain in next.domains.iter_mut().flatten() {
+            let offset = usize::try_from(i128::from(*id) - i128::from(domain.first)).ok();
+            if offset
+                .and_then(|offset| domain.values.set(offset, length))
+                .is_some()
+            {
+                stored = true;
+                break;
+            }
+        }
+        // A deleted ID outside all previous domains needs no new storage.
+        // An inserted document outside those domains changes layout/quantiles.
+        if !stored && present {
+            return Ok(None);
+        }
+    }
+    cancelled(cancel)?;
+    Ok(Some(Arc::new(next)))
 }
 
 #[derive(Default)]
@@ -278,6 +393,21 @@ pub(crate) struct PartialStats {
     // Sum of exact global DFs. None if any phrase stopped at the IDF clamp or
     // addition overflowed. Overlapping phrase hits deliberately count twice.
     exact_phrase_hit_sum: Option<u64>,
+}
+
+impl PartialStats {
+    /// A single completed group can already rule out the sparse plan. Other
+    /// groups only add hits, even when their phrase alternatives overlap.
+    pub(crate) fn requires_full_lengths(&self) -> bool {
+        self.common_phrase
+            || self
+                .exact_phrase_hit_sum
+                .is_none_or(|hits| hits > sparse_hit_limit(self.layout.row_count))
+    }
+}
+
+fn sparse_hit_limit(rows: i64) -> u64 {
+    (u64::try_from(rows).unwrap_or(0) / 8).min(MAX_NATIVE_LENGTH_MATCHES)
 }
 
 #[derive(Clone)]
@@ -346,7 +476,7 @@ impl Prepared {
     pub(crate) fn is_large(&self) -> bool {
         self.layout
             .get()
-            .is_some_and(|layout| layout.row_count >= 262_144)
+            .is_some_and(|layout| layout.row_count >= MIN_PARALLEL_ROWS)
     }
 
     /// Only positional multi-token phrases consider deferring a cold length
@@ -363,12 +493,9 @@ impl Prepared {
     /// from floating-point IDF or an early-stopped phrase count.
     pub(crate) fn sparse_native_lengths(&self) -> bool {
         self.stats.get().is_some_and(|stats| {
-            let Ok(rows) = u64::try_from(stats.layout.row_count) else {
-                return false;
-            };
             !stats.common_phrase
                 && stats.exact_phrase_hit_sum.is_some_and(|hits| {
-                    hits > 0 && hits <= (rows / 8).min(MAX_NATIVE_LENGTH_MATCHES)
+                    hits > 0 && hits <= sparse_hit_limit(stats.layout.row_count)
                 })
         })
     }
@@ -467,12 +594,18 @@ impl Prepared {
         self.lengths.lock().unwrap().is_some()
     }
 
-    /// A scoring-only scheduling hint: a large snapshot and a globally common
-    /// phrase may justify partitioning. This never changes matches or scores.
+    /// Split scoring on large snapshots for a clamped common phrase or a
+    /// compound positional query with many postings to traverse. A single
+    /// compiled term has at most two alternatives. Small summed phrase
+    /// frequencies keep scoring on the root even with cached document lengths.
     pub(crate) fn parallel_worthy(&self) -> bool {
-        self.stats
-            .get()
-            .is_some_and(|stats| stats.layout.row_count >= 262_144 && stats.common_phrase)
+        self.stats.get().is_some_and(|stats| {
+            stats.layout.row_count >= MIN_PARALLEL_ROWS
+                && (stats.common_phrase
+                    || (stats.layout.phrase_count > 2
+                        && self.has_complex_phrase()
+                        && !self.sparse_native_lengths()))
+        })
     }
 }
 
@@ -1328,6 +1461,84 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn journal_lengths_copy_only_changed_blocks_and_preserve_old_snapshots() {
+        let conn = fixture();
+        let previous = load_lengths(&conn, None).unwrap().unwrap();
+        conn.execute_batch(
+            "UPDATE audio_search SET a='alpha alpha alpha' WHERE rowid=2;
+            DELETE FROM audio_search WHERE rowid=1;
+            INSERT INTO audio_search(rowid,a) VALUES(4,'zeta');",
+        )
+        .unwrap();
+        let next = apply_length_delta(&conn, &previous, &[1, 2, 4, 2], None)
+            .unwrap()
+            .unwrap();
+        let full = load_lengths(&conn, None).unwrap().unwrap();
+        for id in [1, 2, 3, 4, 5, 1800000000000000] {
+            assert_eq!(next.get(id), full.get(id), "{id}");
+        }
+        assert_eq!(previous.get(1), Some(4));
+        assert_eq!(previous.get(2), Some(3));
+        assert_eq!(previous.get(4), None);
+        assert_eq!(next.get(2), Some(5));
+        assert!(Arc::ptr_eq(
+            &previous.domains[1].as_ref().unwrap().values.blocks[0],
+            &next.domains[1].as_ref().unwrap().values.blocks[0]
+        ));
+        assert!(!Arc::ptr_eq(
+            &previous.domains[0].as_ref().unwrap().values.blocks[0],
+            &next.domains[0].as_ref().unwrap().values.blocks[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &next.domains[0].as_ref().unwrap().values.blocks[0],
+            &apply_length_delta(&conn, &next, &[], None)
+                .unwrap()
+                .unwrap()
+                .domains[0]
+                .as_ref()
+                .unwrap()
+                .values
+                .blocks[0]
+        ));
+        conn.execute(
+            "INSERT INTO audio_search(rowid,a) VALUES(1000000000,'new domain')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            apply_length_delta(&conn, &next, &[1000000000], None)
+                .unwrap()
+                .is_none()
+        );
+        let cancelled = AtomicBool::new(true);
+        assert!(matches!(
+            apply_length_delta(&conn, &next, &[2], Some(&cancelled)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn length_blocks_share_untouched_pages_and_fallback_on_unsupported_transactions() {
+        let mut original = LengthBlocks::new(LENGTH_BLOCK_SLOTS * 3).unwrap();
+        original.set(0, 7).unwrap();
+        let mut next = original.clone();
+        next.set(LENGTH_BLOCK_SLOTS + 4, 9).unwrap();
+        assert_eq!(original.get(LENGTH_BLOCK_SLOTS + 4), Some(&MISSING));
+        assert_eq!(next.get(LENGTH_BLOCK_SLOTS + 4), Some(&9));
+        assert!(Arc::ptr_eq(&original.blocks[0], &next.blocks[0]));
+        assert!(!Arc::ptr_eq(&original.blocks[1], &next.blocks[1]));
+        assert!(Arc::ptr_eq(&original.blocks[2], &next.blocks[2]));
+        let conn = fixture();
+        let lengths = load_lengths(&conn, None).unwrap().unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+        assert!(
+            apply_length_delta(&conn, &lengths, &[1], None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn quantiles_use_actual_sorted_signed_ids_without_dense_arithmetic() {
         assert_eq!(row_id_quantiles(&[]), None);
         let staging = (0..MIN_SPLIT_ROWS)
@@ -1613,6 +1824,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn compound_positional_scoring_uses_workers_only_for_large_posting_sets() {
+        let should_split = |rows, sizes: &[usize], hits| {
+            let layout = Arc::new(Layout {
+                avgdl: 2.0,
+                phrase_count: sizes.len() as c_int,
+                column_count: COLUMNS as c_int,
+                row_count: rows,
+                phrase_sizes: sizes.to_vec(),
+            });
+            let plan = Prepared::empty(String::new());
+            plan.layout.set(layout.clone()).unwrap();
+            plan.complete_preparation(vec![PartialStats {
+                layout,
+                entries: (0..sizes.len()).map(|i| (i, 1.0)).collect(),
+                common_phrase: false,
+                exact_phrase_hit_sum: Some(hits),
+            }])
+            .unwrap();
+            plan.parallel_worthy()
+        };
+        let compound = [1, 4, 1, 5];
+        assert!(should_split(1_000_000, &compound, 100_000));
+        assert!(!should_split(1_000_000, &compound, 100));
+        assert!(!should_split(10_000, &compound, 5_000));
+        assert!(!should_split(1_000_000, &[1, 5], 100_000));
+        assert!(!should_split(1_000_000, &[1, 1, 1], 100_000));
+    }
+
+    #[test]
     fn sparse_length_hint_requires_exact_bounded_global_counts() {
         let hint = |rows, hits, common_phrase| {
             let plan = Prepared::empty("\"rare token\"".into());
@@ -1623,6 +1863,12 @@ pub(crate) mod tests {
                 row_count: rows,
                 phrase_sizes: vec![2],
             });
+            let partial = PartialStats {
+                layout: layout.clone(),
+                entries: Vec::new(),
+                common_phrase,
+                exact_phrase_hit_sum: hits,
+            };
             assert!(
                 plan.stats
                     .set(Arc::new(Stats {
@@ -1633,16 +1879,20 @@ pub(crate) mod tests {
                     }))
                     .is_ok()
             );
-            plan.sparse_native_lengths()
+            (
+                plan.sparse_native_lengths(),
+                partial.requires_full_lengths(),
+            )
         };
-        assert!(hint(512, Some(64), false));
-        assert!(!hint(512, Some(65), false));
-        assert!(hint(1_000_000, Some(65_536), false));
-        assert!(!hint(1_000_000, Some(65_537), false));
-        assert!(!hint(512, None, false));
-        assert!(!hint(512, Some(1), true));
-        assert!(!hint(512, Some(0), false));
-        assert!(!hint(-1, Some(1), false));
+        assert_eq!(hint(512, Some(64), false), (true, false));
+        assert_eq!(hint(512, Some(65), false), (false, true));
+        assert_eq!(hint(1_000_000, Some(65_536), false), (true, false));
+        assert_eq!(hint(1_000_000, Some(65_537), false), (false, true));
+        assert_eq!(hint(512, None, false), (false, true));
+        assert_eq!(hint(512, Some(1), true), (false, true));
+        // An empty group contributes zero and gives no evidence about the rest.
+        assert_eq!(hint(512, Some(0), false), (false, false));
+        assert_eq!(hint(-1, Some(1), false), (false, true));
         assert_eq!(add_exact_hits(Some(u64::MAX), Some(1)), None);
         assert_eq!(add_exact_hits(Some(1), None), None);
         assert_eq!(add_exact_hits(None, Some(1)), None);

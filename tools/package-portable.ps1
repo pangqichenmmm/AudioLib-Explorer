@@ -1,8 +1,20 @@
 # tools/package-portable.ps1
 [CmdletBinding()]
-param([switch]$SkipBuild, [switch]$WithoutAsio, [string]$Tag)
+param(
+    [switch]$SkipBuild,
+    [switch]$WithoutAsio,
+    [string]$Tag,
+    [string]$PackageId,
+    # Existing named-package mode keeps its unique-ID requirement.
+    [switch]$NoArchive,
+    # Local installation needs the validated directory, not a compressed archive.
+    # Remove previous latest ZIP/checksum output so it cannot represent new bytes.
+    [switch]$SkipArchive
+)
 $ErrorActionPreference = 'Stop'
 $taskRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+. (Join-Path $PSScriptRoot 'build-cache.ps1')
+. (Join-Path $PSScriptRoot 'dependency-licenses.ps1')
 $workspaceText = Get-Content -LiteralPath (Join-Path $taskRoot 'Cargo.toml') -Raw
 $versionMatch = [regex]::Match($workspaceText, '(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*"(\d+\.\d+\.\d+)"')
 if (!$versionMatch.Success) { throw 'Cannot identify the portable workspace version.' }
@@ -10,6 +22,8 @@ $packageVersion = $versionMatch.Groups[1].Value
 if (!$Tag) { $Tag = 'v' + $packageVersion }
 $tagMatch = [regex]::Match($Tag, '^v(\d+\.\d+\.\d+)(?:-(?:rc|beta)\.(?:0|[1-9]\d*))?$')
 if (!$tagMatch.Success -or $tagMatch.Groups[1].Value -cne $packageVersion) { throw 'Portable tag must match the workspace version (vX.Y.Z, vX.Y.Z-rc.N or vX.Y.Z-beta.N).' }
+if ($PackageId -and $PackageId -cnotmatch '^build-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}$') { throw 'Invalid portable package ID.' }
+if ($NoArchive -and !$PackageId) { throw 'Folder-only portable output requires a unique package ID.' }
 $updateChannel = if ($Tag.Contains('-')) { 'beta' } else { 'stable' }
 function Assert-WorkspacePath([string]$Path) {
     $cursor = [IO.Path]::GetFullPath($Path)
@@ -23,14 +37,17 @@ function Assert-WorkspacePath([string]$Path) {
     }
 }
 if (!$SkipBuild) { & (Join-Path $PSScriptRoot 'build-release.ps1') -WithoutAsio:$WithoutAsio }
-$latestRoot = [IO.Path]::GetFullPath((Join-Path $taskRoot 'dist/latest'))
+$latestRoot = if ($PackageId) {
+    [IO.Path]::GetFullPath((Join-Path $taskRoot ("dist/builds/$PackageId")))
+} else {
+    [IO.Path]::GetFullPath((Join-Path $taskRoot 'dist/latest'))
+}
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $latestRoot 'portable'))
 if (!$outputRoot.StartsWith($taskRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Portable path escaped the intended workspace.'
 }
-# Cargo writes to CARGO_TARGET_DIR when it is set (e.g. a local SSD outside a network
-# share); fall back to <repo>/target otherwise.
-$targetRoot = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($env:CARGO_TARGET_DIR)) { $env:CARGO_TARGET_DIR } else { Join-Path $taskRoot $env:CARGO_TARGET_DIR })) } else { Join-Path $taskRoot 'target' }
+# Match the builder's local target default, including separate script invocations.
+$targetRoot = Get-AudioLibTargetDirectory $taskRoot
 $binaryRoot = Join-Path $targetRoot 'x86_64-pc-windows-msvc/release'
 foreach ($binary in @('AudioLibExplorer.exe', 'AudioLibCli.exe')) {
     if (!(Test-Path -LiteralPath (Join-Path $binaryRoot $binary))) { throw "Missing release executable: $binary" }
@@ -38,6 +55,7 @@ foreach ($binary in @('AudioLibExplorer.exe', 'AudioLibCli.exe')) {
 # Build in a fresh owned staging directory. Reusing a previous payload would
 # retain obsolete reports, screenshots or local files even after source removal.
 Assert-WorkspacePath $latestRoot
+if ($PackageId -and (Test-Path -LiteralPath $latestRoot)) { throw "Portable package already exists: $latestRoot" }
 New-Item -ItemType Directory -Force -Path $latestRoot | Out-Null
 if ((Get-Item -LiteralPath $latestRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked package output is not supported.' }
 $portableRoot = [IO.Path]::GetFullPath((Join-Path $latestRoot ('.portable-stage-' + [guid]::NewGuid().ToString('N'))))
@@ -62,47 +80,39 @@ Set-Content -LiteralPath (Join-Path $portableRoot 'update-channel.txt') -Value $
 Set-Content -LiteralPath (Join-Path $portableRoot 'update-version.txt') -Value $Tag.Substring(1) -Encoding ASCII
 $licenseRoot = Join-Path $portableRoot 'licenses'
 New-Item -ItemType Directory -Force -Path $licenseRoot | Out-Null
-Push-Location -LiteralPath $taskRoot
-try {
-    $metadata = cargo metadata --format-version 1 --locked | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata generation failed.' }
-    $manifest = @()
-    foreach ($package in $metadata.packages) {
-        $manifest += [PSCustomObject]@{ name=$package.name; version=$package.version; license=$package.license; repository=$package.repository }
-        $sourceRoot = Split-Path -Parent $package.manifest_path
-        if ($package.name -eq 'soundtouch-ffi') {
-            Copy-Item -LiteralPath (Join-Path $sourceRoot 'soundtouch-2_3_2/COPYING.TXT') -Destination (Join-Path $licenseRoot 'SoundTouch-2.3.2-LGPL.txt') -Force
-        }
-        $notices = Get-ChildItem -LiteralPath $sourceRoot -File | Where-Object { $_.Name -match '^(LICENSE|COPYING|NOTICE)' }
-        if ($notices) {
-            $destination = Join-Path $licenseRoot ($package.name + '-' + $package.version)
-            New-Item -ItemType Directory -Force -Path $destination | Out-Null
-            $notices | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $destination -Force }
-        }
-        $noticeDirectories = Get-ChildItem -LiteralPath $sourceRoot -Directory | Where-Object { $_.Name -match '^(LICENSES?|COPYING|NOTICE)$' }
-        foreach ($noticeDirectory in $noticeDirectories) {
-            $destination = Join-Path $licenseRoot ($package.name + '-' + $package.version)
-            New-Item -ItemType Directory -Force -Path $destination | Out-Null
-            Copy-Item -LiteralPath $noticeDirectory.FullName -Destination $destination -Recurse -Force
-        }
-        if ($package.license_file -and (Test-Path -LiteralPath $package.license_file -PathType Leaf)) {
-            $destination = Join-Path $licenseRoot ($package.name + '-' + $package.version)
-            New-Item -ItemType Directory -Force -Path $destination | Out-Null
-            Copy-Item -LiteralPath $package.license_file -Destination $destination -Force
-        }
-    }
-    $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $licenseRoot 'dependencies.json') -Encoding UTF8
-} finally { Pop-Location }
-if (!$WithoutAsio) {
-    Copy-Item -LiteralPath (Join-Path $taskRoot 'tools/.build-tools/asio-2.3.4/ASIOSDK/LICENSE.txt') -Destination (Join-Path $licenseRoot 'Steinberg-ASIO-SDK-2.3.4.txt') -Force
-}
+$licenseFeatures=if($WithoutAsio){@()}else{@('audiolib-desktop/asio','audiolib-cli/asio')}
+$licenseGraph=Get-AudioLibLicenseGraph -Root $taskRoot -Packages @('audiolib-desktop','audiolib-cli') -Target 'x86_64-pc-windows-msvc' -Features $licenseFeatures
+$soundtouch=@($licenseGraph.packages|Where-Object name -CEQ 'soundtouch-ffi')
+if($soundtouch.Count -ne 1){throw 'Selected portable dependency graph lacks SoundTouch.'}
+$licenseExtras=@{'SoundTouch-2.3.2-LGPL.txt'=(Join-Path (Split-Path -Parent $soundtouch[0].manifest_path) 'soundtouch-2_3_2/COPYING.TXT')}
+if(!$WithoutAsio){$licenseExtras['Steinberg-ASIO-SDK-2.3.4.txt']=Join-Path $taskRoot 'tools/.build-tools/asio-2.3.4/ASIOSDK/LICENSE.txt'}
+$null=Write-AudioLibLicenseBundle -Graph $licenseGraph -Root $taskRoot -PayloadRoot $portableRoot -Artifacts @{'AudioLibExplorer.exe'=(Join-Path $portableRoot 'AudioLibExplorer.exe');'AudioLibCli.exe'=(Join-Path $portableRoot 'AudioLibCli.exe')} -ExtraFiles $licenseExtras
+& (Join-Path $PSScriptRoot 'validate-portable-licenses.ps1') -BinaryDirectory $portableRoot -WithoutAsio:$WithoutAsio
+# Inspect actual staged names against the policy embedded in old clients before
+# replacing the last verified package, even if today's manifest accepts them.
+$compatibilityEntries = @(Get-ChildItem -LiteralPath $portableRoot -Recurse -Force -File | ForEach-Object {
+    $_.FullName.Substring($portableRoot.Length).TrimStart('\', '/').Replace('\', '/')
+})
+& (Join-Path $PSScriptRoot 'validate-update-compatibility.ps1') -Product Desktop -Entries $compatibilityEntries
 & (Join-Path $PSScriptRoot 'validate-package-privacy.ps1') -BinaryDirectory $portableRoot
-# Replace only the verified generated output, never local_release or runtime data.
+$archiveName = if ($PackageId) { "AudioLibExplorer-$PackageId-win-x64-portable.zip" } else { 'AudioLibExplorer-latest-win-x64-portable.zip' }
+$archivePath = Join-Path $latestRoot $archiveName
+foreach ($archiveFile in @($archivePath, ($archivePath + '.sha256'))) {
+    Assert-WorkspacePath $archiveFile
+    if ((Test-Path -LiteralPath $archiveFile) -and !(Test-Path -LiteralPath $archiveFile -PathType Leaf)) { throw 'Archive output must be a regular file.' }
+}
+# Replace only the latest output. A named package always uses a new directory.
 if (Test-Path -LiteralPath $outputRoot) {
+    if ($PackageId) { throw "Portable package already exists: $outputRoot" }
     Assert-WorkspacePath $outputRoot
     if ((Get-Item -LiteralPath $outputRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint -or
         @(Get-ChildItem -LiteralPath $outputRoot -Recurse -Force -Attributes ReparsePoint).Count -gt 0) { throw 'Linked previous package output is not supported.' }
     Remove-Item -LiteralPath $outputRoot -Recurse -Force
+}
+# Both modes invalidate the previous archive before publishing a new directory;
+# a skipped or failed compression must not leave an apparently current old ZIP.
+foreach ($archiveFile in @($archivePath, ($archivePath + '.sha256'))) {
+    if (Test-Path -LiteralPath $archiveFile) { Remove-Item -LiteralPath $archiveFile -Force }
 }
 Move-Item -LiteralPath $portableRoot -Destination $outputRoot
 $portableRoot = $outputRoot
@@ -116,9 +126,10 @@ foreach ($binary in @('AudioLibExplorer.exe', 'AudioLibCli.exe')) {
     $binaryHash = (Get-FileHash -LiteralPath (Join-Path $portableRoot $binary) -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText($sidecar, ($binaryHash + '  ' + $binary + "`n"), [Text.Encoding]::ASCII)
 }
-$archivePath = Join-Path $latestRoot 'AudioLibExplorer-latest-win-x64-portable.zip'
-Assert-WorkspacePath $archivePath
-Assert-WorkspacePath ($archivePath + '.sha256')
+if ($SkipArchive -or $NoArchive) {
+    Write-Host "Portable directory ready: $portableRoot; archive=not-requested."
+    return
+}
 # Cargo archives may give notices pre-1980 timestamps, which ZIP cannot represent.
 # Adjust only the copied package files; registry and project sources stay untouched.
 $zipEpoch = [datetime]::new(1980, 1, 1)

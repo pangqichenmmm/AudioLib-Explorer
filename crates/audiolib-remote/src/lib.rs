@@ -31,10 +31,19 @@
 //! * Remote folder browsing ([`RemoteDirectory`]) and sound-library root registration,
 //!   path changes and database-only root removal ([`RootRemoveReport`]), guarded by
 //!   [`Capabilities::may_manage_roots`].
+//! * Optional embedded covers ([`RemoteClient::artwork`]): bounded image responses with
+//!   conditional ETags; gate requests with [`Capabilities::album_artwork_usable`].
+//!   At most two cover requests are in flight. `503 BUSY` retries on `Retry-After`
+//!   seconds (one second when the header is missing) a bounded number of times; HTTP 409
+//!   is not retried. HTTP 405 is logged and still means no cover.
+//!   Shared albums use [`RemoteClient::album_artwork_for_snapshot`], retaining legacy
+//!   source provenance and checking server-authoritative album identities.
 //! * Server profiles (`profiles` module): the data source dialog saved against the
 //!   active profile, "use the external address" as a sibling profile, switching and
 //!   removal, with per-profile tokens in [`RemoteSecrets`].
 mod abort;
+mod ai_relay;
+mod artwork;
 mod bandwidth;
 mod cache_cleanup;
 mod client;
@@ -56,18 +65,22 @@ mod resume_regression_tests;
 mod roots;
 mod route;
 mod secrets;
+mod snapshot_staging;
 mod snapshot_transfer;
 mod stream;
 mod sync;
 #[cfg(test)]
 mod test_server;
 mod tls;
+mod upgrade_hints;
 mod util;
+mod vendor_import;
 mod waveform_cache;
 mod writes;
 pub use waveform_cache::waveform_cache_error;
 
 pub use abort::set_connection_warming;
+pub use artwork::{ArtworkReply, MAX_ARTWORK_BYTES, cover_busy_delay};
 pub use bandwidth::{Bandwidth, bandwidth};
 pub use client::{
     BatchWrite, CONNECT_TIMEOUT, DownloadStage, FileWrite, HealthInfo, LIBRARY_ID_HEADER,
@@ -76,7 +89,9 @@ pub use client::{
 };
 pub use download::{
     DEFAULT_DOWNLOAD_CACHE_BYTES, DownloadCache, DownloadItem, DownloadProbe, DownloadProgress,
-    MARKER_FILE, content_disposition_filename, etag_token, probe_download, sanitize_filename,
+    MARKER_FILE, MAX_SLICE_RANGE_BYTES, OriginalVersion, OwnedOriginal,
+    content_disposition_filename, etag_token, probe_download, probe_download_with_cancel,
+    read_original_range, sanitize_filename,
 };
 pub use error::{NetworkFailure, RemoteError, Result, TlsFailure};
 pub use list_waveforms::{
@@ -87,7 +102,8 @@ pub use list_waveforms::{
 };
 pub use manage::{
     Capabilities, MAX_HISTORY_LIMIT, MAX_REMOVE_IDS, MAX_SCAN_WORKERS, ManageMode, RemoveReport,
-    RootScan, ScanControl, ScanMode, ScanRequest, ServerScan, manage_error_text,
+    RootScan, ScanControl, ScanMode, ScanRequest, ServerLibrarySetting, ServerLibrarySettings,
+    ServerScan, manage_error_text,
 };
 pub use mapping::{
     EffectiveRoot, RootState, UrlSource, effective_roots, map_server_path, root_for_path,
@@ -111,7 +127,8 @@ pub use route::{
     RouteOptions, choose_route, is_wav, pcm_output_rate, preview_rate, raw_bitrate,
 };
 pub use secrets::{
-    ProfileSecret, RemoteSecrets, load_profile_secrets, load_secrets, save_secrets, secrets_path,
+    ProfileSecret, RemoteSecrets, load_profile_secrets, load_secrets, same_api_endpoint,
+    save_profile_secrets, save_secrets, secrets_path,
 };
 pub use snapshot_transfer::{PendingSync, SyncControl, SyncOptions};
 pub use stream::{
@@ -125,6 +142,7 @@ pub use sync::{
     validate_snapshot,
 };
 pub use tls::{TRUST_STORE, TlsInfo};
+pub use upgrade_hints::{retry_during_migration, server_upgrade_status};
 pub use util::encode_path_segment;
 pub use writes::{
     CacheUpdate, RemoteProvider, RemoteWriter, WriteEvent, WriteListener, WriteOutcome,

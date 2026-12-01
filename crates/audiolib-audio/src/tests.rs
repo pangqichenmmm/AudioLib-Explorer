@@ -59,6 +59,10 @@ pub(crate) fn write_wav(
     } else {
         chunk(b"data", samples, &mut body);
     }
+    if rf64 {
+        let riff_size = body.len() as u64 + 4;
+        body[8..16].copy_from_slice(&riff_size.to_le_bytes());
+    }
     let mut output = Vec::new();
     output.extend_from_slice(if rf64 { b"RF64" } else { b"RIFF" });
     output.extend_from_slice(
@@ -163,6 +167,20 @@ fn mulaw_and_alaw_seek_discard_packet_prefix_and_preserve_range_tail() {
         assert_compressed_seek_range_and_tail(&path, 2000, 450);
     }
 }
+#[test]
+fn companded_audio_can_declare_fact_after_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("late-fact.wav");
+    write_encoded_wav(&path, 7, 1, 800, &[], &[255; 800]);
+    let mut bytes = fs::read(&path).unwrap();
+    let fact = bytes.windows(4).position(|id| id == b"fact").unwrap();
+    let chunk: Vec<_> = bytes.drain(fact..fact + 12).collect();
+    bytes.extend(chunk);
+    fs::write(&path, bytes).unwrap();
+    assert_eq!(probe(&path).unwrap().frames, 800);
+    assert_eq!(Decoder::open(&path).unwrap().read(801).unwrap().len(), 800);
+}
+
 #[test]
 fn ima_and_ms_adpcm_seek_blocks_and_trim_padded_fact_tail() {
     let temp = tempfile::tempdir().unwrap();
@@ -635,6 +653,9 @@ fn single_open_summary_matches_probe_then_waveform_with_trailing_chunks() {
         if &wav[..4] == b"RIFF" {
             let size = (wav.len() - 8) as u32;
             wav[4..8].copy_from_slice(&size.to_le_bytes());
+        } else {
+            let size = (wav.len() - 8) as u64;
+            wav[20..28].copy_from_slice(&size.to_le_bytes());
         }
         fs::write(path, wav).unwrap();
     }

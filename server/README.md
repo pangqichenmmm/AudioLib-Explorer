@@ -23,6 +23,12 @@ page. It never modifies audio files.
 - `/audio/{id}/preview` for low-bandwidth playback: in-process PCM decimation for WAV
   (`codec=pcm`) and an optional ffmpeg FLAC transcode (`codec=flac`).
 - `/audio/{id}/waveform` with an on-disk LRU cache.
+- `/albums/{id}/artwork` returns a shared album's embedded JPEG or PNG (optional
+  `?side=`), bound to library identity and album namespace with the
+  `album_entity_artwork` capability. The compatible `/audio/{id}/artwork` retains
+  its per-audio meaning. Image bytes stay outside SQLite; a cache lives in
+  `<library directory>/artwork`. Upgrade schema-8 clients and servers together and
+  retain the rollback database. See [shared albums and storage](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Shared_Albums.md).
 - Metadata writes, play counts, remote scans (start/pause/resume/cancel), record and folder
   removal (`manage_mode` can restrict them).
 - Token authentication with three modes (`off`, `external`, `all`), tokens generated on the
@@ -31,9 +37,26 @@ page. It never modifies audio files.
 
 ## Download a prebuilt server
 
-[GitHub Releases](https://github.com/Freedragonlancer/AudioLib-Explorer/releases) provide Windows x64 ZIP and Linux x64 GNU tar.gz archives with SHA256 files. Verify the checksum, extract, then use the executable at the archive root with your own configuration (`--config <path>`). Public configuration examples are under `server/audiolib-server/`; the Linux archive is built on Ubuntu 22.04. Keep your existing library, roots, configuration and credentials when upgrading. See the [deployment guide](deploy/README.md) for installation and rollback. Other platforms can build from source below.
+[GitHub Releases](https://github.com/Freedragonlancer/AudioLib-Explorer/releases) provide macOS arm64 and, from 0.8.4, Linux x64 GNU server archives with SHA256 files. Version 0.8.4 also includes Docker amd64/arm64 offline images. Verify the checksum before extracting a native package or loading an image. Native archives keep the executable at their root and public configuration examples under `server/audiolib-server/`; Linux packages use Debian 12 as their GNU libc build baseline. Keep existing libraries, roots, configuration and credentials when upgrading. See [Linux/Docker delivery](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Linux_Docker_Release.md) and the [deployment guide](deploy/README.md). From 0.8.5 (first included version) a prebuilt Windows x64 server ZIP is provided (`AudioLibServer-<tag>-win-x64.zip`); earlier versions and source builds remain available. Standalone Linux arm64 servers build from source.
 
 ## Quick start: build from source
+
+The next large release uses native server package layout 2: `audiolib-server` and
+`audiolib-migrate` are siblings (`.exe` on Windows); Docker images retain both under
+`/opt/audiolibserver`. The migration tool has JSON `status`, `start` and `rollback`
+commands with an explicit `--db` path, rather than a `--version` command. Production
+packages exclude test hooks. Their inventory and acceptance reports bind both hashes.
+
+This layout requires a **manual server bootstrap** from pre-0.9 installations. The
+frozen old updater genuinely rejects the new migration binary; package metadata states
+`automatic_upgrade_compatible=false`, `manual_bootstrap_required=true`, layout revision 2
+and minimum published updater version `0.9.0`. The candidate program version is frozen
+at 0.9.0 but remains unpublished. Preserve the library, configuration and rollback backups, install
+the complete native payload while the old server is gracefully stopped, and follow the
+client/server migration runbook before explicitly migrating the library. Offline recovery
+uses the packaged tool, for example `audiolib-migrate status --db /path/to/library.db`;
+`start` or `rollback` targets that same explicitly selected library. Docker upgrades replace
+the image and retain its data mounts. This adds no archive or release asset.
 
 The repository root `rust-toolchain.toml` and `.cargo/config.toml` default to a **Windows**
 target, so always pass an explicit `--target` for your platform. The server builds
@@ -42,8 +65,8 @@ target, so always pass an explicit `--target` for your platform. The server buil
 **macOS (Apple silicon)** — `server/rust-toolchain.toml` pins 1.97.1 for builds inside `server/`:
 
 ```sh
-cargo build -p audiolib-server --release --target aarch64-apple-darwin
-# binary: target/aarch64-apple-darwin/release/audiolib-server
+cargo build -p audiolib-server -p audiolib-db --bin audiolib-server --bin audiolib-migrate --release --locked --no-default-features --target aarch64-apple-darwin
+# binaries: target/aarch64-apple-darwin/release/{audiolib-server,audiolib-migrate}
 ```
 
 **Linux (Debian/Ubuntu)**:
@@ -52,10 +75,10 @@ cargo build -p audiolib-server --release --target aarch64-apple-darwin
 sudo apt-get install -y build-essential pkg-config clang libclang-dev
 export RUSTUP_TOOLCHAIN=1.97.1          # override the repository's Windows toolchain file
 rustup toolchain install 1.97.1
-cargo build -p audiolib-server --release --locked --target x86_64-unknown-linux-gnu
+cargo build -p audiolib-server -p audiolib-db --bin audiolib-server --bin audiolib-migrate --release --locked --no-default-features --target x86_64-unknown-linux-gnu
 #   or --target aarch64-unknown-linux-gnu on ARM64
 cargo test  -p audiolib-server --locked --target x86_64-unknown-linux-gnu   # optional
-# binary: target/<target>/release/audiolib-server
+# binaries: target/<target>/release/{audiolib-server,audiolib-migrate}
 ```
 
 Verified: the Linux build and the server test suite pass in an aarch64 container
@@ -77,7 +100,7 @@ Authentication follows `auth_mode` (API doc §2.2):
   ignored). Requests that came through a reverse proxy (`X-Forwarded-For`, `Forwarded`,
   `X-Real-IP`, `X-Forwarded-Proto`/`-Host`) or from a non-private peer need
   `Authorization: Bearer <token>`.
-- `off`: no endpoint needs a token.
+- `off`: ordinary endpoints need no token. AI relay still requires a bearer token; see [Server settings](#server-settings).
 - `all` (or the legacy `auth = true`): every endpoint except `/health` needs a token.
 
 Accepted tokens are the environment token (the variable named by `token_env`, default
@@ -93,6 +116,54 @@ to `manage_mode = "lan"`; enable `all` only for clients trusted to browse server
 add roots and scan them.
 Before upgrading, replace environment tokens shorter than 32 characters with a random
 secret of at least 32 visible ASCII characters. Generated `al_` tokens remain valid.
+
+## Server settings
+
+`config.toml` supplies the startup values. `admin-settings.json`, beside `library_db`, stores overrides from the LAN admin page and from `PATCH /api/v1/settings`. A missing field there means “use the TOML value”. Clearing a saved override returns to the TOML value. The server does not rewrite the TOML file. `trust_lan_peers` is read only at startup; the admin page cannot turn it back on. The same facts are in [Server deployment](../doc/Server_Deployment.md#server-settings). The Chinese page is [README.zh-CN.md](README.zh-CN.md#服务端设置).
+
+### Settings that apply without a restart
+
+| Key | Default | Required | Where it is set | Effect |
+| --- | --- | --- | --- | --- |
+| `legacy_snapshot_enabled` | `true` | No | TOML. The admin **数据库** tab and `PATCH /api/v1/settings` can override it | While enabled, a schema 9 library can also serve a derived read-only schema 8 snapshot containing WAV rows. Those older clients cannot write the schema 9 source. Turning it off leaves them on their last valid cache. Clients that accept schema 9 still receive the native snapshot. |
+| `list_waveform_pause_stats_on_playback` | `false` | No | TOML. The admin **波形与资源** tab and `PATCH /api/v1/settings` can override it | While enabled, for 3 seconds after `GET /audio/{id}/stream` or `GET /audio/{id}/preview` starts, `POST /waveforms` does not read file attributes. `HEAD` does not open that window. |
+| `pregenerate_list_waveforms` | off when omitted | No | TOML. The admin page and `PATCH /api/v1/settings` can override it | Background generation of list thumbnails. A saved `false` is an override; clearing the override returns to the TOML value. |
+| `list_waveform_rate` | `10` | No | TOML. The admin **波形与资源** tab can override it | Maximum files per second that pre-generation may start, from 1 to 1000. On-demand thumbnail requests are not limited by this rate. |
+| `lan_url` | detected from the host interfaces | No | `admin-settings.json` only. It is not a `config.toml` key | LAN base URL shown to clients. Clear it to detect the address again. |
+
+Provider accounts, model ids and provider API keys are not server settings. The desktop client keeps those in its own data directory.
+
+### AI request relay
+
+Relay is off until `ai_upstreams` lists at least one endpoint. With an empty list, `POST /api/v1/ai/models` and `POST /api/v1/ai/generate` return 403 `AI_DISABLED`. The allowlist is TOML only. The admin page cannot edit it, and a change applies on the next process start. The server configuration has no model-id field; the desktop client sends the model with each request.
+
+```toml
+max_ai_requests = 4
+
+[[ai_upstreams]]
+protocol = "magpie"
+base_url = "http://127.0.0.1:3425/v1"
+
+[[ai_upstreams]]
+protocol = "chat_completions"
+base_url = "https://api.example.com/v1"
+```
+
+`protocol` is one of `chat_completions`, `responses`, `anthropic`, `gemini`, `jev`, `open_code_go`, `deepseek`, `magpie` or `open_ai_official`.
+
+- At most 64 entries. Startup rejects a duplicate protocol and base URL after normalization, and rejects an unknown protocol or base URL.
+- `max_ai_requests` is 1 through 64 and defaults to 4. Further in-flight calls receive 503 `BUSY`. Disconnecting the client does not free the slot until the blocking upstream call finishes.
+- The protocol, host, port and base path must match one entry after normalization. Anything else returns 403 `AI_UPSTREAM_FORBIDDEN`. Redirects are not followed. The client cannot substitute another internal address.
+- A valid AudioLib bearer token is required even when `auth_mode` is `off` and even for a trusted LAN peer. A missing token is 401. The provider API key travels only in that request body. It is not written to the TOML file, `admin-settings.json` or the log.
+- The request body is limited to 64 KiB. This route allows 620 seconds. The provider deadline inside the request is 2 through 600 seconds. Relay does not wait for the library to open and does not read migration state.
+- The published Docker config does not set `ai_upstreams`, so relay stays off until an administrator mounts a TOML file that lists endpoints.
+- Acceptance: an authenticated `POST /api/v1/ai/models` for a listed protocol and base URL is admitted; a different base URL returns 403 `AI_UPSTREAM_FORBIDDEN`; a call without a token returns 401; an empty allowlist returns 403 `AI_DISABLED`. Calling a paid provider is not part of this check.
+
+The request and error contract is [API §12](../doc/api/README.md#12-ai-请求转发).
+
+### Limits that need a restart
+
+The admin **波形与资源** tab shows `max_streams`, `max_previews`, `max_transcodes`, `max_waveforms`, `waveform_cache_mb` and `list_waveform_cache_mb` as read-only and marks them as requiring a restart. `max_ai_requests`, `list_waveform_workers` (default 3, never more than `max(1, max_waveforms - 1)`), `ffmpeg_path`, `bind`, `revision_poll_secs`, `snapshot_wait_secs`, `root_check_secs` and `root_offline_secs` are also changed in TOML and then by restarting the process. The admin page does not list every one of those keys.
 
 ## Run
 
@@ -207,6 +278,7 @@ rollback, backup and health check).
 
 `/health`, `/library`, `/library/snapshot`, `/roots`, `POST /roots/{name}/check`,
 `/audio/{id}`, `/audio/{id}/waveform`, `/audio/{id}/preview`, `/audio/{id}/stream`,
+`/audio/{id}/artwork`,
 metadata writes (`PATCH /audio/{id}/metadata`, `POST /audio/metadata/batch`,
 deprecated no-op `POST /audio/{id}/plays`), remote scans (`POST /scans`, `GET /scans/current`,
 `GET /scans/{id}`, `POST /scans/{id}/pause|resume|cancel`), history

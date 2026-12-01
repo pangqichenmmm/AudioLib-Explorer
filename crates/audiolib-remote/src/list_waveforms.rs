@@ -246,6 +246,7 @@ impl RemoteClient {
             .map_err(|error| RemoteError::Validation(format!("POST /waveforms: {error}")))?;
         let url = format!("{}/waveforms", self.api);
         let token = (!self.token.is_empty()).then(|| format!("Bearer {}", self.token));
+        let library_id = self.expected_library_id.clone();
         let context = "POST /waveforms";
         let (status, encoding, reply, retry) = call_cancellable(
             move |abort| {
@@ -257,6 +258,9 @@ impl RemoteClient {
                         .header("Content-Type", "application/json");
                     if let Some(token) = &token {
                         request = request.header("Authorization", token);
+                    }
+                    if let Some(identity) = &library_id {
+                        request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
                     }
                     request.send(body.as_slice())
                 };
@@ -348,6 +352,9 @@ impl RemoteClient {
             let mut request = self.bulk.get(&url);
             if !self.token.is_empty() {
                 request = request.header("Authorization", &format!("Bearer {}", self.token));
+            }
+            if let Some(identity) = &self.expected_library_id {
+                request = request.header(crate::client::LIBRARY_ID_HEADER, identity);
             }
             if let Some(etag) = if_none_match {
                 request = request.header("If-None-Match", etag);
@@ -1843,6 +1850,22 @@ mod tests {
             patches.lock().unwrap()[0],
             serde_json::json!({"pregenerate_list_waveforms": true})
         );
+        let legacy_server = client.library_settings().unwrap();
+        assert_eq!(legacy_server.legacy_snapshot_enabled, None);
+        assert_eq!(legacy_server.list_waveform_pause_stats_on_playback, None);
+        client
+            .set_library_setting(crate::ServerLibrarySetting::LegacySnapshot, Some(false))
+            .unwrap();
+        client
+            .set_library_setting(crate::ServerLibrarySetting::PauseWaveformStats, None)
+            .unwrap();
+        assert_eq!(
+            &patches.lock().unwrap()[1..],
+            &[
+                serde_json::json!({"legacy_snapshot_enabled": false}),
+                serde_json::json!({"list_waveform_pause_stats_on_playback": null}),
+            ]
+        );
         let status = client.list_waveform_status().unwrap();
         assert_eq!(
             (status.state.as_str(), status.cached, status.remaining),
@@ -2385,6 +2408,28 @@ mod bundle_tests {
                     .to_list_waveform()
             }
         );
+    }
+
+    #[test]
+    fn a_corrupt_bundle_preserves_both_surviving_store_handles() {
+        let directory = tempfile::tempdir().unwrap();
+        // The response checksum and library header are valid, but SQLite bytes
+        // are corrupt: rejection must happen before any live store is replaced.
+        let (server, _) = server(CAPS, ok_reply(b"not a SQLite database".to_vec()));
+        let old = service(&server, directory.path());
+        seed(&old);
+        let current = service(&server, directory.path());
+        assert!(matches!(
+            current.import_bundle(&AtomicBool::new(false)),
+            Err(RemoteError::Protocol(_))
+        ));
+        for service in [&old, &current] {
+            let store = service.i8_store().unwrap();
+            assert_eq!(store.len().unwrap(), 1);
+            assert_eq!(store.get(9).unwrap().unwrap().etag, "W/\"keep-l1i8\"");
+            assert!(store.get(1).unwrap().is_none());
+        }
+        assert!(leftovers(directory.path()).is_empty());
     }
 
     #[test]

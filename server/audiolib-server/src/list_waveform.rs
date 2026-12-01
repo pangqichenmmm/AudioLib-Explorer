@@ -1318,6 +1318,7 @@ pub struct ListWaveforms {
     hints: Mutex<HashMap<i64, StatHint>>,
     workers: usize,
     pause_stats_on_playback: bool,
+    server_settings: Option<Arc<crate::Security>>,
     last_playback_start: Mutex<Option<Instant>>,
     stop: AtomicBool,
     worker_handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -1480,6 +1481,14 @@ pub struct SettingsResponse {
     pub list_waveform_rate: u32,
     /// `default`, `config` or `admin`.
     pub list_waveform_rate_source: Source,
+    /// Offer a read-only schema-8 snapshot to older clients.
+    pub legacy_snapshot_enabled: bool,
+    /// Source of the effective value.
+    pub legacy_snapshot_enabled_source: Source,
+    /// Defer list Waveform file-stat reads during the playback prebuffer.
+    pub list_waveform_pause_stats_on_playback: bool,
+    /// Source of the effective value.
+    pub list_waveform_pause_stats_on_playback_source: Source,
     /// Whether this client may change the settings (`manage_mode`; a hint).
     pub can_change: bool,
 }
@@ -1495,7 +1504,7 @@ pub struct ListOptions {
     /// `list_waveform_rate` of `config.toml` (informational: the effective rate is read
     /// from [`crate::Security::list_waveform_rate`] for every file, §9.5.4).
     pub rate: u32,
-    /// `list_waveform_pause_stats_on_playback`.
+    /// Standalone playback prebuffer policy, overridden by the running server settings.
     pub pause_stats_on_playback: bool,
 }
 
@@ -1526,6 +1535,7 @@ impl ListWaveforms {
             hints: Mutex::new(HashMap::new()),
             workers: options.workers.max(1),
             pause_stats_on_playback: options.pause_stats_on_playback,
+            server_settings: None,
             last_playback_start: Mutex::new(None),
             stop: AtomicBool::new(false),
             worker_handles: Mutex::new(Vec::new()),
@@ -1631,10 +1641,21 @@ impl ListWaveforms {
             .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
+    pub(crate) fn with_server_settings(mut self, settings: Arc<crate::Security>) -> Self {
+        self.server_settings = Some(settings);
+        self
+    }
+
     /// With `list_waveform_pause_stats_on_playback`: the rest of the prebuffer window of
     /// the latest stream/preview start, during which `POST /waveforms` reads no metadata.
     pub fn stat_pause_remaining(&self) -> Option<Duration> {
-        if !self.pause_stats_on_playback {
+        if !self
+            .server_settings
+            .as_ref()
+            .map_or(self.pause_stats_on_playback, |settings| {
+                settings.list_waveform_pause_stats_on_playback().0
+            })
+        {
             return None;
         }
         let started = (*self
@@ -3580,26 +3601,41 @@ mod tests {
     }
 
     #[test]
-    fn non_wav_containers_are_rejected_by_both_compute_paths() {
-        // The decoder is WAV-only (RIFF/RF64/BW64; Symphonia is built with wav/pcm/adpcm
-        // only), so FLAC/MP3 never reach the single-open frame count: both paths fail
-        // at the container check and no list summary is produced.
+    fn malformed_or_unsupported_sources_fail_both_compute_paths() {
+        // Valid bundled source formats now reach both summary paths. Retain
+        // rejection coverage for malformed audio and the unsupported Opus decoder.
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
         let mut flac = b"fLaC".to_vec();
         flac.extend_from_slice(&[0x80, 0, 0, 34]);
         flac.extend_from_slice(&[0; 34]);
-        let mut mp3 = b"ID3\x04\0\0\0\0\0\0".to_vec();
-        for _ in 0..8 {
-            mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x64]);
-            mp3.extend_from_slice(&[0; 413]);
-        }
-        for (name, bytes) in [("a.flac", flac), ("a.mp3", mp3)] {
+        let mut mp3 =
+            include_bytes!("../../../crates/audiolib-audio/src/fixtures/mp3/cbr-info.mp3").to_vec();
+        mp3.pop();
+        let opus =
+            include_bytes!("../../../crates/audiolib-audio/src/fixtures/vorbis/comments.opus")
+                .to_vec();
+        for (name, bytes) in [("a.flac", flac), ("a.mp3", mp3), ("a.opus", opus)] {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
             assert!(compute(&path, &cancel).is_err(), "{name}");
             assert!(compute_probed(&path, &cancel).is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn supported_mp3_has_equivalent_list_compute_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.mp3");
+        std::fs::write(
+            &path,
+            include_bytes!("../../../crates/audiolib-audio/src/fixtures/mp3/cbr-info.mp3"),
+        )
+        .unwrap();
+        let cancel = AtomicBool::new(false);
+        let actual = compute(&path, &cancel).unwrap();
+        assert!(actual.iter().any(|peak| *peak != 0));
+        assert_eq!(actual, compute_probed(&path, &cancel).unwrap());
     }
 
     #[test]

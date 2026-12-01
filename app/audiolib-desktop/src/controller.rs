@@ -1,34 +1,43 @@
 // app/audiolib-desktop/src/controller.rs
 //! Desktop presentation: owned provider DTOs, bounded workers and event-loop publication.
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Condvar, Mutex, RwLock, Weak,
-    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
 use crate::list_waveforms::{
     ListWaveformCell, ListWaveformHost, ListWaveforms, render_list_waveform, window_ids,
 };
-use crate::waveform_view::{WaveView, db_from_gain, gain_from_db, render_waveform};
-use crate::{AppWindow, AudioRow, CrumbRow, FolderRow};
+use crate::waveform_view::{
+    WaveView, db_from_gain, gain_from_db, render_waveform_layers, ruler_marks,
+};
+use crate::{AlbumRow, AppWindow, AudioRow, CrumbRow, FolderRow, LocalScanRootRow, RulerTick};
 use audiolib_audio::{
     AudioBackend, AudioCommand, AudioDevice, AudioEvent, AudioHandle, AuditionSettings,
     PlaybackConfig, PlaybackState, RatePolicy, WaveformRequest,
 };
 use audiolib_core::config::{
-    AppConfig, AudioTablePreferences, UI_SCALE_PERCENTS, normalize_ui_scale_percent,
+    AppConfig, AudioTablePreferences, STUDIO_THEME, SpectralPeakPreferences, UI_SCALE_PERCENTS,
+    normalize_ui_scale_percent,
 };
 use audiolib_core::{
-    AudioFile, BatchMetadataRequest, DataProvider, FileVisibility, Folder, LibraryExportFormat,
-    ListWaveformSource, MaintenanceAction, MetadataPatch, ScanSession, SearchFilters,
-    SearchRequest, SortOrder, TagEditMode,
+    Album, AlbumKind, AudioFile, BatchMetadataRequest, DataProvider, FileVisibility, Folder,
+    LibraryExportFormat, ListWaveformSource, MaintenanceAction, MetadataPatch, ScanSession,
+    SearchFilters, SearchRequest, SearchScope, SortOrder, TagEditMode,
 };
 use audiolib_db::{ScanCancellation, ScanOptions, ScanService, SqliteProvider};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
 
+// A provider continuation belongs to this query size, independently of the
+// configurable visible page. Never send a 1000-row UI request with a 200-row cursor.
 const PAGE_SIZE: usize = 200;
+const MAX_RESULT_WINDOW_ROWS: usize = audiolib_core::config::MAX_SEARCH_PAGE_SIZE as usize;
+/// By default, only the first sidebar covers are read on each search.
+const ALBUM_THUMBNAILS: usize = 12;
 const HISTORY_SIZE: usize = 50;
 /// Owned scan presentation can be regenerated after a runtime language change.
 #[derive(Clone)]
@@ -37,13 +46,62 @@ enum ScanPresentation {
     Complete(audiolib_core::ScanProgress, bool),
     Failure(String, String),
 }
+
+/// Latest scan snapshot the UI thread pulls. A failed cross-thread post must not
+/// freeze this mailbox: the UI timer publishes whatever is stored.
+#[derive(Default)]
+struct ScanUiMailbox {
+    full: bool,
+    library_generation: u64,
+    scan_generation: u64,
+    progress: Option<audiolib_core::ScanProgress>,
+    progress_nonce: u64,
+    published_nonce: u64,
+    terminal: Option<ScanTerminal>,
+}
+
+struct ScanTerminal {
+    library_generation: u64,
+    scan_generation: u64,
+    full: bool,
+    admitted: bool,
+    result: audiolib_core::Result<audiolib_core::ScanProgress>,
+}
+#[path = "ai_search.rs"]
+mod ai_search;
+mod appearance;
 #[cfg(test)]
 #[path = "client_review_tests.rs"]
 mod client_review_tests;
 #[path = "controller_history.rs"]
 mod history;
+#[cfg(test)]
+#[path = "ipc_load_tests.rs"]
+mod ipc_load_tests;
+#[path = "library_progress.rs"]
+mod library_progress;
+#[path = "path_repair.rs"]
+mod path_repair;
+#[path = "result_page_navigation.rs"]
+mod result_page_navigation;
+#[path = "result_rows.rs"]
+mod result_rows;
+#[cfg(test)]
+use result_rows::publish_audio_rows;
+use result_rows::update_result_row;
+#[path = "result_window.rs"]
+mod result_window;
+#[cfg(test)]
+#[path = "search_scope_tests.rs"]
+mod search_scope_tests;
 #[path = "search_tasks.rs"]
 mod search_tasks;
+#[path = "search_v2_ux.rs"]
+mod search_v2_ux;
+#[path = "status_feedback.rs"]
+mod status_feedback;
+#[path = "waveform_selection.rs"]
+mod waveform_selection;
 
 fn table_sort_order(index: i32) -> SortOrder {
     match index {
@@ -54,6 +112,33 @@ fn table_sort_order(index: i32) -> SortOrder {
         5 => SortOrder::Tags,
         6 => SortOrder::Modified,
         _ => SortOrder::Relevance,
+    }
+}
+
+fn search_scope_index(scope: SearchScope) -> i32 {
+    match scope {
+        SearchScope::All => 0,
+        SearchScope::Main => 1,
+        SearchScope::Path => 2,
+        SearchScope::Filename => 3,
+    }
+}
+
+fn search_scope_from_index(index: i32) -> SearchScope {
+    match index {
+        1 => SearchScope::Main,
+        2 => SearchScope::Path,
+        3 => SearchScope::Filename,
+        _ => SearchScope::All,
+    }
+}
+
+fn search_scope_from_pref(value: &str) -> SearchScope {
+    match audiolib_core::config::normalize_search_scope(value).as_str() {
+        "main" => SearchScope::Main,
+        "path" => SearchScope::Path,
+        "filename" => SearchScope::Filename,
+        _ => SearchScope::All,
     }
 }
 
@@ -97,7 +182,17 @@ pub(crate) fn apply_ui_scale(ui: &AppWindow, percent: u32) {
     } else {
         percent as f32 / 100.0
     };
+    // Divider drags and restored panes assign lengths, replacing Slint's initial
+    // scale bindings. Preserve their scale-100% widths before changing the
+    // global, otherwise a later capture persists a different logical layout.
+    let previous_scale = ui.global::<crate::Theme>().get_ui_scale();
+    let sidebar_width = ui.get_sidebar_preferred_width();
+    let inspector_width = ui.get_inspector_preferred_width();
     ui.global::<crate::Theme>().set_ui_scale(scale);
+    if previous_scale.is_finite() && previous_scale > 0.0 && previous_scale != scale {
+        ui.set_sidebar_preferred_width(sidebar_width / previous_scale * scale);
+        ui.set_inspector_preferred_width(inspector_width / previous_scale * scale);
+    }
 }
 
 fn table_preferences(ui: &AppWindow) -> AudioTablePreferences {
@@ -109,13 +204,24 @@ fn table_preferences(ui: &AppWindow) -> AudioTablePreferences {
         tags_width: ui.get_table_tags_width(),
         order_by: table_sort_order(ui.get_sort_index()),
         descending: ui.get_sort_descending(),
+        pagination_enabled: ui.get_pagination_enabled(),
+        page_size: ui.get_result_page_size().max(1) as u32,
     }
     .normalized()
 }
 
+#[path = "artwork_album_hints.rs"]
+mod artwork_album_hints;
+#[path = "controller_artwork.rs"]
+mod artwork_controller;
+#[path = "artwork_precache.rs"]
+mod artwork_precache;
 #[cfg(test)]
 #[path = "click_preview_tests.rs"]
 mod click_preview_tests;
+#[cfg(test)]
+#[path = "favorite_list_tests.rs"]
+mod favorite_list_tests;
 #[cfg(test)]
 #[path = "folder_search_tests.rs"]
 mod folder_search_tests;
@@ -133,8 +239,13 @@ mod remote_output_tests;
 #[path = "request_recovery_tests.rs"]
 mod request_recovery_tests;
 #[cfg(test)]
+#[path = "result_paging_tests.rs"]
+mod result_paging_tests;
+#[cfg(test)]
 #[path = "result_rows_tests.rs"]
 mod result_rows_tests;
+#[path = "shared_album_artwork.rs"]
+mod shared_album_artwork;
 #[cfg(test)]
 #[path = "single_click_play_tests.rs"]
 mod single_click_play_tests;
@@ -146,6 +257,7 @@ pub use remote_mode::{RemoteStartup, open_remote_placeholder, open_remote_startu
 #[derive(Clone)]
 enum LibraryOperation {
     Backup(PathBuf),
+    ExportDatabase(PathBuf),
     Restore(PathBuf),
     Check,
     Maintain(MaintenanceAction),
@@ -158,11 +270,18 @@ enum LibraryOperation {
     RemoveAudio(Vec<i64>),
     RemoveFolder(i64),
     Relink(i64, PathBuf),
+    PreviewPaths(audiolib_core::path_repair::RepairRequest),
+    ApplyPaths(
+        Arc<audiolib_core::path_repair::RepairPreview>,
+        Vec<(usize, usize)>,
+    ),
     Batch(BatchMetadataRequest),
     /// Swap between the local library and a read-only server snapshot.
     DataSource(remote_mode::DataSourceSwitch),
     /// Server root mutations share the Metadata drain and library operation gate.
     ServerRoot(Box<remote_mode::RootOperation>),
+    /// Register or select a local library through the same write/scan drain barrier.
+    LocalSource(Box<remote_mode::LocalSourceRequest>),
 }
 
 impl LibraryOperation {
@@ -185,15 +304,20 @@ impl LibraryOperation {
                 | Self::Import(_)
                 | Self::RemoveAudio(_)
                 | Self::RemoveFolder(_)
+                | Self::ApplyPaths(..)
                 | Self::Relink(..)
                 | Self::Batch(_)
                 | Self::DataSource(_)
                 | Self::ServerRoot(_)
+                | Self::LocalSource(_)
         )
     }
 
     fn is_read_only(&self) -> bool {
-        matches!(self, Self::Backup(_) | Self::Check | Self::Export(..))
+        matches!(
+            self,
+            Self::PreviewPaths(_) | Self::Backup(_) | Self::Check | Self::Export(..)
+        )
     }
 
     fn retains_library_identity(&self) -> bool {
@@ -202,6 +326,7 @@ impl LibraryOperation {
             Self::Import(_)
                 | Self::RemoveAudio(_)
                 | Self::RemoveFolder(_)
+                | Self::ApplyPaths(..)
                 | Self::Relink(..)
                 | Self::Batch(_)
         )
@@ -209,14 +334,17 @@ impl LibraryOperation {
 
     fn affects_playback(&self, file: Option<&AudioFile>, removed_folders: &HashSet<i64>) -> bool {
         match self {
-            Self::Restore(_) | Self::Switch { .. } | Self::DataSource(_) | Self::ServerRoot(_) => {
-                true
-            }
+            Self::Restore(_)
+            | Self::Switch { .. }
+            | Self::DataSource(_)
+            | Self::ServerRoot(_)
+            | Self::LocalSource(_) => true,
             Self::RemoveAudio(ids) => file.is_some_and(|file| ids.contains(&file.id)),
             Self::RemoveFolder(_) => file.is_some_and(|file| {
                 file.folder_id
                     .is_some_and(|id| removed_folders.contains(&id))
             }),
+            Self::ApplyPaths(..) => true,
             Self::Relink(id, _) => file.is_some_and(|file| file.id == *id),
             _ => false,
         }
@@ -295,6 +423,97 @@ struct SearchJob {
     cancel: Arc<AtomicBool>,
     facet_revision: u64,
     provider: Arc<SqliteProvider>,
+    path_probe: Option<Arc<dyn DataProvider>>,
+    window: Option<result_window::WindowPlan>,
+    backward_before: Option<usize>,
+}
+
+impl SearchJob {
+    /// Publish the main tier before the folder worker consumes its scores.
+    fn prepares_folder_ranking(&self) -> bool {
+        self.window.is_none()
+            && self.backward_before.is_none()
+            && self.request.scope == SearchScope::All
+            && !self.request.query.trim().is_empty()
+            && self.request.cursor.is_none()
+            && self.request.offset == 0
+            && audiolib_db::path_scope_is_unfiltered(&self.request)
+    }
+}
+
+/// Multiple provider pages must belong to one revision before their rows can be joined.
+struct SearchRevisionGuard {
+    initial: Option<u64>,
+    queries: std::cell::Cell<usize>,
+    invalidated: std::cell::Cell<bool>,
+}
+
+impl SearchRevisionGuard {
+    fn new(initial: Option<u64>) -> Self {
+        Self {
+            initial,
+            queries: std::cell::Cell::new(0),
+            invalidated: std::cell::Cell::new(false),
+        }
+    }
+
+    fn search(
+        &self,
+        revision: impl FnOnce() -> Option<u64>,
+        query: impl FnOnce() -> audiolib_core::Result<audiolib_core::SearchPage>,
+    ) -> audiolib_core::Result<audiolib_core::SearchPage> {
+        if self.queries.get() > 0 && self.initial.is_some() {
+            let current = revision();
+            if current != self.initial {
+                // An unavailable observer cannot prove a changed revision. Keep
+                // rejecting the unsafe join, but do not retry a persistent error.
+                if current.is_some() {
+                    self.invalidated.set(true);
+                }
+                return Err(audiolib_core::Error::Cancelled);
+            }
+        }
+        self.queries.set(self.queries.get() + 1);
+        query()
+    }
+
+    fn requires_refresh(&self, after: Option<u64>) -> bool {
+        if self.queries.get() > 1
+            && self.initial.is_some()
+            && after.is_some()
+            && after != self.initial
+        {
+            self.invalidated.set(true);
+        }
+        self.invalidated.get()
+    }
+
+    fn finish<T>(
+        &self,
+        after: Option<u64>,
+        result: audiolib_core::Result<T>,
+    ) -> audiolib_core::Result<T> {
+        if result.is_ok() && self.queries.get() > 1 && self.initial.is_some() && after.is_none() {
+            return Err(audiolib_core::Error::Cancelled);
+        }
+        result
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ArtworkFolderContext {
+    folder_id: Option<i64>,
+    path: String,
+    namespace: String,
+}
+
+struct ArtworkJob {
+    album: Album,
+    folder: ArtworkFolderContext,
+    source_generation: u64,
+    epoch: u64,
+    cancel: Arc<AtomicBool>,
+    notice: Mutex<Option<String>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -312,8 +531,13 @@ struct SearchPublication {
     pending_folders: Option<Result<Arc<Vec<Folder>>, String>>,
     expected_folders: Option<Arc<Vec<Folder>>>,
     model_published: bool,
+    provisional_page_ms: Option<f64>,
     /// A failed close resumes reads without hiding the Metadata save failure.
     retained_status: Option<String>,
+    /// A bounded scrolling window keeps the visible audio anchored during publication.
+    result_window: bool,
+    /// A fresh revision rebuild may retain a surviving top ID without requiring it.
+    viewport_anchor: Option<(i64, f32)>,
 }
 
 #[derive(Clone)]
@@ -333,6 +557,35 @@ struct SelectionAudioJob {
     cancel: Arc<AtomicBool>,
 }
 
+enum SidebarIndex {
+    All,
+    Folder(i64),
+    Album(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FacetMode {
+    SearchPage,
+    CachedPage,
+    UnavailableIndex,
+}
+
+struct FacetJob {
+    search: SearchJob,
+    mode: FacetMode,
+}
+
+/// Both lists offer replacement scopes for the same keyword and ordinary filters.
+fn prepare_sidebar_choices(choices: &mut SearchRequest) {
+    choices.folder_id = None;
+    choices.filters.album = None;
+    choices.filters.album_id = None;
+    choices.offset = 0;
+    choices.limit = PAGE_SIZE;
+    choices.cursor = None;
+    choices.page = None;
+}
+
 /// One query/filter result only; navigation does not change directory match counts.
 struct FolderFacets {
     // Weak identity prevents pointer reuse without keeping an old library open.
@@ -340,7 +593,9 @@ struct FolderFacets {
     revision: u64,
     database_revision: Option<u64>,
     query: String,
+    scope: SearchScope,
     filters: SearchFilters,
+    sort: (SortOrder, bool),
     folders: Arc<Vec<Folder>>,
 }
 
@@ -357,20 +612,17 @@ impl FolderFacets {
             && self.database_revision == database_revision
             && self.revision == revision
             && self.query == request.query
+            && self.scope == request.scope
             && self.filters == request.filters
+            && (!matches!(self.scope, SearchScope::All | SearchScope::Path)
+                || self.query.trim().is_empty()
+                || self.sort == (request.order_by, request.descending))
     }
 }
 
 #[derive(Clone)]
 struct WaveJob {
-    path: PathBuf,
-    /// Server mode: the record whose waveform the server computes (`/waveform`).
-    remote_id: Option<i64>,
-    /// Sample rate of the record (frames are in the original's frames).
-    sample_rate: u32,
-    frames: u64,
-    start_frame: u64,
-    end_frame: u64,
+    source: waveform_selection::WaveSource,
     duration: f64,
     view: WaveView,
     generation: u64,
@@ -378,6 +630,13 @@ struct WaveJob {
     width: u32,
     height: u32,
 }
+#[derive(Default)]
+struct WaveQueue {
+    loading_remote: bool,
+    source_key: String,
+    pending: Option<WaveJob>,
+}
+
 #[derive(Clone, Default)]
 struct TreeState {
     matches: Arc<Vec<Folder>>,
@@ -394,6 +653,32 @@ struct TreeState {
 struct FolderTreeModel {
     visible: Arc<Vec<(Folder, usize, bool)>>,
     expanded: HashSet<i64>,
+    /// Facets from which these rows were built. A restored task awaits revalidation.
+    matches: RefCell<Weak<Vec<Folder>>>,
+}
+
+impl FolderTreeModel {
+    fn has_same_rows(&self, visible: &[(Folder, usize, bool)], expanded: &HashSet<i64>) -> bool {
+        self.expanded == *expanded
+            && self.visible.len() == visible.len()
+            && self.visible.iter().zip(visible).all(|(old, new)| {
+                (
+                    old.0.id,
+                    &old.0.path,
+                    &old.0.name,
+                    old.0.file_count,
+                    old.1,
+                    old.2,
+                ) == (
+                    new.0.id,
+                    &new.0.path,
+                    &new.0.name,
+                    new.0.file_count,
+                    new.1,
+                    new.2,
+                )
+            })
+    }
 }
 
 impl Model for FolderTreeModel {
@@ -407,6 +692,7 @@ impl Model for FolderTreeModel {
         self.visible
             .get(index)
             .map(|(folder, depth, children)| FolderRow {
+                id: folder.id.to_string().into(),
                 name: folder.name.clone().into(),
                 count: folder.file_count.to_string().into(),
                 path: folder.path.clone().into(),
@@ -418,6 +704,64 @@ impl Model for FolderTreeModel {
 
     fn model_tracker(&self) -> &dyn slint::ModelTracker {
         &()
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The breadcrumb remains valid when a selected descendant is hidden by a collapsed parent.
+fn folder_selection(
+    selected: Option<i64>,
+    known: &HashMap<i64, Folder>,
+    visible: &[(Folder, usize, bool)],
+) -> (i32, Vec<Folder>) {
+    let mut crumbs = Vec::new();
+    let mut next = selected;
+    let mut seen = HashSet::new();
+    while let Some(folder) = next.and_then(|id| known.get(&id)) {
+        if !seen.insert(folder.id) {
+            break;
+        }
+        crumbs.push(folder.clone());
+        next = folder.parent_id;
+    }
+    crumbs.reverse();
+    let row = selected.and_then(|id| visible.iter().position(|(folder, _, _)| folder.id == id));
+    (row.map_or(-1, |index| index as i32), crumbs)
+}
+
+fn publish_folder_selection(ui: &AppWindow, row: i32, crumbs: &[Folder]) {
+    ui.set_selected_folder(row);
+    ui.set_selected_folder_id(
+        crumbs
+            .last()
+            .map(|folder| folder.id.to_string())
+            .unwrap_or_default()
+            .into(),
+    );
+    ui.set_selected_folder_path(
+        crumbs
+            .last()
+            .map_or("", |folder| folder.path.as_str())
+            .into(),
+    );
+    let displayed = ui.get_crumbs();
+    if displayed.row_count() != crumbs.len()
+        || displayed.iter().zip(crumbs).any(|(row, folder)| {
+            row.name != folder.name.as_str() || row.path != folder.path.as_str()
+        })
+    {
+        ui.set_crumbs(ModelRc::new(VecModel::from(
+            crumbs
+                .iter()
+                .map(|folder| CrumbRow {
+                    name: folder.name.clone().into(),
+                    path: folder.path.clone().into(),
+                })
+                .collect::<Vec<_>>(),
+        )));
     }
 }
 
@@ -433,6 +777,8 @@ struct MetadataDraft {
 enum MetadataWrite {
     Draft(MetadataDraft),
     QuickAction(i32),
+    /// Persist only the favorite flag. Tags and notes stay in any open draft.
+    SetFavorite(bool),
 }
 
 #[derive(Clone)]
@@ -611,20 +957,61 @@ impl MetadataState {
 /// How long closing waits for cancelled remote cache work before exiting anyway.
 const REMOTE_CLOSE_GRACE: Duration = Duration::from_secs(15);
 
+/// RAII guard for an open native file/folder dialog. Defers window close until
+/// the dialog finishes and triggers deferred close completion on drop.
+pub(in crate::controller) struct ActiveDialogGuard {
+    controller: Arc<Controller>,
+}
+
+impl Drop for ActiveDialogGuard {
+    fn drop(&mut self) {
+        let remaining = self
+            .controller
+            .active_dialogs
+            .fetch_sub(1, Ordering::AcqRel)
+            - 1;
+        // The last dialog can exit while the UI is still recording a close request.
+        // Recheck on that same UI thread, after the current callback returns.
+        if remaining == 0 {
+            let c = self.controller.clone();
+            post(self.controller.ui.clone(), move |ui| {
+                if c.active_dialogs.load(Ordering::Acquire) == 0
+                    && c.close_after_operation.swap(false, Ordering::AcqRel)
+                {
+                    c.request_close(&ui);
+                }
+            });
+        }
+    }
+}
+
 pub struct Controller {
+    ai: ai_search::Runtime,
     ui: slint::Weak<AppWindow>,
     sqlite: RwLock<Arc<SqliteProvider>>,
     library_generation: AtomicU64,
     library_busy: AtomicBool,
+    search_v2_ux: Mutex<search_v2_ux::UxState>,
+    search_v2_busy: AtomicBool,
     source_changing: AtomicBool,
     source_generation: AtomicU64,
     close_after_operation: AtomicBool,
+    active_dialogs: Arc<AtomicUsize>,
+    slice_browse_busy: Arc<AtomicBool>,
+    worker_handles: Mutex<Vec<std::thread::JoinHandle<()>>>,
     pending_operation: Mutex<Option<LibraryOperation>>,
+    path_review: Mutex<Option<path_repair::Review>>,
+    repair_cancel: AtomicBool,
+    #[cfg(test)]
+    test_file_choice: Mutex<Option<PathBuf>>,
     multi_selection: Mutex<HashSet<i64>>,
     selection_anchor: Mutex<Option<i64>>,
     history_generation: AtomicU64,
     history_offset: Mutex<usize>,
     plays: Mutex<Vec<audiolib_db::local_play_history::LocalPlayRecord>>,
+    /// Successful auditions in this process, scoped to the source library.
+    played_this_session: Mutex<HashSet<(String, i64, String)>>,
+    history_identity_cache: history::IdentityCache,
     pending_history_clear: Mutex<Option<history::PendingClear>>,
     scans: Mutex<Vec<ScanSession>>,
     audio: AudioHandle,
@@ -633,6 +1020,11 @@ pub struct Controller {
     config: Arc<Mutex<AppConfig>>,
     /// Latest GUI preference; its worker serializes disk writes with other settings.
     single_click_play: AtomicBool,
+    stop_playback_on_focus_loss: AtomicBool,
+    show_album_artwork: AtomicBool,
+    pregenerate_album_artwork: AtomicBool,
+    artwork_precache_busy: AtomicBool,
+    artwork_precache_cancel: Mutex<Arc<AtomicBool>>,
     /// Latest table layout, captured on the event loop and saved by the preferences worker.
     audio_table: Mutex<AudioTablePreferences>,
     task_workspace: Mutex<search_tasks::TaskWorkspaceState>,
@@ -646,6 +1038,7 @@ pub struct Controller {
     single_click_play_wake: Condvar,
     playback: Mutex<PlaybackConfig>,
     records: Mutex<Vec<AudioFile>>,
+    result_row_indices: Arc<Mutex<HashMap<i64, usize>>>,
     selected: Mutex<Option<AudioFile>>,
     metadata: Mutex<MetadataState>,
     metadata_wake: Condvar,
@@ -655,11 +1048,20 @@ pub struct Controller {
     /// Background drain completion is retained until the closing UI timer consumes
     /// it; a rejected cross-thread event-loop notification must not lose it.
     close_completion: Mutex<Option<Result<(), String>>>,
+    /// After a rejected close, keep the recovery/status line until the user saves again.
+    /// A late Metadata / LibraryChanged publication must not hide the close-owned message.
+    close_retains_status: Arc<AtomicBool>,
     tree: Mutex<TreeState>,
     tree_generation: AtomicU64,
     selection_generation: AtomicU64,
     selection_job: Mutex<Option<SelectionJob>>,
     latest_selection: Mutex<Option<SelectionJob>>,
+    /// A one-shot test observer for an already entered UI publication, before
+    /// its Metadata capture can wait on the real write-state mutex.
+    #[cfg(test)]
+    selection_metadata_capture_probe: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    /// Admitted selection Plays remain pending until their exact engine ACK.
+    pending_selection_plays: Mutex<Vec<audiolib_audio::CommandCompletion>>,
     selection_wake: Condvar,
     selection_audio_job: Mutex<Option<SelectionAudioJob>>,
     selection_audio_wake: Condvar,
@@ -669,27 +1071,55 @@ pub struct Controller {
     search_generation: AtomicU64,
     search_job: Mutex<Option<SearchJob>>,
     search_wake: Condvar,
-    facet_job: Mutex<Option<SearchJob>>,
+    facet_job: Mutex<Option<FacetJob>>,
     facet_wake: Condvar,
     search_publication: Mutex<Option<SearchPublication>>,
     search_cancel: Mutex<Arc<AtomicBool>>,
     facet_revision: AtomicU64,
+    artwork_job: Mutex<Option<ArtworkJob>>,
+    artwork_inflight: Mutex<Option<(u64, i64, ArtworkFolderContext, u64)>>,
+    artwork_override_migrations: Mutex<HashSet<(u64, String)>>,
+    artwork_wake: Condvar,
+    artwork_epoch: AtomicU64,
+    artwork_cancel: Mutex<Arc<AtomicBool>>,
+    artwork_cache_lock: Mutex<()>,
+    artwork_album_hints: Mutex<artwork_album_hints::ArtworkAlbumHints>,
+    artwork_actions: Mutex<artwork_controller::ArtworkActions>,
+    artwork_actions_wake: Condvar,
     library_info_generation: AtomicU64,
     request: Mutex<SearchRequest>,
+    result_pages: Mutex<result_page_navigation::ResultPageNavigation>,
+    window_coverage: Mutex<Option<result_window::WindowCoverage>>,
     waveform_generation: AtomicU64,
     waveform_cancel: Mutex<Arc<AtomicBool>>,
-    waveform_job: Mutex<Option<WaveJob>>,
+    waveform_job: Mutex<WaveQueue>,
     waveform_wake: Condvar,
     waveform_size: Mutex<(u32, u32)>,
     wave_view: Mutex<(String, WaveView)>,
+    /// A manual pan stops a zoomed Waveform from paging along with playback
+    /// until the next Play or click-to-play.
+    wave_follow_paused: AtomicBool,
+    wave_selection_gesture: AtomicBool,
+    slice: Mutex<waveform_selection::SliceState>,
+    slice_wake: Condvar,
+    slice_preview_jobs: crate::slice_jobs::LatestJobQueue,
+    slice_render_jobs: crate::slice_jobs::LatestJobQueue,
     devices: Mutex<Vec<AudioDevice>>,
     device_generation: AtomicU64,
     scan_generation: AtomicU64,
     scan_validating: AtomicBool,
     scan_presentation: Mutex<Option<ScanPresentation>>,
     scan_cancel: Mutex<Option<ScanCancellation>>,
+    /// Progress and the one-shot terminal result, applied on the UI thread.
+    scan_ui: Mutex<ScanUiMailbox>,
+    /// Generation of the single-shot scan UI timer. A new scan invalidates the old chain.
+    scan_ui_poll: AtomicU64,
     shutdown: AtomicBool,
     chinese: AtomicBool,
+    language: Mutex<String>,
+    appearance: Mutex<audiolib_core::appearance::AppearancePreferences>,
+    system_fonts: Mutex<Vec<String>>,
+    system_fonts_started: AtomicBool,
     remote: Mutex<remote_mode::RemoteRuntime>,
     /// The provider is a server snapshot: annotation writes go to the server, structural
     /// library writes are refused.
@@ -704,6 +1134,9 @@ pub struct Controller {
     remote_plays_wake: Condvar,
     remote_cancel: Mutex<audiolib_remote::SyncControl>,
     remote_audio_cancel: Mutex<Arc<AtomicBool>>,
+    /// Each remote wait owns a UI status epoch; stale callbacks cannot affect a
+    /// newer selection, source, or representation of the same selected record.
+    remote_audition_status_epoch: Arc<AtomicU64>,
     /// The selected record whose Load has not been confirmed. Local or server
     /// cancellation may leave the previous record in the engine, so Play reloads
     /// the selection until a current Load succeeds.
@@ -735,11 +1168,18 @@ pub struct Controller {
 }
 
 fn post(ui: slint::Weak<AppWindow>, action: impl FnOnce(AppWindow) + Send + 'static) {
-    let _ = slint::invoke_from_event_loop(move || {
+    let _ = try_post(ui, action);
+}
+
+/// `false` when the event loop rejected the callback. Callers that must not wait
+/// for a dead loop use this instead of treating the post as delivered.
+fn try_post(ui: slint::Weak<AppWindow>, action: impl FnOnce(AppWindow) + Send + 'static) -> bool {
+    slint::invoke_from_event_loop(move || {
         if let Some(window) = ui.upgrade() {
             action(window);
         }
-    });
+    })
+    .is_ok()
 }
 
 /// Run one worker job. A panic becomes this job's error, so the worker thread keeps
@@ -764,6 +1204,30 @@ impl Controller {
         self.sqlite.read().unwrap().clone()
     }
 
+    fn spectral_peak_preferences(&self) -> SpectralPeakPreferences {
+        let view = self.wave_view.lock().unwrap().1;
+        SpectralPeakPreferences {
+            noise: view.noise,
+            variance: view.variance,
+        }
+        .normalized()
+    }
+
+    /// Mirror a checkbox change before a source operation can replace its atomic
+    /// runtime value. The caller holds the configuration lock; no file I/O occurs.
+    fn mirror_local_waveform_preference(&self, config: &mut AppConfig) {
+        let enabled = self.pregenerate_list_waveforms.load(Ordering::Acquire);
+        config.pregenerate_list_waveforms = enabled;
+        let sources = &mut config.data_source;
+        if let Some(library) = sources
+            .local_libraries
+            .iter_mut()
+            .find(|library| sources.active_local_library.as_deref() == Some(library.id.as_str()))
+        {
+            library.pregenerate_list_waveforms = enabled;
+        }
+    }
+
     /// Provider for annotation writes: the local library, or in server mode the
     /// server API (`RemoteProvider`; the snapshot follows by the revision rule).
     fn metadata_provider(self: &Arc<Self>) -> Result<Arc<dyn DataProvider>, String> {
@@ -777,9 +1241,21 @@ impl Controller {
 
     fn available(&self) -> bool {
         !self.library_busy.load(Ordering::Acquire)
+            && !self.search_v2_busy.load(Ordering::Acquire)
             && !self.source_changing.load(Ordering::Acquire)
             && !self.closing.load(Ordering::Acquire)
             && !self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(in crate::controller) fn begin_native_dialog(self: &Arc<Self>) -> ActiveDialogGuard {
+        self.active_dialogs.fetch_add(1, Ordering::AcqRel);
+        ActiveDialogGuard {
+            controller: self.clone(),
+        }
+    }
+
+    pub(in crate::controller) fn register_worker(&self, handle: std::thread::JoinHandle<()>) {
+        self.worker_handles.lock().unwrap().push(handle);
     }
 
     fn localized(&self, chinese: &str, english: &str) -> slint::SharedString {
@@ -812,16 +1288,30 @@ impl Controller {
         playback: PlaybackConfig,
         remote: Option<RemoteStartup>,
     ) -> Arc<Self> {
-        let chinese = config.language == "cn";
+        let playback = platform_playback_config(playback);
+        let chinese = crate::appearance::chinese(&config.language);
+        ui.set_language_index(crate::appearance::language_index(&config.language));
+        crate::appearance::apply(ui, &config.appearance);
         ui.set_chinese(chinese);
+        ui.set_native_macos(cfg!(target_os = "macos"));
+        if cfg!(target_os = "macos") {
+            ui.set_audio_backend_names(ModelRc::new(VecModel::from(vec!["CoreAudio".into()])));
+        }
         ui.set_audition_play_on_single_click(config.audition_play_on_single_click);
+        ui.set_stop_playback_on_focus_loss(config.stop_playback_on_focus_loss);
+        ui.set_focus_loss_stop_supported(cfg!(any(windows, target_os = "macos")));
         ui.set_pregenerate_list_waveforms(config.pregenerate_list_waveforms);
+        ui.set_artwork_enabled(config.show_album_artwork);
+        ui.set_artwork_precache_enabled(config.pregenerate_album_artwork);
         ui.set_hold_list_waveform_batches(config.hold_list_waveform_batches_after_audition);
         apply_ui_scale(ui, config.ui_scale_percent);
         crate::window_layout::restore_panes(ui, &config.window_layout);
         crate::theme::apply_theme(ui, &config.theme);
         crate::theme::apply_font_sizes(ui, config.ui_font_size, config.list_font_size);
         let table = config.audio_table.normalized();
+        let spectral_peaks = config.spectral_peaks.normalized();
+        ui.set_peak_noise(spectral_peaks.noise);
+        ui.set_peak_variance(spectral_peaks.variance);
         ui.set_table_name_width(table.name_width);
         ui.set_table_duration_width(table.duration_width);
         ui.set_table_format_width(table.format_width);
@@ -829,6 +1319,12 @@ impl Controller {
         ui.set_table_tags_width(table.tags_width);
         ui.set_sort_index(sort_index(table.order_by));
         ui.set_sort_descending(table.descending);
+        ui.set_pagination_enabled(table.pagination_enabled);
+        ui.set_result_page_size(table.page_size as i32);
+        ui.set_search_scope_index(search_scope_index(search_scope_from_pref(
+            &config.search_scope,
+        )));
+        ui.set_path_search_available(false);
         ui.set_volume(playback.volume);
         publish_audition(ui, playback.audition);
         publish_volume(ui, playback.volume);
@@ -845,26 +1341,43 @@ impl Controller {
         ui.set_buffer_frames(playback.buffer_frames.to_string().into());
         ui.set_pair_index(playback.output_pair.to_string().into());
         ui.set_source_pair(playback.source_pair.to_string().into());
-        ui.set_asio_enabled(cfg!(feature = "asio"));
+        ui.set_asio_enabled(cfg!(all(windows, feature = "asio")));
         let controller = Arc::new(Self {
+            ai: ai_search::Runtime::default(),
             ui: ui.as_weak(),
             sqlite: RwLock::new(sqlite),
             library_generation: AtomicU64::new(0),
             library_busy: AtomicBool::new(false),
+            search_v2_ux: Mutex::default(),
+            search_v2_busy: AtomicBool::new(false),
             source_changing: AtomicBool::new(false),
             source_generation: AtomicU64::new(0),
             close_after_operation: AtomicBool::new(false),
+            active_dialogs: Arc::new(AtomicUsize::new(0)),
+            slice_browse_busy: Arc::new(AtomicBool::new(false)),
+            worker_handles: Mutex::new(Vec::new()),
             pending_operation: Mutex::new(None),
+            path_review: Mutex::new(None),
+            repair_cancel: AtomicBool::new(false),
+            #[cfg(test)]
+            test_file_choice: Mutex::new(None),
             multi_selection: Mutex::new(HashSet::new()),
             selection_anchor: Mutex::new(None),
             history_generation: AtomicU64::new(0),
             history_offset: Mutex::new(0),
             plays: Mutex::new(Vec::new()),
+            played_this_session: Mutex::new(HashSet::new()),
+            history_identity_cache: history::IdentityCache::default(),
             pending_history_clear: Mutex::new(None),
             scans: Mutex::new(Vec::new()),
             audio,
             removed_audio_generation: AtomicU64::new(u64::MAX),
             single_click_play: AtomicBool::new(config.audition_play_on_single_click),
+            stop_playback_on_focus_loss: AtomicBool::new(config.stop_playback_on_focus_loss),
+            show_album_artwork: AtomicBool::new(config.show_album_artwork),
+            pregenerate_album_artwork: AtomicBool::new(config.pregenerate_album_artwork),
+            artwork_precache_busy: AtomicBool::new(false),
+            artwork_precache_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             list_waveforms: ListWaveforms::new(config.pregenerate_list_waveforms)
                 .with_hold_after_audition(config.hold_list_waveform_batches_after_audition),
             pregenerate_list_waveforms: AtomicBool::new(config.pregenerate_list_waveforms),
@@ -887,20 +1400,29 @@ impl Controller {
             window_layout: Mutex::new(config.window_layout.normalized()),
             single_click_play_pending: Mutex::new(false),
             single_click_play_wake: Condvar::new(),
+            language: Mutex::new(config.language.clone()),
+            appearance: Mutex::new(config.appearance.clone()),
+            system_fonts: Mutex::new(Vec::new()),
+            system_fonts_started: AtomicBool::new(false),
             config: Arc::new(Mutex::new(config)),
             playback: Mutex::new(playback),
             records: Mutex::new(Vec::new()),
+            result_row_indices: Arc::default(),
             selected: Mutex::new(None),
             metadata: Mutex::new(MetadataState::default()),
             metadata_wake: Condvar::new(),
             metadata_recovery_notice: Mutex::new(None),
             closing: AtomicBool::new(false),
             close_completion: Mutex::new(None),
+            close_retains_status: Arc::new(AtomicBool::new(false)),
             tree: Mutex::new(TreeState::default()),
             tree_generation: AtomicU64::new(0),
             selection_generation: AtomicU64::new(0),
             selection_job: Mutex::new(None),
             latest_selection: Mutex::new(None),
+            #[cfg(test)]
+            selection_metadata_capture_probe: Mutex::new(None),
+            pending_selection_plays: Mutex::new(Vec::new()),
             selection_wake: Condvar::new(),
             selection_audio_job: Mutex::new(None),
             selection_audio_wake: Condvar::new(),
@@ -913,20 +1435,47 @@ impl Controller {
             search_publication: Mutex::new(None),
             search_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             facet_revision: AtomicU64::new(0),
+            artwork_job: Mutex::new(None),
+            artwork_inflight: Mutex::new(None),
+            artwork_override_migrations: Mutex::new(HashSet::new()),
+            artwork_wake: Condvar::new(),
+            artwork_epoch: AtomicU64::new(0),
+            artwork_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            artwork_cache_lock: Mutex::new(()),
+            artwork_album_hints: Mutex::new(artwork_album_hints::ArtworkAlbumHints::default()),
+            artwork_actions: Mutex::new(artwork_controller::ArtworkActions::default()),
+            artwork_actions_wake: Condvar::new(),
             library_info_generation: AtomicU64::new(0),
             request: Mutex::new(SearchRequest::default()),
+            result_pages: Mutex::new(Default::default()),
+            window_coverage: Mutex::new(None),
             waveform_generation: AtomicU64::new(0),
             waveform_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-            waveform_job: Mutex::new(None),
+            waveform_job: Mutex::new(WaveQueue::default()),
             waveform_wake: Condvar::new(),
             waveform_size: Mutex::new((1300, 100)),
-            wave_view: Mutex::new((String::new(), WaveView::default())),
+            wave_view: Mutex::new((
+                String::new(),
+                WaveView {
+                    noise: spectral_peaks.noise,
+                    variance: spectral_peaks.variance,
+                    ..Default::default()
+                },
+            )),
+            wave_follow_paused: AtomicBool::new(false),
+            wave_selection_gesture: AtomicBool::new(false),
+            slice: Mutex::default(),
+            slice_wake: Condvar::new(),
+            slice_preview_jobs: Default::default(),
+            slice_render_jobs: Default::default(),
             devices: Mutex::new(Vec::new()),
             device_generation: AtomicU64::new(0),
             scan_generation: AtomicU64::new(0),
             scan_validating: AtomicBool::new(false),
             scan_presentation: Mutex::new(None),
             scan_cancel: Mutex::new(None),
+            scan_ui: Mutex::new(ScanUiMailbox::default()),
+            scan_ui_poll: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             chinese: AtomicBool::new(chinese),
             remote: Mutex::new(remote_mode::RemoteRuntime::default()),
@@ -938,6 +1487,7 @@ impl Controller {
             remote_plays_wake: Condvar::new(),
             remote_cancel: Mutex::new(audiolib_remote::SyncControl::new()),
             remote_audio_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
+            remote_audition_status_epoch: Arc::new(AtomicU64::new(0)),
             audio_reload: Mutex::new(None),
             remote_stream: Mutex::new(None),
             remote_retained_stream: Mutex::new(None),
@@ -961,17 +1511,24 @@ impl Controller {
                 .into(),
         );
         controller.start_workers();
-        controller.refresh_library_info();
         controller.reload_tree();
         controller.request_search(ui, true, true);
         controller.init_remote(remote);
+        controller.refresh_library_info();
         controller.init_search_workspace();
+        controller.start_artwork_precache();
         controller.find_metadata_recovery();
         controller
     }
 
     fn bind(self: &Arc<Self>, ui: &AppWindow) {
+        self.bind_path_repair(ui);
+        self.bind_appearance(ui);
         self.bind_search_tasks(ui);
+        self.bind_ai_search(ui);
+        self.bind_artwork(ui);
+        self.bind_search_v2_ux(ui);
+        self.bind_wave_selection(ui);
         let c = self.clone();
         ui.on_exit_requested(move || {
             if let Some(ui) = c.ui.upgrade() {
@@ -1026,6 +1583,16 @@ impl Controller {
             c.single_click_play_wake.notify_one();
         });
         let c = self.clone();
+        ui.on_stop_playback_on_focus_loss_requested(move |enabled| {
+            if !c.available() {
+                return;
+            }
+            c.stop_playback_on_focus_loss
+                .store(enabled, Ordering::Release);
+            *c.single_click_play_pending.lock().unwrap() = true;
+            c.single_click_play_wake.notify_one();
+        });
+        let c = self.clone();
         ui.on_pregenerate_list_waveforms_requested(move |enabled| {
             if !c.available() {
                 return;
@@ -1057,10 +1624,26 @@ impl Controller {
         let c = self.clone();
         ui.on_theme_requested(move |index| {
             let id = crate::theme::theme_id(index);
-            if let Some(ui) = c.ui.upgrade() {
-                crate::theme::apply_theme(&ui, &id);
+            let studio = id == STUDIO_THEME;
+            let changed = *c.theme.lock().unwrap() != id;
+            let ui = c.ui.upgrade();
+            if let Some(ui) = &ui {
+                crate::theme::apply_theme(ui, &id);
+                if !studio {
+                    ui.set_waveform_mask(Image::default());
+                }
             }
             *c.theme.lock().unwrap() = id;
+            // The default renderer does not build Studio's progress mask. Refresh
+            // the current viewport on entry, including a selected but idle sound.
+            if changed
+                && studio
+                && let Some(ui) = ui
+                && let Some(file) =
+                    c.waveform_refresh_file(&c.audio.status(), ui.get_waveform_ready())
+            {
+                c.refresh_waveform(&file);
+            }
             *c.single_click_play_pending.lock().unwrap() = true;
             c.single_click_play_wake.notify_one();
         });
@@ -1097,6 +1680,12 @@ impl Controller {
             }
         });
         let c = self.clone();
+        ui.on_paging_policy_requested(move |enabled, size| {
+            if let Some(ui) = c.ui.upgrade() {
+                c.apply_paging_policy(&ui, enabled, size);
+            }
+        });
+        let c = self.clone();
         ui.on_pane_layout_changed(move || {
             if c.available()
                 && let Some(ui) = c.ui.upgrade()
@@ -1113,15 +1702,16 @@ impl Controller {
             if !c.available() {
                 return;
             }
-            let mut selected = c.multi_selection.lock().unwrap();
-            if checked {
-                selected.extend(c.records.lock().unwrap().iter().map(|file| file.id));
-            } else {
-                selected.clear();
-                *c.selection_anchor.lock().unwrap() = None;
+            if let Some(ui) = c.ui.upgrade() {
+                c.change_checked(&ui, |selected| {
+                    if checked {
+                        selected.extend(c.records.lock().unwrap().iter().map(|file| file.id));
+                    } else {
+                        selected.clear();
+                        *c.selection_anchor.lock().unwrap() = None;
+                    }
+                });
             }
-            drop(selected);
-            c.publish_checked();
         });
         let c = self.clone();
         ui.on_batch_requested(move || c.apply_batch());
@@ -1136,6 +1726,35 @@ impl Controller {
             if let Some(ui) = c.ui.upgrade() {
                 c.request_search(&ui, immediate, true);
             }
+        });
+        let c = self.clone();
+        ui.on_search_scope_changed(move || {
+            if let Some(ui) = c.ui.upgrade() {
+                c.persist_search_scope(&ui);
+                c.refresh_path_search_availability(&ui);
+                c.request_search(&ui, true, true);
+            }
+        });
+        let c = self.clone();
+        ui.on_album_selected(move |identity| {
+            if !c.available() || !c.album_facets_available() {
+                return;
+            }
+            let Some(ui) = c.ui.upgrade() else { return };
+            let Ok(id) = identity.parse::<i64>() else {
+                return;
+            };
+            if id <= 0 {
+                return;
+            }
+            // IDs distinguish same-named folder libraries. Clicking the active
+            // entity clears its filter without turning a label into an identity.
+            let current = c.request.lock().unwrap().filters.album_id;
+            let next = (ui.get_album_filter_unavailable() || current != Some(id)).then_some(id);
+            if !c.admit_task_album_filter(next) {
+                return;
+            }
+            c.navigate_index(next.map_or(SidebarIndex::All, SidebarIndex::Album));
         });
         let c = self.clone();
         ui.on_filter_requested(move || {
@@ -1181,6 +1800,12 @@ impl Controller {
                 crate::tag_chips::relayout(&ui);
             }
         });
+        let weak = ui.as_weak();
+        ui.on_detail_tags_relayout(move || {
+            if let Some(ui) = weak.upgrade() {
+                crate::detail_presentation::relayout(&ui);
+            }
+        });
         let c = self.clone();
         ui.on_color_filter_edited(move || {
             if let Some(ui) = c.ui.upgrade() {
@@ -1201,20 +1826,22 @@ impl Controller {
                 ui.set_color_filter("".into());
                 ui.set_duration_min("".into());
                 ui.set_duration_max("".into());
+                ui.set_album_filter("".into());
+                ui.set_album_filter_id("".into());
+                ui.set_album_filter_unavailable(false);
                 c.request_navigation_search(&ui, true, true);
             }
         });
         let c = self.clone();
         ui.on_page_requested(move |delta| {
             if let Some(ui) = c.ui.upgrade() {
-                let mut request = c.request.lock().unwrap();
-                request.offset = if delta < 0 {
-                    request.offset.saturating_sub(PAGE_SIZE)
-                } else {
-                    request.offset.saturating_add(PAGE_SIZE)
-                };
-                drop(request);
-                c.request_navigation_search(&ui, true, false);
+                c.request_page(&ui, delta);
+            }
+        });
+        let c = self.clone();
+        ui.on_result_range_requested(move |delta| {
+            if let Some(ui) = c.ui.upgrade() {
+                c.extend_result_window(&ui, delta);
             }
         });
         let c = self.clone();
@@ -1251,6 +1878,12 @@ impl Controller {
             }
         });
         let c = self.clone();
+        ui.on_favorite_set_requested(move |id, favorite| {
+            if let Ok(id) = id.parse::<i64>() {
+                c.set_favorite(id, favorite);
+            }
+        });
+        let c = self.clone();
         ui.on_drag_out_requested(move |id| {
             if let Ok(id) = id.parse::<i64>() {
                 c.drag_out(id);
@@ -1259,53 +1892,69 @@ impl Controller {
         let c = self.clone();
         ui.on_drag_cancel_requested(move || {
             c.drag_cancel.lock().unwrap().store(true, Ordering::Release);
+            c.cancel_slice_preparation();
         });
         let c = self.clone();
-        ui.on_folder_action_requested(move |path, action| {
-            // Server mode: removing a folder's records is a server call when this PC may
-            // manage; everything else (reveal) stays local-only.
-            if action == 1 && c.remote_read_only() {
-                if c.refuse_server_removal() || !c.available() {
+        ui.on_local_scan_root_remove_requested(move || {
+            if c.remote_read_only() || !c.available() {
+                return;
+            }
+            let Some(ui) = c.ui.upgrade() else {
+                return;
+            };
+            let selected = ui.get_local_scan_root_selected();
+            if selected < 0 {
+                return;
+            }
+            let Some(row) = ui.get_local_scan_roots().row_data(selected as usize) else {
+                return;
+            };
+            let Ok(id) = row.id.parse::<i64>() else {
+                return;
+            };
+            match c.provider().get_folder(id) {
+                Ok(folder) if folder.path == row.path.as_str() => {}
+                Ok(_) => {
+                    c.status(
+                        if c.chinese.load(Ordering::Acquire) {
+                            "未找到该扫描根目录的库记录。"
+                        } else {
+                            "No library record for that scan root."
+                        }
+                        .to_string(),
+                    );
                     return;
                 }
-                let id = c
-                    .tree
-                    .lock()
-                    .unwrap()
-                    .known
-                    .values()
-                    .find(|folder| same_path(Path::new(&folder.path), Path::new(path.as_str())))
-                    .map(|folder| folder.id);
-                match id {
-                    Some(id) => c.propose_operation(LibraryOperation::RemoveFolder(id)),
-                    None => c.status(
-                        if c.chinese.load(Ordering::Acquire) {
-                            "找不到所选目录的记录，请刷新后再试。"
-                        } else {
-                            "The selected folder is unknown; reload the tree and try again."
-                        }
-                        .into(),
-                    ),
+                Err(error) => {
+                    c.status(error.to_string());
+                    return;
                 }
-                return;
-            }
-            if c.refuse_remote_write() {
-                return;
-            }
+            };
+            c.propose_operation(LibraryOperation::RemoveFolder(id));
+        });
+        let c = self.clone();
+        ui.on_folder_action_requested(move |id, path, action| {
             if action == 0 {
-                c.open_explorer(path.to_string(), false);
-            } else if action == 1 && c.available() {
-                let id = c
-                    .tree
-                    .lock()
-                    .unwrap()
-                    .known
-                    .values()
-                    .find(|folder| same_path(Path::new(&folder.path), Path::new(path.as_str())))
-                    .map(|folder| folder.id);
-                if let Some(id) = id {
-                    c.propose_operation(LibraryOperation::RemoveFolder(id));
+                if !c.refuse_remote_write() {
+                    c.open_explorer(path.to_string(), false);
                 }
+                return;
+            }
+            if action != 1 || !c.available() || (c.remote_read_only() && c.refuse_server_removal())
+            {
+                return;
+            }
+            if let Some(id) = c.displayed_folder_id(id.as_str(), path.as_str()) {
+                c.propose_operation(LibraryOperation::RemoveFolder(id));
+            } else {
+                c.status(
+                    if c.chinese.load(Ordering::Acquire) {
+                        "找不到所选目录的记录，请刷新后再试。"
+                    } else {
+                        "The selected folder is unknown; reload the tree and try again."
+                    }
+                    .into(),
+                );
             }
         });
         let c = self.clone();
@@ -1324,18 +1973,7 @@ impl Controller {
             c.reload_tree();
         });
         let c = self.clone();
-        ui.on_all_library_requested(move || {
-            c.tree.lock().unwrap().selected = None;
-            c.request.lock().unwrap().folder_id = None;
-            // Invalidate any pending publication carrying the previous folder.
-            c.reload_tree();
-            if let Some(ui) = c.ui.upgrade() {
-                ui.set_selected_folder(-1);
-                ui.set_selected_folder_path("".into());
-                ui.set_crumbs(ModelRc::new(VecModel::<CrumbRow>::default()));
-                c.request_navigation_search(&ui, true, true);
-            }
-        });
+        ui.on_all_library_requested(move || c.navigate_index(SidebarIndex::All));
         let c = self.clone();
         ui.on_crumb_requested(move |index| {
             let id = c
@@ -1346,7 +1984,7 @@ impl Controller {
                 .get(index as usize)
                 .map(|folder| folder.id);
             if let Some(id) = id {
-                c.select_folder_id(id);
+                c.navigate_index(SidebarIndex::Folder(id));
             }
         });
         let c = self.clone();
@@ -1387,6 +2025,7 @@ impl Controller {
             if !c.available() {
                 return;
             }
+            c.wave_follow_paused.store(false, Ordering::Release);
             if c.audio.status().generation == c.removed_audio_generation.load(Ordering::Acquire) {
                 let selected = c.selected.lock().unwrap().as_ref().map(|file| file.id);
                 if let Some(id) = selected {
@@ -1395,6 +2034,9 @@ impl Controller {
                 return;
             }
             let play = c.audio.status().state != PlaybackState::Playing;
+            if play && c.play_wave_selection() {
+                return;
+            }
             if play && let Some(id) = c.audio_reload_target() {
                 c.select_id(id, true);
                 return;
@@ -1417,22 +2059,21 @@ impl Controller {
         let c = self.clone();
         ui.on_seek_play_requested(move |position| {
             if c.available() {
-                c.command(AudioCommand::SeekAndPlay(position as f64));
+                c.wave_follow_paused.store(false, Ordering::Release);
+                c.seek_wave_selection(position as f64);
             }
         });
         let c = self.clone();
         ui.on_volume_requested(move |volume| {
-            c.command(AudioCommand::SetVolume(volume));
-            c.playback.lock().unwrap().volume = volume;
-            // The status poll skips volume publishing while the slider keeps focus,
-            // so refresh the dB label here to follow the drag live.
-            if let Some(ui) = c.ui.upgrade() {
-                ui.set_volume_label(volume_label(volume));
-            }
+            c.request_volume(volume);
         });
         let c = self.clone();
         ui.on_start_requested(move || {
             if !c.available() {
+                return;
+            }
+            c.wave_follow_paused.store(false, Ordering::Release);
+            if c.play_wave_selection() {
                 return;
             }
             match c.audio_reload_target() {
@@ -1444,15 +2085,7 @@ impl Controller {
         ui.on_pause_requested(move || c.command(AudioCommand::Pause));
         let c = self.clone();
         ui.on_volume_db_requested(move |db| {
-            // The audition slider reports dB through this callback (not
-            // volume-requested). The status poll skips volume publishing while the
-            // slider is being adjusted, so the label must follow the drag here.
-            let volume = gain_from_db(db);
-            c.command(AudioCommand::SetVolume(volume));
-            c.playback.lock().unwrap().volume = volume;
-            if let Some(ui) = c.ui.upgrade() {
-                ui.set_volume_label(volume_label(volume));
-            }
+            c.request_volume(gain_from_db(db));
         });
         let c = self.clone();
         ui.on_transform_requested(move |pitch, rate, mono, repeat| {
@@ -1465,12 +2098,17 @@ impl Controller {
                     pitch_semitones,
                     rate,
                     mono,
+                    stereo_pair: c
+                        .ui
+                        .upgrade()
+                        .is_some_and(|ui| ui.get_audition_stereo_pair()),
                     loop_enabled: repeat,
                 });
             if let Some(settings) = settings.filter(|settings| settings.validate().is_ok()) {
                 c.command(AudioCommand::SetAudition(settings));
             } else if let Some(ui) = c.ui.upgrade() {
                 publish_audition(&ui, c.audio.status().audition);
+                ui.invoke_audition_input_rejected(rejected_audition_fields(&pitch, &rate));
                 c.status(
                     if c.chinese.load(Ordering::Acquire) {
                         "Pitch 范围 -24 到 +24 半音；Rate 范围 0.25 到 4.0"
@@ -1483,8 +2121,14 @@ impl Controller {
         });
         let c = self.clone();
         ui.on_waveform_zoom_requested(move |factor| {
+            if c.waveform_job.lock().unwrap().loading_remote {
+                return;
+            }
+            let Some(ui) = c.ui.upgrade() else {
+                return;
+            };
             let status = c.audio.status();
-            let Some(file) = c.waveform_file(&status) else {
+            let Some(file) = c.waveform_refresh_file(&status, ui.get_waveform_ready()) else {
                 return;
             };
             {
@@ -1498,72 +2142,74 @@ impl Controller {
                         .zoom_at(f64::from(factor), status.position, file.duration);
                 }
             }
-            c.queue_waveform(&file);
+            c.refresh_waveform(&file);
         });
         let c = self.clone();
         ui.on_waveform_wheel_zoom_requested(move |factor, fraction| {
+            if c.waveform_job.lock().unwrap().loading_remote {
+                return;
+            }
             let Some(ui) = c.ui.upgrade() else {
                 return;
             };
             let status = c.audio.status();
-            let Some(file) = c.waveform_file(&status) else {
+            let Some(file) = c.waveform_refresh_file(&status, ui.get_waveform_ready()) else {
                 return;
             };
-            zoom_waveform_at_pointer(
-                &ui,
-                &mut c.wave_view.lock().unwrap().1,
-                factor,
-                fraction,
-                file.duration,
-            );
-            c.queue_waveform(&file);
+            let view = {
+                let mut state = c.wave_view.lock().unwrap();
+                zoom_waveform_at_pointer(&ui, &mut state.1, factor, fraction, file.duration);
+                state.1
+            };
+            let (start, end) = view.range(file.duration);
+            if !(start..=end).contains(&status.position) {
+                c.wave_follow_paused.store(true, Ordering::Release);
+            }
+            c.refresh_waveform(&file);
         });
         let c = self.clone();
         ui.on_waveform_pan_requested(move |scroll| {
+            if c.waveform_job.lock().unwrap().loading_remote {
+                return;
+            }
+            let Some(ui) = c.ui.upgrade() else {
+                return;
+            };
+            c.wave_follow_paused.store(true, Ordering::Release);
             c.wave_view.lock().unwrap().1.scroll = f64::from(scroll.clamp(0.0, 1.0));
-            if let Some(file) = c.waveform_file(&c.audio.status()) {
-                c.queue_waveform(&file);
+            if let Some(file) = c.waveform_refresh_file(&c.audio.status(), ui.get_waveform_ready())
+            {
+                c.refresh_waveform(&file);
             }
         });
         let c = self.clone();
         ui.on_peak_style_requested(move || {
             if let Some(ui) = c.ui.upgrade() {
+                let preferences = SpectralPeakPreferences {
+                    noise: ui.get_peak_noise(),
+                    variance: ui.get_peak_variance(),
+                }
+                .normalized();
+                let save_preferences;
                 {
                     let mut state = c.wave_view.lock().unwrap();
                     let view = &mut state.1;
                     view.gain_db = ui.get_peak_gain();
                     view.opacity = ui.get_peak_opacity();
-                    view.noise = ui.get_peak_noise();
-                    view.variance = ui.get_peak_variance();
+                    save_preferences =
+                        view.noise != preferences.noise || view.variance != preferences.variance;
+                    view.noise = preferences.noise;
+                    view.variance = preferences.variance;
                     view.spectral = ui.get_peak_mode() == 1;
                 }
-                if let Some(file) = c.waveform_file(&c.audio.status()) {
-                    c.queue_waveform(&file);
+                if save_preferences {
+                    *c.single_click_play_pending.lock().unwrap() = true;
+                    c.single_click_play_wake.notify_one();
                 }
-            }
-        });
-        let c = self.clone();
-        ui.on_language_requested(move |chinese| {
-            c.chinese.store(chinese, Ordering::Release);
-            let saving = c.clone();
-            std::thread::spawn(move || {
-                let mut config = saving.config.lock().unwrap();
-                config.language = if chinese { "cn" } else { "en" }.into();
-                if let Err(error) = config.save() {
-                    saving.status(error.to_string());
-                }
-                drop(config);
-                saving.reload_tree();
-            });
-            if let Some(ui) = c.ui.upgrade() {
-                c.publish_search_tasks(&ui);
-                c.request_search(&ui, true, false);
-                c.refresh_library_info();
-                c.publish_data_source(&ui);
-                c.refresh_generated_text(&ui);
-                c.refresh_generated_source_text(&ui);
-                if ui.get_library_visible() {
-                    c.load_history(0);
+                if let Some(file) =
+                    c.waveform_refresh_file(&c.audio.status(), ui.get_waveform_ready())
+                {
+                    c.refresh_waveform(&file);
                 }
             }
         });
@@ -1573,7 +2219,6 @@ impl Controller {
         ui.on_output_settings_requested(move || {
             if let Some(ui) = c.ui.upgrade() {
                 c.restore_output_form(&ui);
-                c.refresh_devices(ui.get_backend_index());
             }
         });
         let c = self.clone();
@@ -1596,56 +2241,33 @@ impl Controller {
             let old = *c.waveform_size.lock().unwrap();
             *c.waveform_size.lock().unwrap() = size;
             if old != size
-                && let Some(file) = c.waveform_file(&c.audio.status())
+                && let Some(ui) = c.ui.upgrade()
+                && let Some(file) =
+                    c.waveform_refresh_file(&c.audio.status(), ui.get_waveform_ready())
             {
-                c.queue_waveform(&file);
+                c.refresh_waveform(&file);
             }
         });
-    }
-
-    fn publish_checked(&self) {
-        let Some(ui) = self.ui.upgrade() else { return };
-        let selected = self.multi_selection.lock().unwrap();
-        let rows = self
-            .records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|file| {
-                let mut row = audio_row(file);
-                row.checked = selected.contains(&file.id);
-                row
-            })
-            .collect::<Vec<_>>();
-        let rows = self.decorate_list_waveforms(rows);
-        ui.set_checked_count(selected.len() as i32);
-        publish_audio_rows(&ui, rows);
     }
 
     fn select_row(self: &Arc<Self>, index: i32, toggle: bool, range: bool, play: bool) {
         if !self.available() {
             return;
         }
-        let ids: Vec<_> = self
-            .records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|file| file.id)
-            .collect();
-        let id = update_row_selection(
-            &ids,
-            &mut self.multi_selection.lock().unwrap(),
-            &mut self.selection_anchor.lock().unwrap(),
-            index as usize,
-            toggle,
-            range,
-        );
+        let Some(ui) = self.ui.upgrade() else { return };
+        let id = self.change_checked(&ui, |selected| {
+            update_row_selection(
+                &self.records.lock().unwrap(),
+                selected,
+                &mut self.selection_anchor.lock().unwrap(),
+                index as usize,
+                toggle,
+                range,
+            )
+        });
         if let Some(id) = id {
-            if let Some(ui) = self.ui.upgrade() {
-                ui.set_selected_row(index);
-            }
-            self.publish_checked();
+            ui.set_preserve_result_scroll(false);
+            ui.set_selected_row(index);
             self.select_id(id, play && !toggle && !range);
         }
     }
@@ -1777,6 +2399,8 @@ impl Controller {
         use crate::dialogs::FileKind;
         let (save, kind) = match action {
             1 => (true, FileKind::Database),
+            12 => (true, FileKind::ExportDatabase),
+            13 => (true, FileKind::RelocateDatabase),
             6 => (true, FileKind::NewLibrary),
             2 | 7 => (false, FileKind::Database),
             8 => (true, FileKind::JsonLines),
@@ -1784,8 +2408,12 @@ impl Controller {
             10 => (false, FileKind::Annotations),
             _ => return,
         };
-        self.choose_file(save, kind, move |path| match action {
+        self.choose_file(save, Some(kind), move |path| match action {
             1 => LibraryOperation::Backup(path),
+            12 => LibraryOperation::ExportDatabase(path),
+            13 => LibraryOperation::LocalSource(Box::new(
+                remote_mode::LocalSourceRequest::Relocate(path),
+            )),
             2 => LibraryOperation::Restore(path),
             6 | 7 => LibraryOperation::Switch {
                 path,
@@ -1800,7 +2428,7 @@ impl Controller {
     fn choose_file(
         self: &Arc<Self>,
         save: bool,
-        kind: crate::dialogs::FileKind,
+        kind: Option<crate::dialogs::FileKind>,
         operation: impl FnOnce(PathBuf) -> LibraryOperation + Send + 'static,
     ) {
         if !self.available() || self.library_busy.swap(true, Ordering::AcqRel) {
@@ -1816,10 +2444,23 @@ impl Controller {
             ui.set_library_busy(true);
             ui.set_file_choice_busy(true);
         }
+        #[cfg(test)]
+        if let Some(path) = self.test_file_choice.lock().unwrap().take()
+            && let Some(ui) = self.ui.upgrade()
+        {
+            self.complete_file_choice(&ui, Ok(Some(path)), scan_was_running, operation);
+            return;
+        }
+        let dialog = self.begin_native_dialog();
         let c = self.clone();
         std::thread::spawn(move || {
-            let result =
-                crate::dialogs::choose(save, kind, c.chinese.load(Ordering::Acquire), owner);
+            let _dialog = dialog;
+            let chinese = c.chinese.load(Ordering::Acquire);
+            let result = match kind {
+                Some(kind) => crate::dialogs::choose(save, kind, chinese, owner),
+                None => crate::dialogs::choose_folder(chinese, owner),
+            };
+            drop(_dialog);
             let c2 = c.clone();
             post(c.ui.clone(), move |ui| {
                 c2.complete_file_choice(&ui, result, scan_was_running, operation);
@@ -1886,9 +2527,12 @@ impl Controller {
             ui.set_scan_browse_busy(true);
             ui.set_scan_error("".into());
         }
+        let dialog = self.begin_native_dialog();
         let c = self.clone();
         std::thread::spawn(move || {
+            let _dialog = dialog;
             let result = crate::dialogs::choose_folder(c.chinese.load(Ordering::Acquire), owner);
+            drop(_dialog);
             let c2 = c.clone();
             post(c.ui.clone(), move |ui| {
                 c2.library_busy.store(false, Ordering::Release);
@@ -1947,6 +2591,14 @@ impl Controller {
     }
 
     fn invalidate_library_reads(&self) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_folder_counts_pending(false);
+        }
+        self.clear_remote_audition_status();
+        self.cancel_all_slices();
+        self.cancel_artwork();
+        self.artwork_album_hints.lock().unwrap().clear();
+        self.artwork_override_migrations.lock().unwrap().clear();
         self.library_info_generation.fetch_add(1, Ordering::AcqRel);
         self.search_cancel
             .lock()
@@ -1967,7 +2619,10 @@ impl Controller {
     /// UI edits and scanning are frozen until completion; failure preserves drafts/library.
     fn run_library_operation(self: &Arc<Self>, operation: LibraryOperation) {
         let source_handoff = self.source_changing.load(Ordering::Acquire)
-            && matches!(operation, LibraryOperation::DataSource(_))
+            && matches!(
+                operation,
+                LibraryOperation::DataSource(_) | LibraryOperation::LocalSource(_)
+            )
             && !self.library_busy.load(Ordering::Acquire)
             && !self.closing.load(Ordering::Acquire)
             && !self.shutdown.load(Ordering::Acquire);
@@ -1975,6 +2630,14 @@ impl Controller {
             return;
         }
         let Some(ui) = self.ui.upgrade() else { return };
+        if matches!(operation, LibraryOperation::LocalSource(_))
+            && !self.source_changing.load(Ordering::Acquire)
+            && let Err(error) = self.begin_local_library_change(&ui)
+        {
+            ui.set_sm_local_message(error.clone().into());
+            ui.set_ds_message(error.into());
+            return;
+        }
         let retain_search = matches!(&operation, LibraryOperation::DataSource(target)
             if self.is_same_library_snapshot_refresh(target));
         let retain_context = operation.retains_library_identity();
@@ -1985,10 +2648,14 @@ impl Controller {
             LibraryOperation::Switch { .. }
                 | LibraryOperation::Restore(_)
                 | LibraryOperation::DataSource(_)
+                | LibraryOperation::LocalSource(_)
         );
         let selected_id = ui.get_selected_id().parse::<i64>().ok();
         self.capture_metadata(&ui);
-        let recovering_handoff = matches!(operation, LibraryOperation::DataSource(_));
+        let recovering_handoff = matches!(
+            operation,
+            LibraryOperation::DataSource(_) | LibraryOperation::LocalSource(_)
+        );
         let mut metadata_warning = None;
         let enqueue_result = if recovering_handoff {
             self.enqueue_transition_metadata()
@@ -2002,6 +2669,10 @@ impl Controller {
                 self.metadata.lock().unwrap().sequence
             }
             Err(error) => {
+                if matches!(operation, LibraryOperation::LocalSource(_)) {
+                    ui.set_sm_local_message(error.clone().into());
+                    self.finish_source_change(&ui, false);
+                }
                 ui.set_status(error.clone().into());
                 ui.set_management_report(error.into());
                 return;
@@ -2014,10 +2685,23 @@ impl Controller {
         if already_busy {
             return;
         }
+        if matches!(
+            operation,
+            LibraryOperation::PreviewPaths(_) | LibraryOperation::ApplyPaths(..)
+        ) {
+            if matches!(operation, LibraryOperation::PreviewPaths(_)) {
+                *self.path_review.lock().unwrap() = None;
+                self.publish_path_review(&ui);
+            }
+            self.repair_cancel.store(false, Ordering::Release);
+            ui.set_repair_busy(true);
+        }
         if switches_workspace {
             self.freeze_search_workspace();
         }
+        ui.set_library_operation_stage("".into());
         ui.set_library_busy(true);
+        let operation_started = Instant::now();
         let opening_cache = matches!(
             operation,
             LibraryOperation::DataSource(remote_mode::DataSourceSwitch::Server { .. })
@@ -2060,6 +2744,12 @@ impl Controller {
             let mut removed_folders = HashSet::new();
             let mut retained_checked = None;
             let mut removed_audio_generation = None;
+            let mut progress = library_progress::LibraryProgress::new(&c);
+            progress.stage(
+                "draining_writes",
+                "正在保存待处理的设置和 Metadata…",
+                "Saving pending settings and Metadata…",
+            );
             let result = (|| -> Result<String, String> {
                 c.wait_workspace_writes()?;
                 // Keep the old snapshot and its drafts when a save fails. A refresh
@@ -2078,12 +2768,22 @@ impl Controller {
                         });
                     }
                 }
+                progress.stage(
+                    "draining_playback",
+                    "正在等待播放记录和 Waveform 任务完成…",
+                    "Waiting for playback history and Waveform tasks…",
+                );
                 c.wait_remote_plays()?;
                 // The busy gate keeps list Waveform work from starting; cancel a running
                 // decode and let its (lease-protected) write finish first.
                 c.list_waveforms.suspend();
                 c.list_waveforms.wait_idle(Duration::from_secs(5));
                 c.list_waveforms.resume();
+                progress.stage(
+                    "draining_scans",
+                    "正在等待扫描安全结束…",
+                    "Waiting for scans to finish safely…",
+                );
                 while c.scan_cancel.lock().unwrap().is_some() {
                     if c.shutdown.load(Ordering::Acquire) {
                         return Err("Desktop is shutting down".into());
@@ -2094,6 +2794,11 @@ impl Controller {
                     removed_folders = required_folder_subtree(provider.as_ref(), *id)
                         .map_err(|error| error.to_string())?;
                 }
+                progress.stage(
+                    "stopping_playback",
+                    "正在准备音效库操作…",
+                    "Preparing the library operation…",
+                );
                 let playing = c.audio.status();
                 let playing_file = playing.file_path.as_deref().and_then(|path| {
                     if c.remote_read_only() {
@@ -2120,6 +2825,18 @@ impl Controller {
                     LibraryOperation::Backup(path) => json(serde_json::json!(
                         provider.backup_library(path).map_err(|e| e.to_string())?
                     )),
+                    LibraryOperation::ExportDatabase(path) => {
+                        let copy = provider.backup_library(path).map_err(|e| e.to_string())?;
+                        if c.chinese.load(Ordering::Acquire) {
+                            format!("已导出 {} 条记录：{}", copy.total_records, path.display())
+                        } else {
+                            format!(
+                                "Exported {} records to {}",
+                                copy.total_records,
+                                path.display()
+                            )
+                        }
+                    }
                     LibraryOperation::Restore(path) => json(serde_json::json!(
                         provider.restore_library(path).map_err(|e| e.to_string())?
                     )),
@@ -2174,9 +2891,64 @@ impl Controller {
                         }
                         removal_summary(removed, server_removal, c.chinese.load(Ordering::Acquire))
                     }
+                    LibraryOperation::PreviewPaths(request) => {
+                        progress.stage(
+                            "matching_paths",
+                            "正在比较音频路径和文件属性…",
+                            "Comparing audio paths and file properties…",
+                        );
+                        let allowed = c.config.lock().unwrap().allowed_scan_roots.clone();
+                        let preview = provider
+                            .preview_path_repair(request, &allowed, &c.repair_cancel)
+                            .map_err(|e| e.to_string())?;
+                        *c.path_review.lock().unwrap() = Some(path_repair::Review::new(preview));
+                        c.localized("匹配预览已就绪", "Path preview ready")
+                            .to_string()
+                    }
+                    LibraryOperation::ApplyPaths(preview, choices) => {
+                        progress.stage(
+                            "applying_paths",
+                            "正在备份并更新所选路径…",
+                            "Backing up the library and updating selected paths…",
+                        );
+                        let allowed = c.config.lock().unwrap().allowed_scan_roots.clone();
+                        let backup = provider
+                            .apply_path_repair(
+                                preview,
+                                choices,
+                                &allowed,
+                                &c.repair_cancel,
+                                &mut |done| {
+                                    if done == 1
+                                        || done.is_multiple_of(100)
+                                        || done == choices.len()
+                                    {
+                                        progress.stage(
+                                            "staging_paths",
+                                            &format!("正在更新路径 {done}/{}…", choices.len()),
+                                            &format!("Updating paths {done}/{}…", choices.len()),
+                                        );
+                                    }
+                                },
+                            )
+                            .map_err(|e| e.to_string())?;
+                        if c.chinese.load(Ordering::Acquire) {
+                            format!(
+                                "已更新 {} 条路径。回退备份：{}",
+                                choices.len(),
+                                backup.destination.display()
+                            )
+                        } else {
+                            format!(
+                                "Updated {} paths. Rollback copy: {}",
+                                choices.len(),
+                                backup.destination.display()
+                            )
+                        }
+                    }
                     LibraryOperation::Relink(id, path) => {
                         let allowed_roots = c.config.lock().unwrap().allowed_scan_roots.clone();
-                        let path = audiolib_core::validate_wav_path(path, &allowed_roots)
+                        let path = audiolib_core::validate_audio_path(path, &allowed_roots)
                             .map_err(|error| error.to_string())?;
                         if provider
                             .find_audio_by_path(&path)
@@ -2205,8 +2977,13 @@ impl Controller {
                             .update_metadata_batch(request)
                             .map_err(|e| e.to_string())?
                     )),
-                    LibraryOperation::DataSource(target) => c.switch_data_source(target)?,
+                    LibraryOperation::DataSource(target) => {
+                        c.switch_data_source_with_progress(target, &mut progress)?
+                    }
                     LibraryOperation::ServerRoot(root) => c.execute_server_root(root)?,
+                    LibraryOperation::LocalSource(request) => {
+                        c.execute_local_source_with_progress(request, &mut progress)?
+                    }
                     LibraryOperation::Switch { path, create } => {
                         if *create && path.exists() {
                             return Err(c.localized("新建音效库的文件已存在，请选择新的文件名", "New database destination already exists; choose a new filename").to_string());
@@ -2226,45 +3003,28 @@ impl Controller {
                         } else {
                             path.canonicalize().map_err(|error| error.to_string())?
                         };
-                        let history_config = c.config.lock().unwrap().clone();
-                        let next = Arc::new(
-                            if *create {
-                                SqliteProvider::open_local_with_progress_cancellable(
-                                    &selected_path,
-                                    &history_config.data_root(),
-                                    history_config.play_history_limit,
-                                    &AtomicBool::new(false),
-                                    |_| {},
-                                )
-                            } else {
-                                SqliteProvider::open_existing_local_with_progress_cancellable(
-                                    &selected_path,
-                                    &history_config.data_root(),
-                                    history_config.play_history_limit,
-                                    &AtomicBool::new(false),
-                                    |_| {},
-                                )
-                            }
-                            .map_err(|e| e.local_display_text(c.chinese.load(Ordering::Acquire)))?,
+                        let next = Arc::new(c.open_local_for_switch(
+                            &selected_path,
+                            *create,
+                            false,
+                            &mut progress,
+                        )?);
+                        progress.stage(
+                            "applying_local",
+                            "正在应用音效库并保存设置…",
+                            "Applying the library and saving settings…",
                         );
-                        let integrity = next.check_library().map_err(|error| error.to_string())?;
-                        if !integrity.is_ok() {
-                            return Err(format!(
-                                "{}: {}",
-                                c.localized(
-                                    "所选音效库未通过校验",
-                                    "Selected library failed validation"
-                                ),
-                                serde_json::to_string(&integrity).unwrap_or_default()
-                            ));
-                        }
-                        crate::startup::prepare_local_search(&next);
                         let mut config = c.config.lock().unwrap();
                         let mut preferences = config.clone();
+                        c.mirror_local_waveform_preference(&mut preferences);
                         preferences
                             .select_database(&selected_path)
                             .map_err(|e| e.to_string())?;
                         preferences.save().map_err(|e| e.to_string())?;
+                        c.pregenerate_list_waveforms
+                            .store(preferences.pregenerate_list_waveforms, Ordering::Release);
+                        c.list_waveforms
+                            .set_pregenerate(preferences.pregenerate_list_waveforms);
                         *config = preferences;
                         *c.sqlite.write().unwrap() = next;
                         format!(
@@ -2321,8 +3081,19 @@ impl Controller {
                 }
                 Ok(report)
             })();
+            progress.stage(
+                "refreshing_view",
+                "正在刷新音效库视图…",
+                "Refreshing the library view…",
+            );
+            tracing::info!(
+                success = result.is_ok(),
+                elapsed_ms = operation_started.elapsed().as_millis() as u64,
+                "Library operation worker finished"
+            );
             let c2 = c.clone();
             post(c.ui.clone(), move |ui| {
+                ui.set_library_operation_stage("".into());
                 c2.library_busy.store(false, Ordering::Release);
                 ui.set_library_busy(false);
                 if opening_cache {
@@ -2336,11 +3107,24 @@ impl Controller {
                     ui.set_audio_ready(false);
                 }
                 let succeeded = result.is_ok();
+                if matches!(
+                    operation,
+                    LibraryOperation::PreviewPaths(_) | LibraryOperation::ApplyPaths(..)
+                ) {
+                    ui.set_repair_busy(false);
+                    if matches!(operation, LibraryOperation::ApplyPaths(..)) && succeeded {
+                        ui.set_repair_whole(false);
+                        *c2.path_review.lock().unwrap() = None;
+                    }
+                    c2.publish_path_review(&ui);
+                }
                 if switches_workspace && !succeeded {
                     c2.thaw_search_workspace();
                 }
-                if matches!(operation, LibraryOperation::DataSource(_))
-                    && c2.source_changing.load(Ordering::Acquire)
+                if matches!(
+                    operation,
+                    LibraryOperation::DataSource(_) | LibraryOperation::LocalSource(_)
+                ) && c2.source_changing.load(Ordering::Acquire)
                 {
                     c2.finish_source_change(&ui, succeeded);
                 }
@@ -2372,9 +3156,19 @@ impl Controller {
                                         LibraryOperation::Switch { .. }
                                             | LibraryOperation::Restore(_)
                                             | LibraryOperation::DataSource(_)
+                                            | LibraryOperation::LocalSource(_)
                                     ) && !retain_search,
                                     retain_search,
                                 );
+                            }
+                            if matches!(
+                                operation,
+                                LibraryOperation::Switch { .. }
+                                    | LibraryOperation::DataSource(_)
+                                    | LibraryOperation::LocalSource(_)
+                                    | LibraryOperation::Restore(_)
+                            ) {
+                                c2.start_artwork_precache();
                             }
                             crate::diagnostics::record(if retain_search {
                                 crate::diagnostics::Event::SnapshotRefreshed
@@ -2385,7 +3179,9 @@ impl Controller {
                         ui.set_management_report(report.clone().into());
                         if matches!(
                             operation,
-                            LibraryOperation::Relink(..)
+                            LibraryOperation::ExportDatabase(_)
+                                | LibraryOperation::ApplyPaths(..)
+                                | LibraryOperation::Relink(..)
                                 | LibraryOperation::RemoveAudio(_)
                                 | LibraryOperation::RemoveFolder(_)
                                 | LibraryOperation::DataSource(_)
@@ -2395,7 +3191,9 @@ impl Controller {
                         ui.set_status(
                             if matches!(
                                 operation,
-                                LibraryOperation::Relink(..)
+                                LibraryOperation::ExportDatabase(_)
+                                    | LibraryOperation::ApplyPaths(..)
+                                    | LibraryOperation::Relink(..)
                                     | LibraryOperation::RemoveAudio(_)
                                     | LibraryOperation::RemoveFolder(_)
                                     | LibraryOperation::DataSource(_)
@@ -2412,6 +3210,10 @@ impl Controller {
                         );
                     }
                     Err(error) => {
+                        if matches!(operation, LibraryOperation::LocalSource(_)) {
+                            ui.set_sm_local_message(error.clone().into());
+                            ui.set_ds_message(error.clone().into());
+                        }
                         if matches!(operation, LibraryOperation::DataSource(_)) {
                             ui.set_ds_message(error.clone().into());
                         }
@@ -2425,6 +3227,12 @@ impl Controller {
                     if succeeded {
                         c2.refresh_source_manager_after_swap(&ui);
                         c2.reconcile_source_manager_after_swap(&ui);
+                        // A provider swap bumps the library generation, so a
+                        // `/capabilities` read started before the snapshot opened
+                        // is discarded. Fetch again once this snapshot is current.
+                        if c2.remote_read_only() && c2.remote.lock().unwrap().state.is_some() {
+                            c2.refresh_server_manage();
+                        }
                     }
                     c2.publish_metadata_recovery_notice(&ui);
                 }
@@ -2453,6 +3261,33 @@ impl Controller {
                 if let LibraryOperation::ServerRoot(root) = &operation {
                     c2.server_root_finished(&ui, root, succeeded);
                 }
+                if let LibraryOperation::LocalSource(request) = &operation {
+                    c2.publish_data_source(&ui);
+                    if succeeded {
+                        c2.finish_local_source(request, &ui);
+                    }
+                    c2.publish_metadata_recovery_notice(&ui);
+                }
+                if succeeded && matches!(operation, LibraryOperation::Switch { .. }) {
+                    let id = c2
+                        .config
+                        .lock()
+                        .unwrap()
+                        .selected_local_library()
+                        .map(|entry| entry.id.clone());
+                    if let Some(id) = id {
+                        c2.finish_local_source(
+                            &remote_mode::LocalSourceRequest::Switch { id },
+                            &ui,
+                        );
+                    }
+                }
+                tracing::info!(
+                    success = succeeded,
+                    elapsed_ms = operation_started.elapsed().as_millis() as u64,
+                    "Library operation UI handoff finished"
+                );
+                drop(progress);
                 if c2.close_after_operation.swap(false, Ordering::AcqRel) && succeeded {
                     c2.request_close(&ui);
                 }
@@ -2501,6 +3336,7 @@ impl Controller {
                 request.folder_id = None;
                 request.offset = 0;
                 ui.set_selected_folder(-1);
+                ui.set_selected_folder_id("".into());
                 ui.set_selected_folder_path("".into());
             }
         }
@@ -2516,8 +3352,9 @@ impl Controller {
             if changed_path {
                 self.mark_audio_reload(file.id);
             }
+            self.queue_artwork(&file);
             if !file.missing {
-                self.queue_waveform(&file);
+                self.refresh_waveform(&file);
             }
         } else {
             *self.selected.lock().unwrap() = None;
@@ -2528,6 +3365,12 @@ impl Controller {
             ui.set_selected_name("".into());
             ui.set_selected_path("".into());
             ui.set_selected_format("".into());
+            crate::detail_presentation::clear(ui);
+            ui.set_selected_album("".into());
+            ui.set_selected_album_id("".into());
+            ui.set_selected_artwork_directory("".into());
+            ui.set_album_cover(Image::default());
+            ui.set_album_cover_ready(false);
             ui.set_selected_attributes("".into());
             ui.set_selected_description("".into());
             ui.set_selected_source_tags("".into());
@@ -2536,15 +3379,36 @@ impl Controller {
             ui.set_edit_favorite(false);
             ui.set_waveform_ready(false);
             ui.set_waveform_image(Image::default());
+            ui.set_waveform_mask(Image::default());
             ui.set_waveform_info("".into());
         }
     }
 
     fn reset_library_view(&self, ui: &AppWindow, reset_request: bool, retain_navigation: bool) {
+        *self.path_review.lock().unwrap() = None;
+        self.publish_path_review(ui);
+        ui.set_repair_whole(false);
+        self.result_pages.lock().unwrap().clear();
+        self.window_coverage.lock().unwrap().take();
+        // A forced source reset must invalidate the old import's UI admission and
+        // cancel its original provider, while retaining its durable checkpoint.
+        self.cancel_vendor_for_transition();
+        self.search_v2_busy.store(false, Ordering::Release);
+        self.search_v2_ux.lock().unwrap().reset();
+        ui.set_lu_state(0);
+        ui.set_vi_state(0);
+        ui.set_migration_visible(false);
+        ui.set_migration_busy(false);
+        // The result ListView is shared. A source change must drop a server viewport;
+        // a same-library refresh keeps the page the user was browsing.
+        if !retain_navigation {
+            ui.invoke_reset_result_list_scroll();
+        }
+        ui.set_albums(ModelRc::new(VecModel::<AlbumRow>::default()));
         *self.latest_selection.lock().unwrap() = None;
         self.metadata.lock().unwrap().reset_library();
         *self.selected.lock().unwrap() = None;
-        self.records.lock().unwrap().clear();
+        self.replace_result_records(Vec::new());
         self.multi_selection.lock().unwrap().clear();
         *self.selection_anchor.lock().unwrap() = None;
         if retain_navigation {
@@ -2568,6 +3432,7 @@ impl Controller {
         ui.set_selected_row(-1);
         ui.set_selected_id("".into());
         ui.set_selected_folder(-1);
+        ui.set_selected_folder_id("".into());
         ui.set_selected_folder_path("".into());
         ui.set_has_selection(false);
         ui.set_selected_missing(false);
@@ -2575,16 +3440,25 @@ impl Controller {
         ui.set_selected_name("".into());
         ui.set_selected_path("".into());
         ui.set_selected_format("".into());
+        crate::detail_presentation::clear(ui);
+        ui.set_selected_album("".into());
+        ui.set_selected_album_id("".into());
+        ui.set_selected_artwork_directory("".into());
+        ui.set_album_cover(Image::default());
+        ui.set_album_cover_ready(false);
         ui.set_checked_count(0);
         ui.set_audio_ready(false);
         ui.set_waveform_ready(false);
         ui.set_waveform_image(Image::default());
+        ui.set_waveform_mask(Image::default());
         ui.set_waveform_info("".into());
         if ui.get_menu_has_page_rows() {
             ui.set_menu_has_page_rows(false);
         }
         ui.set_rows(ModelRc::new(VecModel::<AudioRow>::default()));
         ui.set_folders(ModelRc::new(VecModel::<FolderRow>::default()));
+        ui.set_local_scan_roots(ModelRc::new(VecModel::<LocalScanRootRow>::default()));
+        ui.set_local_scan_root_selected(-1);
         ui.set_crumbs(ModelRc::new(VecModel::<CrumbRow>::default()));
         ui.set_history_rows(ModelRc::new(VecModel::<slint::SharedString>::default()));
         ui.set_history_missing(ModelRc::new(VecModel::<bool>::default()));
@@ -2600,6 +3474,9 @@ impl Controller {
         ui.set_edit_notes("".into());
         ui.set_edit_favorite(false);
         if reset_request {
+            ui.set_album_filter("".into());
+            ui.set_album_filter_id("".into());
+            ui.set_album_filter_unavailable(false);
             *self.request.lock().unwrap() = SearchRequest::default();
             ui.set_query("".into());
             ui.set_favorites_only(false);
@@ -2618,6 +3495,7 @@ impl Controller {
 
     fn refresh_library_info(self: &Arc<Self>) {
         let provider = self.provider();
+        let local = !self.remote_read_only();
         let generation = self.library_generation.load(Ordering::Acquire);
         let info_generation = self.library_info_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let c = self.clone();
@@ -2627,7 +3505,35 @@ impl Controller {
             post(c.ui.clone(), move |ui| {
                 c2.publish_library_info(&ui, generation, info_generation, result);
             });
+            // A disconnected network root can take time to stat. Keep these checks
+            // off the event loop and independent of interactive tree navigation.
+            if !c.library_info_current(generation, info_generation) {
+                return;
+            }
+            let rows = if local {
+                match provider.folders(None) {
+                    Ok(folders) => Self::local_scan_root_rows(&folders),
+                    Err(error) => {
+                        tracing::warn!(%error, "Unable to refresh local scan roots");
+                        return;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let weak = c.ui.clone();
+            post(weak, move |ui| {
+                if c.library_info_current(generation, info_generation) {
+                    Self::publish_local_scan_roots(&ui, rows);
+                }
+            });
         });
+    }
+
+    fn library_info_current(&self, generation: u64, info_generation: u64) -> bool {
+        self.library_generation.load(Ordering::Acquire) == generation
+            && self.library_info_generation.load(Ordering::Acquire) == info_generation
+            && !self.shutdown.load(Ordering::Acquire)
     }
 
     fn publish_library_info(
@@ -2637,10 +3543,7 @@ impl Controller {
         info_generation: u64,
         result: audiolib_core::Result<audiolib_core::LibraryInfo>,
     ) {
-        if self.library_generation.load(Ordering::Acquire) != generation
-            || self.library_info_generation.load(Ordering::Acquire) != info_generation
-            || self.shutdown.load(Ordering::Acquire)
-        {
+        if !self.library_info_current(generation, info_generation) {
             return;
         }
         match result {
@@ -2725,91 +3628,164 @@ impl Controller {
         self.request_history_page(offset);
     }
 
+    /// Order the requested level with its FIFO admission. Never hold this lock
+    /// while waiting for the completion: GUI and IPC requests share this boundary.
+    fn enqueue_volume(
+        &self,
+        volume: f32,
+    ) -> audiolib_core::Result<audiolib_audio::CommandCompletion> {
+        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+            return Err(audiolib_core::Error::Validation(
+                "Volume must be 0..=1".into(),
+            ));
+        }
+        let mut playback = self.playback.lock().unwrap();
+        let completion = self
+            .audio
+            .enqueue_with_ack(AudioCommand::SetVolume(volume))?;
+        playback.volume = volume;
+        Ok(completion)
+    }
+
+    /// Enqueue GUI volume input without waiting for a driver or engine response.
+    fn request_volume(&self, volume: f32) {
+        match self.enqueue_volume(volume) {
+            Ok(_) => {
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_volume_label(volume_label(volume));
+                }
+            }
+            Err(error) => {
+                // A rejected admission must not claim a new accepted level.
+                let requested = self.playback.lock().unwrap().volume;
+                if let Some(ui) = self.ui.upgrade() {
+                    ui.set_volume(requested);
+                    publish_volume(&ui, requested);
+                }
+                self.status(error.to_string());
+            }
+        }
+    }
+
+    // Focus can remain on the slider after a gesture. Protect newer local input
+    // from queued engine snapshots, while still reflecting an acknowledged local
+    // or IPC volume request without requiring the user to move keyboard focus.
+    fn publish_confirmed_volume(&self, ui: &AppWindow, confirmed: f32) {
+        let requested = self.playback.lock().unwrap().volume;
+        if ui.get_volume_adjusting() && (confirmed - requested).abs() > 0.000_01 {
+            return;
+        }
+        if (ui.get_volume() - confirmed).abs() > 0.001 {
+            ui.set_volume(confirmed);
+        }
+        publish_volume(ui, confirmed);
+    }
+
     fn start_workers(self: &Arc<Self>) {
         self.start_workspace_worker();
+        self.start_artwork_worker();
         let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-selection".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.selection_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.selection_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    c.load_selection(job);
-                }
-            })
-            .expect("spawn selection worker");
-        let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-selection-audio".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.selection_audio_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.selection_audio_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    c.load_selection_audio(job);
-                }
-            })
-            .expect("spawn selection audio worker");
-        let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-preferences".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.single_click_play_pending.lock().unwrap();
-                    while !*pending && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.single_click_play_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    *pending = false;
-                    drop(pending);
-                    let result = {
-                        let mut config = c.config.lock().unwrap();
-                        // Checking under the save lock prevents a late worker from
-                        // overwriting shutdown's final preferences.
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-selection".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = c.selection_job.lock().unwrap();
+                        while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.selection_wake.wait(pending).unwrap();
+                        }
                         if c.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        config.audition_play_on_single_click =
-                            c.single_click_play.load(Ordering::Acquire);
-                        config.pregenerate_list_waveforms =
-                            c.pregenerate_list_waveforms.load(Ordering::Acquire);
-                        config.hold_list_waveform_batches_after_audition =
-                            c.hold_list_waveform_batches.load(Ordering::Acquire);
-                        config.ui_scale_percent = c.ui_scale_percent.load(Ordering::Acquire);
-                        config.theme = c.theme.lock().unwrap().clone();
-                        config.ui_font_size = c.ui_font_size.load(Ordering::Acquire);
-                        config.list_font_size = c.list_font_size.load(Ordering::Acquire);
-                        config.audio_table = c.audio_table.lock().unwrap().clone();
-                        config.max_search_tasks = c.max_search_tasks.load(Ordering::Acquire);
-                        config.window_layout = c.window_layout.lock().unwrap().clone();
-                        config.save()
-                    };
-                    if let Err(error) = result {
-                        c.status(error.to_string());
+                        let job = pending.take().unwrap();
+                        drop(pending);
+                        c.load_selection(job);
                     }
-                }
-            })
-            .expect("spawn preferences worker");
+                })
+                .expect("spawn selection worker"),
+        );
+        let c = self.clone();
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-selection-audio".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = c.selection_audio_job.lock().unwrap();
+                        while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.selection_audio_wake.wait(pending).unwrap();
+                        }
+                        if c.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let job = pending.take().unwrap();
+                        drop(pending);
+                        c.load_selection_audio(job);
+                    }
+                })
+                .expect("spawn selection audio worker"),
+        );
+        let c = self.clone();
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-preferences".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = c.single_click_play_pending.lock().unwrap();
+                        while !*pending && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.single_click_play_wake.wait(pending).unwrap();
+                        }
+                        if c.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        *pending = false;
+                        drop(pending);
+                        let spectral_peaks = c.spectral_peak_preferences();
+                        let result = {
+                            let mut config = c.config.lock().unwrap();
+                            // Checking under the save lock prevents a late worker from
+                            // overwriting shutdown's final preferences.
+                            if c.shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
+                            config.audition_play_on_single_click =
+                                c.single_click_play.load(Ordering::Acquire);
+                            config.stop_playback_on_focus_loss =
+                                c.stop_playback_on_focus_loss.load(Ordering::Acquire);
+                            config.show_album_artwork =
+                                c.show_album_artwork.load(Ordering::Acquire);
+                            config.pregenerate_album_artwork =
+                                c.pregenerate_album_artwork.load(Ordering::Acquire);
+                            config.pregenerate_list_waveforms =
+                                c.pregenerate_list_waveforms.load(Ordering::Acquire);
+                            config.hold_list_waveform_batches_after_audition =
+                                c.hold_list_waveform_batches.load(Ordering::Acquire);
+                            config.ui_scale_percent = c.ui_scale_percent.load(Ordering::Acquire);
+                            config.theme = c.theme.lock().unwrap().clone();
+                            config.language = c.language.lock().unwrap().clone();
+                            config.appearance = c.appearance.lock().unwrap().clone();
+                            config.ui_font_size = c.ui_font_size.load(Ordering::Acquire);
+                            config.list_font_size = c.list_font_size.load(Ordering::Acquire);
+                            config.audio_table = c.audio_table.lock().unwrap().clone();
+                            config.spectral_peaks = spectral_peaks;
+                            config.max_search_tasks = c.max_search_tasks.load(Ordering::Acquire);
+                            config.window_layout = c.window_layout.lock().unwrap().clone();
+                            config
+                                .reconcile_local_libraries()
+                                .and_then(|_| config.save())
+                        };
+                        if let Err(error) = result {
+                            c.status(error.to_string());
+                        }
+                    }
+                })
+                .expect("spawn preferences worker"),
+        );
 
         let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-metadata".into())
-            .spawn(move || {
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-metadata".into())
+                .spawn(move || {
                 loop {
                     let mut state = c.metadata.lock().unwrap();
                     while state.jobs.is_empty() && !c.shutdown.load(Ordering::Acquire) {
@@ -2840,6 +3816,13 @@ impl Controller {
                                     })?;
                                 provider.update_metadata(job.id, &patch)
                             }
+                            MetadataWrite::SetFavorite(favorite) => provider.update_metadata(
+                                job.id,
+                                &MetadataPatch {
+                                    favorite: Some(*favorite),
+                                    ..Default::default()
+                                },
+                            ),
                         }
                     };
                     let result = survive_panic(
@@ -2872,7 +3855,11 @@ impl Controller {
                                     }
                                     ui.set_metadata_dirty(dirty);
                                 }
-                                if !c2.closing.load(Ordering::Acquire) {
+                                // Close recovery owns the status until the user saves again.
+                                if !c2.closing.load(Ordering::Acquire)
+                                    && !c2.close_retains_status.load(Ordering::Acquire)
+                                    && !ui.get_closing()
+                                {
                                     let chinese = c2.chinese.load(Ordering::Acquire);
                                     ui.set_status(
                                         match (remote, chinese) {
@@ -2889,6 +3876,17 @@ impl Controller {
                                 }
                             }
                             Err(error) => {
+                                if let MetadataWrite::SetFavorite(favorite) = job.write {
+                                    c2.revert_unconfirmed_favorite(&ui, job.id, favorite);
+                                }
+                                // Mirror the Ok path: close owns the status while draining,
+                                // and after a rejected close until the user saves again.
+                                if c2.closing.load(Ordering::Acquire)
+                                    || c2.close_retains_status.load(Ordering::Acquire)
+                                    || ui.get_closing()
+                                {
+                                    return;
+                                }
                                 let message = c2.metadata_failure_message(job.id, &error);
                                 ui.set_status(message.into());
                             }
@@ -2898,497 +3896,794 @@ impl Controller {
                     c.metadata_wake.notify_all();
                 }
             })
-            .expect("spawn Metadata worker");
+            .expect("spawn Metadata worker"),
+        );
 
         let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-search".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.search_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.search_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(delay) = pending
-                        .as_ref()
-                        .unwrap()
-                        .not_before
-                        .checked_duration_since(Instant::now())
-                    {
-                        let (next, _) = c.search_wake.wait_timeout(pending, delay).unwrap();
-                        drop(next);
-                        continue;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    if c.search_generation.load(Ordering::Acquire) != job.generation {
-                        continue;
-                    }
-                    let provider = &job.provider;
-                    crate::gui_search_benchmark::worker_started(job.generation, false);
-                    let revision_before = provider.search_revision().ok().flatten();
-                    let chinese = c.chinese.load(Ordering::Acquire);
-                    let mut result = survive_panic(
-                        || provider.search_cancellable(&job.request, job.cancel.clone()),
-                        || {
-                            audiolib_core::Error::Database(internal_error(
-                                chinese, "搜索", "Search",
-                            ))
-                        },
-                    );
-                    let revision_after = provider.search_revision().ok().flatten();
-                    let workspace_revision =
-                        revision_before.filter(|revision| Some(*revision) == revision_after);
-                    crate::gui_search_benchmark::worker_completed(job.generation, false);
-                    // Server removals stay hidden until the resync swaps the snapshot.
-                    if let Ok(page) = result.as_mut() {
-                        c.hide_removed_in_page(page);
-                    }
-                    if c.search_generation.load(Ordering::Acquire) != job.generation {
-                        continue;
-                    }
-                    if result.is_err() {
-                        job.cancel.store(true, Ordering::Release);
-                    }
-                    let c2 = c.clone();
-                    post(c.ui.clone(), move |ui| {
-                        if c2.search_generation.load(Ordering::Acquire) != job.generation
-                            || c2.shutdown.load(Ordering::Acquire)
-                        {
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-search".into())
+                .spawn(move || {
+                    loop {
+                        let mut pending = c.search_job.lock().unwrap();
+                        while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.search_wake.wait(pending).unwrap();
+                        }
+                        if c.shutdown.load(Ordering::Acquire) {
                             return;
                         }
-                        ui.set_searching(false);
-                        match result {
-                            Ok(page) => {
-                                if job.request.offset > 0
-                                    && (job.request.offset as u64) >= page.total_count
-                                {
-                                    c2.request.lock().unwrap().offset =
-                                        (page.total_count.saturating_sub(1) / PAGE_SIZE as u64)
-                                            as usize
+                        if let Some(delay) = pending
+                            .as_ref()
+                            .unwrap()
+                            .not_before
+                            .checked_duration_since(Instant::now())
+                        {
+                            let (next, _) = c.search_wake.wait_timeout(pending, delay).unwrap();
+                            drop(next);
+                            continue;
+                        }
+                        let mut job = pending.take().unwrap();
+                        drop(pending);
+                        if c.search_generation.load(Ordering::Acquire) != job.generation {
+                            continue;
+                        }
+                        let provider = job.provider.clone();
+                        let cancel = job.cancel.clone();
+                        let deferred_folders = job.prepares_folder_ranking().then(|| job.clone());
+                        crate::gui_search_benchmark::worker_started(job.generation, false);
+                        let revision_before = provider.search_revision().ok().flatten();
+                        if job.window.as_ref().is_some_and(|plan| {
+                            !plan
+                                .coverage
+                                .matches_revision(revision_before, revision_before)
+                        }) {
+                            crate::gui_search_benchmark::worker_completed(job.generation, false);
+                            c.queue_window_refresh(job.generation);
+                            continue;
+                        }
+                        let chinese = c.chinese.load(Ordering::Acquire);
+                        let revision_guard = SearchRevisionGuard::new(revision_before);
+                        let result = survive_panic(
+                            || {
+                                c.probe_migrating_path(&job)?;
+                                let search = |request: &SearchRequest| {
+                                    revision_guard.search(
+                                        || provider.search_revision().ok().flatten(),
+                                        || provider.search_cancellable(request, cancel.clone()),
+                                    )
+                                };
+                                let backward_before = job
+                                    .window
+                                    .as_ref()
+                                    .filter(|plan| plan.direction < 0)
+                                    .map(|plan| plan.coverage.before_raw)
+                                    .or(job.backward_before);
+                                if let Some(before) = backward_before {
+                                    result_window::load_backward(
+                                        &mut job.request,
+                                        before,
+                                        &cancel,
+                                        search,
+                                        |page| c.hide_removed_in_page(page),
+                                    )
+                                } else {
+                                    result_page_navigation::search_visible_page(
+                                        &mut job.request,
+                                        &cancel,
+                                        search,
+                                        |page| c.hide_removed_in_page(page),
+                                    )
+                                }
+                            },
+                            || {
+                                audiolib_core::Error::Database(internal_error(
+                                    chinese, "搜索", "Search",
+                                ))
+                            },
+                        );
+                        let revision_after = provider.search_revision().ok().flatten();
+                        if job.window.as_ref().is_some_and(|plan| {
+                            !plan
+                                .coverage
+                                .matches_revision(revision_before, revision_after)
+                        }) || revision_guard.requires_refresh(revision_after)
+                        {
+                            crate::gui_search_benchmark::worker_completed(job.generation, false);
+                            c.queue_window_refresh(job.generation);
+                            continue;
+                        }
+                        let result = revision_guard.finish(revision_after, result);
+                        if result.is_ok()
+                            && let Some(search) = deferred_folders
+                        {
+                            c.queue_search_folders(search);
+                        }
+                        if result.is_ok()
+                            && c.search_generation.load(Ordering::Acquire) == job.generation
+                            && !job.cancel.load(Ordering::Acquire)
+                        {
+                            c.prepare_session_history_scope(&provider);
+                        }
+                        let workspace_revision =
+                            revision_before.filter(|revision| Some(*revision) == revision_after);
+                        crate::gui_search_benchmark::worker_completed(job.generation, false);
+                        if c.search_generation.load(Ordering::Acquire) != job.generation {
+                            continue;
+                        }
+                        if result.is_err()
+                            && !c
+                                .search_publication
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|state| {
+                                    state.generation == job.generation && state.result_window
+                                })
+                        {
+                            job.cancel.store(true, Ordering::Release);
+                        }
+                        let c2 = c.clone();
+                        post(c.ui.clone(), move |ui| {
+                            if c2.search_generation.load(Ordering::Acquire) != job.generation
+                                || c2.shutdown.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            match result {
+                                Ok(mut reply) => {
+                                    let retained_coverage =
+                                        c2.window_coverage.lock().unwrap().clone();
+                                    let same_display_revision = workspace_revision.is_some()
+                                        && retained_coverage.as_ref().is_some_and(|coverage| {
+                                            coverage.revision == workspace_revision
+                                        });
+                                    if job.window.is_none()
+                                        && job.backward_before.is_some()
+                                        && reply.page.results.is_empty()
+                                        && let Some(mut coverage) = retained_coverage
+                                    {
+                                        let mut request = c2.request.lock().unwrap();
+                                        let mut navigation = c2.result_pages.lock().unwrap();
+                                        navigation.failed(&mut request);
+                                        if !same_display_revision {
+                                            drop(navigation);
+                                            drop(request);
+                                            c2.refresh_result_window(&ui);
+                                            return;
+                                        }
+                                        coverage.first_offset = Some(request.offset);
+                                        ui.set_can_next(
+                                            navigation.install_window(&request, &coverage),
+                                        );
+                                        ui.set_can_previous(false);
+                                        drop(navigation);
+                                        drop(request);
+                                        *c2.window_coverage.lock().unwrap() = Some(coverage);
+                                        c2.search_page_published(&ui, job.generation, true);
+                                        ui.set_searching(false);
+                                        c2.search_task_page_ready(&ui, workspace_revision);
+                                        c2.commit_search_history(&ui);
+                                        return;
+                                    }
+                                    let result_window =
+                                        c2.search_publication.lock().unwrap().as_ref().is_some_and(
+                                            |state| {
+                                                state.generation == job.generation
+                                                    && state.result_window
+                                            },
+                                        );
+                                    if let Some(plan) = &job.window {
+                                        let Some(joined) = result_window::join(
+                                            &c2.records.lock().unwrap(),
+                                            &plan.coverage,
+                                            reply,
+                                            plan.direction,
+                                        ) else {
+                                            c2.search_page_published(&ui, job.generation, true);
+                                            ui.set_searching(false);
+                                            return;
+                                        };
+                                        reply = joined;
+                                        job.request.offset = reply.coverage.before_raw;
+                                        job.request.limit = reply
+                                            .page
+                                            .results
+                                            .len()
+                                            .div_ceil(PAGE_SIZE)
+                                            .clamp(1, 3)
                                             * PAGE_SIZE;
+                                        job.request.cursor = None;
+                                    }
+                                    let page = reply.page;
+                                    let mut coverage = reply.coverage;
+                                    coverage.revision = workspace_revision;
+                                    // An exact cursor count can describe only the remaining
+                                    // suffix. Opaque continuations cannot establish a global
+                                    // total for offset clamping or result labels.
+                                    let global_count_exact =
+                                        page.total_count_exact && job.request.cursor.is_none();
+                                    let page_size = c2.result_page_size();
+                                    if global_count_exact
+                                        && job.request.offset > 0
+                                        && (job.request.offset as u64) >= page.total_count
+                                    {
+                                        c2.request.lock().unwrap().offset =
+                                            (page.total_count.saturating_sub(1) / page_size as u64)
+                                                as usize
+                                                * page_size;
+                                        let retained_status = c2
+                                            .search_publication
+                                            .lock()
+                                            .unwrap()
+                                            .as_ref()
+                                            .and_then(|state| state.retained_status.clone());
+                                        c2.resume_search(&ui, retained_status);
+                                        return;
+                                    }
+                                    let append_only = result_window
+                                        && job.request.offset == c2.request.lock().unwrap().offset
+                                        && {
+                                            let current = c2.records.lock().unwrap();
+                                            page.results.len() >= current.len()
+                                                && current
+                                                    .iter()
+                                                    .zip(&page.results)
+                                                    .all(|(old, new)| old.id == new.id)
+                                        };
+                                    let refresh_anchor = c2
+                                        .search_publication
+                                        .lock()
+                                        .unwrap()
+                                        .as_mut()
+                                        .and_then(|state| state.viewport_anchor.take());
+                                    let preserved_y = if result_window {
+                                        let y = result_window::result_window_scroll_y(
+                                            &c2.records.lock().unwrap(),
+                                            &page.results,
+                                            ui.get_task_result_scroll_y(),
+                                            ui.get_task_result_row_height(),
+                                            ui.get_task_result_visible_height(),
+                                        );
+                                        if y.is_none() {
+                                            // Direction can reverse during prefetch. Keep the
+                                            // old window if the new one would trim visible sounds.
+                                            c2.search_page_published(&ui, job.generation, true);
+                                            ui.set_searching(false);
+                                            return;
+                                        }
+                                        y
+                                    } else {
+                                        refresh_anchor.and_then(|(id, fraction)| {
+                                            page.results.iter().position(|file| file.id == id).map(
+                                                |index| {
+                                                    -((index as f32) + fraction)
+                                                        * ui.get_task_result_row_height().max(1.0)
+                                                },
+                                            )
+                                        })
+                                    };
+                                    if result_window || preserved_y.is_some() {
+                                        ui.set_preserve_result_scroll(true);
+                                        if !append_only {
+                                            ui.set_task_restoring(true);
+                                        }
+                                        *c2.request.lock().unwrap() = job.request.clone();
+                                    }
+                                    // Only a forward join uses the displayed records themselves as its prefix.
+                                    let append = append_only
+                                        && job
+                                            .window
+                                            .as_ref()
+                                            .is_some_and(|plan| plan.direction > 0);
+                                    c2.publish_result_records(&ui, page.results, append);
+                                    if let Some(y) = preserved_y.filter(|_| !append_only) {
+                                        ui.invoke_restore_result_window_viewport(y);
+                                    }
+                                    if !result_window {
+                                        *c2.request.lock().unwrap() = job.request.clone();
+                                    }
+                                    {
+                                        let mut navigation = c2.result_pages.lock().unwrap();
+                                        if same_display_revision {
+                                            coverage.first_offset =
+                                                coverage.first_offset.or(navigation.known_first());
+                                        }
+                                        ui.set_can_next(
+                                            navigation.install_window(&job.request, &coverage),
+                                        );
+                                        ui.set_can_previous(navigation.can_previous(&job.request));
+                                    }
+                                    *c2.window_coverage.lock().unwrap() = Some(coverage);
+                                    if let Some(state) =
+                                        c2.search_publication.lock().unwrap().as_mut()
+                                    {
+                                        state.provisional_page_ms =
+                                            (!global_count_exact).then_some(page.execution_time_ms);
+                                    }
+                                    c2.publish_page_summary(
+                                        &ui,
+                                        job.request.offset,
+                                        page.returned_count,
+                                        page.total_count,
+                                        global_count_exact,
+                                        page.execution_time_ms,
+                                    );
                                     let retained_status = c2
                                         .search_publication
                                         .lock()
                                         .unwrap()
                                         .as_ref()
                                         .and_then(|state| state.retained_status.clone());
-                                    c2.resume_search(&ui, retained_status);
-                                    return;
-                                }
-                                let checked = c2.multi_selection.lock().unwrap().clone();
-                                let rows = page
-                                    .results
-                                    .iter()
-                                    .map(|file| {
-                                        let mut row = audio_row(file);
-                                        row.checked = checked.contains(&file.id);
-                                        row
-                                    })
-                                    .collect::<Vec<_>>();
-                                *c2.records.lock().unwrap() = page.results;
-                                let rows = c2.decorate_list_waveforms(rows);
-                                let selected_id = ui.get_selected_id();
-                                let selected_row =
-                                    rows.iter().position(|row| row.id == selected_id);
-                                publish_audio_rows(&ui, rows);
-                                ui.set_selected_row(selected_row.map_or(-1, |index| index as i32));
-                                ui.set_can_previous(job.request.offset > 0);
-                                ui.set_can_next(
-                                    ((job.request.offset + page.returned_count) as u64)
-                                        < page.total_count,
-                                );
-                                ui.set_page_label(
-                                    format!(
-                                        "{}/{}",
-                                        job.request.offset / PAGE_SIZE + 1,
-                                        page.total_count.div_ceil(PAGE_SIZE as u64).max(1)
-                                    )
-                                    .into(),
-                                );
-                                let shown = if page.total_count == 0 {
-                                    "0".into()
-                                } else {
-                                    format!(
-                                        "{}–{}",
-                                        job.request.offset + 1,
-                                        job.request.offset + page.returned_count
-                                    )
-                                };
-                                let chinese = c2.chinese.load(Ordering::Acquire);
-                                ui.set_result_summary(
-                                    if chinese {
-                                        format!(
-                                            "{shown} / {} 条 · {:.1} ms",
-                                            page.total_count, page.execution_time_ms
-                                        )
-                                    } else {
-                                        format!(
-                                            "{shown} of {} sounds · {:.1} ms",
-                                            page.total_count, page.execution_time_ms
-                                        )
-                                    }
-                                    .into(),
-                                );
-                                let retained_status = c2
-                                    .search_publication
-                                    .lock()
-                                    .unwrap()
-                                    .as_ref()
-                                    .and_then(|state| state.retained_status.clone());
-                                ui.set_status(
-                                    retained_status
-                                        .unwrap_or_else(|| {
-                                            if chinese {
-                                                "正在更新目录…"
-                                            } else {
-                                                "Updating folders…"
-                                            }
-                                            .into()
-                                        })
-                                        .into(),
-                                );
-                                if crate::gui_search_benchmark::enabled() {
-                                    let ids = c2
-                                        .records
-                                        .lock()
-                                        .unwrap()
-                                        .iter()
-                                        .map(|file| file.id)
-                                        .collect();
-                                    crate::gui_search_benchmark::page_published(
-                                        &ui,
-                                        job.generation,
-                                        page.total_count,
-                                        page.returned_count,
-                                        ids,
-                                        page.execution_time_ms,
-                                        page.cache_hit,
+                                    ui.set_status(
+                                        retained_status.map_or_else(
+                                            || c2.localized("就绪", "Ready"),
+                                            Into::into,
+                                        ),
                                     );
+                                    if crate::gui_search_benchmark::enabled() {
+                                        let ids = c2
+                                            .records
+                                            .lock()
+                                            .unwrap()
+                                            .iter()
+                                            .map(|file| file.id)
+                                            .collect();
+                                        crate::gui_search_benchmark::page_published(
+                                            &ui,
+                                            job.generation,
+                                            page.total_count,
+                                            page.returned_count,
+                                            ids,
+                                            page.execution_time_ms,
+                                            page.cache_hit,
+                                        );
+                                    }
+                                    c2.search_page_published(&ui, job.generation, true);
+                                    // Keep range requests gated until the complete row model
+                                    // and its navigation bounds have been published together.
+                                    ui.set_searching(false);
+                                    c2.complete_page_summary(&ui, job.generation);
+                                    c2.search_task_page_ready(&ui, workspace_revision);
+                                    c2.commit_search_history(&ui);
                                 }
-                                c2.search_page_published(&ui, job.generation, true);
-                                c2.search_task_page_ready(&ui, workspace_revision);
+                                Err(error) => {
+                                    c2.task_workspace.lock().unwrap().pending_history = None;
+                                    let mut request = c2.request.lock().unwrap();
+                                    let mut navigation = c2.result_pages.lock().unwrap();
+                                    let retained_navigation = navigation.pending_for(&request)
+                                        && c2.window_coverage.lock().unwrap().is_some()
+                                        && c2.available();
+                                    navigation.failed(&mut request);
+                                    drop(navigation);
+                                    drop(request);
+                                    ui.set_searching(false);
+                                    if c2.retry_migrating_search(&ui, &error, job.generation) {
+                                        return;
+                                    }
+                                    if retained_navigation {
+                                        c2.restore_navigation_readiness(&ui);
+                                    }
+                                    ui.set_status(error.to_string().into());
+                                    let retained_window =
+                                        c2.search_publication.lock().unwrap().as_ref().is_some_and(
+                                            |state| {
+                                                state.generation == job.generation
+                                                    && state.result_window
+                                            },
+                                        );
+                                    if !retained_navigation {
+                                        c2.search_page_published(
+                                            &ui,
+                                            job.generation,
+                                            retained_window,
+                                        );
+                                    }
+                                }
                             }
-                            Err(error) => {
-                                ui.set_status(error.to_string().into());
-                                c2.search_page_published(&ui, job.generation, false);
-                            }
-                        }
-                    });
-                }
-            })
-            .expect("spawn search worker");
-
-        let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-search-folders".into())
-            .spawn(move || {
-                let mut facets: Option<FolderFacets> = None;
-                loop {
-                    let mut pending = c.facet_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.facet_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    if let Some(delay) = pending
-                        .as_ref()
-                        .unwrap()
-                        .not_before
-                        .checked_duration_since(Instant::now())
-                    {
-                        let (next, _) = c.facet_wake.wait_timeout(pending, delay).unwrap();
-                        drop(next);
-                        continue;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    if c.search_generation.load(Ordering::Acquire) != job.generation
-                        || job.cancel.load(Ordering::Acquire)
-                    {
-                        continue;
-                    }
-                    let provider = &job.provider;
-                    crate::gui_search_benchmark::worker_started(job.generation, true);
-                    let database_revision = provider.search_revision().ok().flatten();
-                    let cached = facets.as_ref().filter(|cached| {
-                        cached.matches(
-                            &job.request,
-                            job.facet_revision,
-                            database_revision,
-                            provider,
-                        )
-                    });
-                    let cache_hit = cached.is_some();
-                    let chinese = c.chinese.load(Ordering::Acquire);
-                    let count_folders = || {
-                        survive_panic(
-                            || {
-                                provider
-                                    .search_folders_cancellable(&job.request, job.cancel.clone())
-                                    .map(Arc::new)
-                            },
-                            || {
-                                audiolib_core::Error::Database(internal_error(
-                                    chinese,
-                                    "统计目录",
-                                    "Counting folders",
-                                ))
-                            },
-                        )
-                    };
-                    let mut folders = if let Some(cached) = cached {
-                        Ok(cached.folders.clone())
-                    } else {
-                        count_folders()
-                    };
-                    if c.search_generation.load(Ordering::Acquire) != job.generation
-                        || job.cancel.load(Ordering::Acquire)
-                    {
-                        continue;
-                    }
-                    let after_revision = provider.search_revision().ok().flatten();
-                    let stable = database_revision.is_some() && database_revision == after_revision;
-                    if cache_hit && !stable {
-                        folders = count_folders();
-                    }
-                    facets = None;
-                    if stable && let Ok(folders) = &folders {
-                        facets = Some(FolderFacets {
-                            provider: Arc::downgrade(provider),
-                            revision: job.facet_revision,
-                            database_revision,
-                            query: job.request.query.clone(),
-                            filters: job.request.filters.clone(),
-                            folders: folders.clone(),
                         });
                     }
-                    crate::gui_search_benchmark::worker_completed(job.generation, true);
-                    let c2 = c.clone();
-                    post(c.ui.clone(), move |ui| {
-                        if c2.search_generation.load(Ordering::Acquire) != job.generation {
-                            return;
-                        }
-                        c2.search_task_folders_ready(database_revision.filter(|_| stable));
-                        c2.search_folders_computed(
-                            &ui,
-                            job.generation,
-                            folders.map_err(|error| error.to_string()),
-                        );
-                    });
-                }
-            })
-            .expect("spawn directory search worker");
+                })
+                .expect("spawn search worker"),
+        );
 
         let c = self.clone();
-        std::thread::Builder::new()
-            .name("audiolib-waveform".into())
-            .spawn(move || {
-                loop {
-                    let mut pending = c.waveform_job.lock().unwrap();
-                    while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
-                        pending = c.waveform_wake.wait(pending).unwrap();
-                    }
-                    if c.shutdown.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let job = pending.take().unwrap();
-                    drop(pending);
-                    if job.cancel.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    let request = WaveformRequest {
-                        samples_per_pixel: job
-                            .frames
-                            .div_ceil(job.width as u64)
-                            .max(1)
-                            .min(u32::MAX as u64) as u32,
-                        start_frame: job.start_frame,
-                        end_frame: Some(job.end_frame),
-                        include_colors: true,
-                    };
-                    let chinese = c.chinese.load(Ordering::Acquire);
-                    let result = survive_panic(
-                        || match job.remote_id {
-                            // Server mode: the server's waveform of the original, drawn as soon
-                            // as it arrives, whatever the audition stream is doing.
-                            Some(id) => c.remote_waveform(
-                                id,
-                                job.sample_rate,
-                                request,
-                                &job.cancel,
-                                |data, progress| {
-                                    c.publish_waveform(&job, data, progress);
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-search-folders".into())
+                .spawn(move || {
+                    let mut facets: Option<FolderFacets> = None;
+                    loop {
+                        let mut pending = c.facet_job.lock().unwrap();
+                        while pending.is_none() && !c.shutdown.load(Ordering::Acquire) {
+                            pending = c.facet_wake.wait(pending).unwrap();
+                        }
+                        if c.shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
+                        if let Some(delay) = pending
+                            .as_ref()
+                            .unwrap()
+                            .search
+                            .not_before
+                            .checked_duration_since(Instant::now())
+                        {
+                            let (next, _) = c.facet_wake.wait_timeout(pending, delay).unwrap();
+                            drop(next);
+                            continue;
+                        }
+                        let FacetJob {
+                            search: mut job,
+                            mode,
+                        } = pending.take().unwrap();
+                        drop(pending);
+                        if c.search_generation.load(Ordering::Acquire) != job.generation
+                            || job.cancel.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        let provider = &job.provider;
+                        prepare_sidebar_choices(&mut job.request);
+                        if mode == FacetMode::CachedPage {
+                            c.publish_albums(&job);
+                            continue;
+                        }
+                        if mode == FacetMode::UnavailableIndex
+                            && job.request.scope == SearchScope::All
+                            && matches!(provider.path_search_ready(), Ok(false))
+                        {
+                            job.request.scope = SearchScope::Main;
+                        }
+                        crate::gui_search_benchmark::worker_started(job.generation, true);
+                        let database_revision = provider.search_revision().ok().flatten();
+                        let cached = facets.as_ref().filter(|cached| {
+                            cached.matches(
+                                &job.request,
+                                job.facet_revision,
+                                database_revision,
+                                provider,
+                            )
+                        });
+                        let cache_hit = cached.is_some();
+                        let chinese = c.chinese.load(Ordering::Acquire);
+                        let count_folders = || {
+                            survive_panic(
+                                || {
+                                    provider
+                                        .search_folders_cancellable(
+                                            &job.request,
+                                            job.cancel.clone(),
+                                        )
+                                        .map(Arc::new)
                                 },
-                            ),
-                            None => {
-                                let cache = c.config.lock().unwrap().paths.cache.join("waveforms");
-                                audiolib_audio::cached_waveform_with_cancel(
-                                    &job.path,
-                                    &cache,
-                                    request,
-                                    &job.cancel,
-                                )
-                                .map_err(|error| error.to_string())
+                                || {
+                                    audiolib_core::Error::Database(internal_error(
+                                        chinese,
+                                        "统计目录",
+                                        "Counting folders",
+                                    ))
+                                },
+                            )
+                        };
+                        let mut folders = if let Some(cached) = cached {
+                            Ok(cached.folders.clone())
+                        } else {
+                            count_folders()
+                        };
+                        if c.search_generation.load(Ordering::Acquire) != job.generation
+                            || job.cancel.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        let after_revision = provider.search_revision().ok().flatten();
+                        let stable =
+                            database_revision.is_some() && database_revision == after_revision;
+                        if cache_hit && !stable {
+                            folders = count_folders();
+                        }
+                        facets = None;
+                        if stable && let Ok(folders) = &folders {
+                            facets = Some(FolderFacets {
+                                provider: Arc::downgrade(provider),
+                                revision: job.facet_revision,
+                                database_revision,
+                                query: job.request.query.clone(),
+                                scope: job.request.scope,
+                                filters: job.request.filters.clone(),
+                                sort: (job.request.order_by, job.request.descending),
+                                folders: folders.clone(),
+                            });
+                        }
+                        crate::gui_search_benchmark::worker_completed(job.generation, true);
+                        let c2 = c.clone();
+                        let generation = job.generation;
+                        let cancel = job.cancel.clone();
+                        post(c.ui.clone(), move |ui| {
+                            if c2.search_generation.load(Ordering::Acquire) != generation
+                                || cancel.load(Ordering::Acquire)
+                                || !c2.available()
+                            {
+                                return;
                             }
-                        },
-                        || internal_error(chinese, "绘制 Waveform", "Drawing the Waveform"),
-                    );
-                    if job.cancel.load(Ordering::Acquire)
-                        || c.waveform_generation.load(Ordering::Acquire) != job.generation
-                    {
-                        continue;
+                            if mode == FacetMode::UnavailableIndex {
+                                // Recovery choices never publish result rows, admit a result cache,
+                                // or replace the status explaining why this task is blocked.
+                                if let Ok(folders) = folders {
+                                    c2.tree.lock().unwrap().matches = folders;
+                                    c2.reload_tree();
+                                }
+                            } else {
+                                c2.search_task_folders_ready(database_revision.filter(|_| stable));
+                                c2.search_folders_computed(
+                                    &ui,
+                                    generation,
+                                    folders.map_err(|error| error.to_string()),
+                                );
+                            }
+                        });
+                        // Reuse this coalesced worker: typing never spawns unbounded facet queries.
+                        c.publish_albums(&job);
                     }
-                    match result {
-                        Ok(data) => c.publish_waveform(&job, &data, 1.0),
-                        Err(error) => c.status(error),
-                    }
-                }
-            })
-            .expect("spawn waveform worker");
+                })
+                .expect("spawn directory search worker"),
+        );
+
+        let c = self.clone();
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-waveform".into())
+                .spawn(move || c.run_waveform_worker())
+                .expect("spawn waveform worker"),
+        );
 
         let c = self.clone();
         let events = c.audio.subscribe_playback_starts();
-        std::thread::Builder::new()
-            .name("audiolib-status".into())
-            .spawn(move || {
-                let mut playback_history = PlaybackHistoryTracker::default();
-                let mut external_wave_generation = None;
-                let mut last_audition = None;
-                let mut last_playback_error = None;
-                let mut playback_progress = PlaybackProgress::default();
-                // Network audition waiting for data: since when, and whether the hint shows.
-                let mut buffering_since: Option<Instant> = None;
-                let mut buffering_shown = false;
-                while !c.shutdown.load(Ordering::Acquire) {
-                    if c.library_busy.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(65));
-                        continue;
-                    }
-                    let library_generation = c.library_generation.load(Ordering::Acquire);
-                    let source_generation = c.source_generation.load(Ordering::Acquire);
-                    let mut status = c.audio.status();
-                    c.list_waveforms.observe_playback(matches!(
-                        status.state,
-                        PlaybackState::Loading | PlaybackState::Playing
-                    ));
-                    let history_events: Vec<_> = events.try_iter().collect();
-                    if playback_history
-                        .library_generation
-                        .is_some_and(|generation| generation != library_generation)
-                    {
-                        // Management can pause this worker while playback events accumulate.
-                        // Baseline the current source after discarding those old-library events.
-                        status = c.audio.status();
-                    }
-                    if status.sample_rate > 0
-                        && status.state != PlaybackState::Loading
-                        && external_wave_generation != Some(status.generation)
-                    {
-                        external_wave_generation = Some(status.generation);
-                        let selected = c.selected.lock().unwrap().clone();
-                        // Server-mode audition plays a cached copy whose waveform the
-                        // selection loader already queued.
-                        let cached_copy = c.remote_read_only()
-                            && status.file_path.as_ref().is_some_and(|path| {
-                                remote_mode::is_remote_cache_path(
-                                    &c.config.lock().unwrap().data_root(),
-                                    path,
-                                )
-                            });
-                        if !cached_copy
-                            && !selected.as_ref().is_some_and(|file| {
-                                status
-                                    .file_path
-                                    .as_ref()
-                                    .is_some_and(|path| same_path(Path::new(&file.file_path), path))
-                            })
+        self.register_worker(
+            std::thread::Builder::new()
+                .name("audiolib-status".into())
+                .spawn(move || {
+                    let mut playback_history = PlaybackHistoryTracker::default();
+                    let mut external_wave_generation = None;
+                    let playback_ui = Arc::new(Mutex::new(PlaybackUiState::default()));
+                    let mut was_foreground = None;
+                    // Network audition waiting for data: since when, and whether the hint shows.
+                    let mut buffering_since: Option<Instant> = None;
+                    let mut buffering_shown = false;
+                    let mut buffering_source = None;
+                    let mut last_wave_progress = Instant::now() - Duration::from_secs(1);
+                    while !c.shutdown.load(Ordering::Acquire) {
+                        c.prune_pending_selection_plays();
+                        if c.library_busy.load(Ordering::Acquire) {
+                            std::thread::sleep(Duration::from_millis(65));
+                            continue;
+                        }
+                        let library_generation = c.library_generation.load(Ordering::Acquire);
+                        let source_generation = c.source_generation.load(Ordering::Acquire);
+                        let mut status = c.audio.status();
+                        if let Some(foreground) =
+                            audiolib_windows::foreground_application_is_current()
+                        {
+                            match c.stop_on_focus_loss(was_foreground, foreground) {
+                                Ok(true) => status = c.audio.status(),
+                                Ok(false) => {}
+                                Err(error) => {
+                                    c.status(error.to_string());
+                                    status = c.audio.status();
+                                }
+                            }
+                            was_foreground = Some(foreground);
+                        }
+                        c.list_waveforms.observe_playback(matches!(
+                            status.state,
+                            PlaybackState::Loading | PlaybackState::Playing
+                        ));
+                        let wave_progress =
+                            if last_wave_progress.elapsed() >= Duration::from_millis(500) {
+                                last_wave_progress = Instant::now();
+                                Some(c.list_waveforms.progress())
+                            } else {
+                                None
+                            };
+                        let history_events: Vec<_> = events.try_iter().collect();
+                        if playback_history
+                            .library_generation
+                            .is_some_and(|generation| generation != library_generation)
+                        {
+                            // Management can pause this worker while playback events accumulate.
+                            // Baseline the current source after discarding those old-library events.
+                            status = c.audio.status();
+                        }
+                        if status.sample_rate > 0
+                            && status.state != PlaybackState::Loading
+                            && external_wave_generation != Some(status.generation)
+                        {
+                            external_wave_generation = Some(status.generation);
+                            let selected = c.selected.lock().unwrap().clone();
+                            // Server-mode audition plays a cached copy whose waveform the
+                            // selection loader already queued.
+                            let cached_copy = c.remote_read_only()
+                                && status.file_path.as_ref().is_some_and(|path| {
+                                    remote_mode::is_remote_cache_path(
+                                        &c.config.lock().unwrap().data_root(),
+                                        path,
+                                    )
+                                });
+                            // Explicit IPC Load invalidates pending Waveform work even
+                            // when it loads the selected record. Its cancelled render
+                            // then needs a replacement from this engine generation.
+                            let waveform_cancelled =
+                                c.waveform_cancel.lock().unwrap().load(Ordering::Acquire);
+                            if !cached_copy
+                                && (waveform_cancelled
+                                    || !selected.as_ref().is_some_and(|file| {
+                                        status.file_path.as_ref().is_some_and(|path| {
+                                            same_path(Path::new(&file.file_path), path)
+                                        })
+                                    }))
+                                && let Some(file) = c.waveform_file(&status)
+                            {
+                                c.queue_waveform(&file);
+                            }
+                        }
+                        playback_history.observe(library_generation, &status, history_events);
+                        if let Err(error) = playback_history.flush(|path| {
+                            if !c.available()
+                                || c.library_generation.load(Ordering::Acquire)
+                                    != library_generation
+                            {
+                                return Ok(false);
+                            }
+                            c.record_history_best_effort(
+                                path,
+                                library_generation,
+                                source_generation,
+                            );
+                            Ok(true)
+                        }) {
+                            crate::diagnostics::record(
+                                crate::diagnostics::Event::PlaybackHistoryFailed,
+                            );
+                            c.status(error.to_string());
+                        }
+                        // The engine pauses itself while a network stream runs dry; the hint
+                        // shows only if that lasts (the short prebuffer at each start is silent).
+                        let source = (source_generation, library_generation, status.generation);
+                        if buffering_source != Some(source) {
+                            buffering_source = Some(source);
+                            buffering_since = None;
+                            buffering_shown = false;
+                        }
+                        if status.buffering && status.state == PlaybackState::Playing {
+                            let since = *buffering_since.get_or_insert_with(Instant::now);
+                            if !buffering_shown && since.elapsed() >= BUFFERING_HINT_AFTER {
+                                buffering_shown = true;
+                            }
+                        } else {
+                            buffering_since = None;
+                            buffering_shown = false;
+                        }
+                        // A zoomed Waveform pages along with playback unless the user panned away.
+                        if status.state == PlaybackState::Playing
+                            && !c.wave_follow_paused.load(Ordering::Acquire)
+                            && !c.wave_selection_gesture.load(Ordering::Acquire)
+                            && c.wave_view.lock().unwrap().1.zoom > 1.0
                             && let Some(file) = c.waveform_file(&status)
                         {
-                            c.queue_waveform(&file);
-                        }
-                    }
-                    playback_history.observe(library_generation, &status, history_events);
-                    if let Err(error) = playback_history.flush(|path| {
-                        if !c.available()
-                            || c.library_generation.load(Ordering::Acquire) != library_generation
-                        {
-                            return Ok(false);
-                        }
-                        c.record_history_best_effort(path, library_generation, source_generation);
-                        Ok(true)
-                    }) {
-                        crate::diagnostics::record(
-                            crate::diagnostics::Event::PlaybackHistoryFailed,
-                        );
-                        c.status(error.to_string());
-                    }
-                    // The engine pauses itself while a network stream runs dry; the hint
-                    // shows only if that lasts (the short prebuffer at each start is silent).
-                    if status.buffering && status.state == PlaybackState::Playing {
-                        let since = *buffering_since.get_or_insert_with(Instant::now);
-                        if !buffering_shown && since.elapsed() >= BUFFERING_HINT_AFTER {
-                            buffering_shown = true;
-                            c.buffering_hint(true);
-                        }
-                    } else {
-                        buffering_since = None;
-                        if buffering_shown {
-                            buffering_shown = false;
-                            c.buffering_hint(false);
-                        }
-                    }
-                    let audition_changed = last_audition != Some(status.audition);
-                    let error_changed = last_playback_error != status.error;
-                    last_playback_error = status.error.clone();
-                    let progress_continues = playback_progress.observe(&status);
-                    last_audition = Some(status.audition);
-                    c.playback.lock().unwrap().audition = status.audition;
-                    // Server mode plays a cache copy: show the record's own file name.
-                    let playback_name = status
-                        .file_path
-                        .as_deref()
-                        .map(|path| c.playback_display_name(path));
-                    let c2 = c.clone();
-                    post(c.ui.clone(), move |ui| {
-                        if c2.library_generation.load(Ordering::Acquire) != library_generation
-                            || c2.library_busy.load(Ordering::Acquire)
-                        {
-                            return;
-                        }
-                        publish_playback_progress(&ui, &status, progress_continues);
-                        let ready = !matches!(
-                            status.state,
-                            PlaybackState::Empty | PlaybackState::Loading | PlaybackState::Error
-                        ) && status.file_path.is_some()
-                            && status.generation
-                                != c2.removed_audio_generation.load(Ordering::Acquire);
-                        ui.set_audio_ready(ready);
-                        if let Some(name) = &playback_name {
-                            ui.set_playback_name(name.as_str().into());
-                        }
-                        if !ui.get_volume_adjusting() {
-                            if (ui.get_volume() - status.volume).abs() > 0.001 {
-                                ui.set_volume(status.volume);
+                            let moved = {
+                                let mut state = c.wave_view.lock().unwrap();
+                                state.0 == file.file_path
+                                    && state.1.follow(status.position, file.duration)
+                            };
+                            if moved {
+                                c.refresh_waveform(&file);
                             }
-                            publish_volume(&ui, status.volume);
                         }
-                        if audition_changed {
-                            publish_audition(&ui, status.audition);
-                        }
-                        ui.set_output_summary(output_summary(&status).into());
-                        if error_changed && let Some(error) = status.error {
-                            ui.set_status(error.into());
-                        }
-                    });
-                    std::thread::sleep(Duration::from_millis(65));
-                }
-            })
-            .expect("spawn playback status worker");
+                        let playback_error =
+                            (source_generation, status.generation, status.error.clone());
+                        c.playback.lock().unwrap().audition = status.audition;
+                        // Server mode plays a cache copy: show the record's own file name.
+                        let playback_name = status
+                            .file_path
+                            .as_deref()
+                            .map(|path| c.playback_display_name(path));
+                        // An in-memory/server cache registration maps back to the
+                        // original resource, independently of the inspector selection.
+                        let playback_path = status
+                            .file_path
+                            .as_deref()
+                            .map(|path| c.playback_source_path(path));
+                        let buffering = buffering_shown;
+                        let c2 = c.clone();
+                        let playback_ui = playback_ui.clone();
+                        post(c.ui.clone(), move |ui| {
+                            if c2.library_generation.load(Ordering::Acquire) != library_generation
+                                || c2.source_generation.load(Ordering::Acquire) != source_generation
+                                || c2.library_busy.load(Ordering::Acquire)
+                            {
+                                return;
+                            }
+                            // A queued failure can outlive its cancelled stream or the
+                            // recovery command. Never publish an older engine source or
+                            // error after a successful Load/Play has already replaced it.
+                            let current = c2.audio.status();
+                            if current.generation != status.generation
+                                || current.transport_revision != status.transport_revision
+                                || current.file_path != status.file_path
+                                || current.error != status.error
+                                || current.audition != status.audition
+                            {
+                                return;
+                            }
+                            if let Some(progress) = wave_progress
+                                && c2.list_waveforms.generation() == progress.generation
+                                && ui.get_library_visible()
+                                && !ui.get_remote_mode()
+                            {
+                                let text = progress.text(c2.chinese.load(Ordering::Acquire));
+                                if ui.get_local_waveform_progress().as_str() != text {
+                                    ui.set_local_waveform_progress(text.into());
+                                }
+                            }
+                            let mut publication = playback_ui.lock().unwrap();
+                            let progress_continues = publication.progress.observe(&status);
+                            publish_playback_progress(&ui, &status, progress_continues);
+                            publish_player_state(&ui, &status, buffering);
+                            let protected_status = ui.get_closing()
+                                || c2.closing.load(Ordering::Acquire)
+                                || c2.close_retains_status.load(Ordering::Acquire);
+                            publish_audio_buffering_status(
+                                &ui,
+                                &current,
+                                buffering,
+                                protected_status,
+                            );
+                            let ready = !matches!(
+                                status.state,
+                                PlaybackState::Empty
+                                    | PlaybackState::Loading
+                                    | PlaybackState::Error
+                            ) && status.file_path.is_some()
+                                && status.generation
+                                    != c2.removed_audio_generation.load(Ordering::Acquire);
+                            ui.set_audio_ready(ready);
+                            if let Some(name) = &playback_name {
+                                ui.set_playback_name(name.as_str().into());
+                            }
+                            let playback_path = playback_path.as_deref().unwrap_or_default();
+                            if ui.get_playback_path().as_str() != playback_path {
+                                ui.set_playback_path(playback_path.into());
+                            }
+                            c2.publish_confirmed_volume(&ui, status.volume);
+                            if publication.audition != Some(status.audition) {
+                                publish_audition(&ui, status.audition);
+                                publication.audition = Some(status.audition);
+                            }
+                            ui.set_output_summary(output_summary(&status).into());
+                            if !protected_status
+                                && publication.error.as_ref() != Some(&playback_error)
+                            {
+                                if let Some(error) = &status.error {
+                                    ui.set_status(error.as_str().into());
+                                } else if let Some(previous) = publication
+                                    .error
+                                    .as_ref()
+                                    .and_then(|(_, _, error)| error.as_deref())
+                                    && ui.get_status().as_str() == previous
+                                {
+                                    // Recovery owns only its previous error text. Search,
+                                    // Metadata and other later feedback retain their turn.
+                                    ui.set_status("".into());
+                                }
+                                // Only an accepted UI snapshot consumes this transition.
+                                // A superseded recovery must leave the old error owned
+                                // until another current snapshot can clear it.
+                                publication.error = Some(playback_error);
+                            }
+                        });
+                        std::thread::sleep(Duration::from_millis(65));
+                    }
+                })
+                .expect("spawn playback status worker"),
+        );
     }
 
     /// Annotation saves do not affect the unfiltered result order or folder counts.
@@ -3405,24 +4700,7 @@ impl Controller {
             self.request_search(ui, true, false);
             return;
         }
-        let checked = self.multi_selection.lock().unwrap().clone();
-        let rows = {
-            let mut records = self.records.lock().unwrap();
-            if let Some(file) = records.iter_mut().find(|file| file.id == saved.id) {
-                *file = saved.clone();
-            } else {
-                return;
-            }
-            records
-                .iter()
-                .map(|file| {
-                    let mut row = audio_row(file);
-                    row.checked = checked.contains(&file.id);
-                    row
-                })
-                .collect()
-        };
-        publish_audio_rows(ui, self.decorate_list_waveforms(rows));
+        self.publish_saved_row(ui, saved);
     }
 
     fn request_search(self: &Arc<Self>, ui: &AppWindow, immediate: bool, reset: bool) {
@@ -3430,6 +4708,91 @@ impl Controller {
         // is superseded by navigation before the worker has recomputed the facets.
         self.facet_revision.fetch_add(1, Ordering::AcqRel);
         self.request_navigation_search(ui, immediate, reset);
+    }
+
+    /// Revision changes invalidate raw ordinals. Refresh the displayed request
+    /// through the ordinary query/facet path rather than joining a stale window.
+    fn queue_window_refresh(self: &Arc<Self>, generation: u64) {
+        let source_generation = self.source_generation.load(Ordering::Acquire);
+        let library_generation = self.library_generation.load(Ordering::Acquire);
+        let c = self.clone();
+        post(self.ui.clone(), move |ui| {
+            if c.search_generation.load(Ordering::Acquire) == generation
+                && c.source_generation.load(Ordering::Acquire) == source_generation
+                && c.library_generation.load(Ordering::Acquire) == library_generation
+                && c.available()
+            {
+                c.refresh_result_window(&ui);
+            }
+        });
+    }
+
+    fn refresh_result_window(self: &Arc<Self>, ui: &AppWindow) {
+        if !self.available() {
+            return;
+        }
+        let height = ui.get_task_result_row_height().max(1.0);
+        let scroll = (-ui.get_task_result_scroll_y()).max(0.0);
+        let anchor = self
+            .records
+            .lock()
+            .unwrap()
+            .get((scroll / height).floor() as usize)
+            .map(|file| (file.id, (scroll % height) / height));
+        // An internal revision refresh retains close-recovery feedback just as
+        // the original resumed query does, including its immediate status text.
+        let retained_status = self
+            .search_publication
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|state| state.retained_status.clone());
+        self.resume_search(ui, retained_status);
+        if let Some(state) = self.search_publication.lock().unwrap().as_mut() {
+            state.viewport_anchor = anchor;
+        }
+    }
+
+    /// A failed manual page leaves the displayed model intact. Give that model
+    /// fresh read admission so failed/cancelled facet work cannot settle it later.
+    fn restore_navigation_readiness(self: &Arc<Self>, ui: &AppWindow) {
+        let revision = self
+            .window_coverage
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|coverage| coverage.revision);
+        ui.set_folder_counts_pending(false);
+        self.admit_displayed_window_reads();
+        self.search_task_folders_ready(revision);
+        self.search_task_page_ready(ui, revision);
+        self.search_task_directory_ready(ui);
+    }
+
+    /// Admit reads for an already validated displayed model. Callers retain its
+    /// provider/revision gates and restore viewport state separately; this helper
+    /// neither captures nor saves a workspace draft.
+    fn admit_displayed_window_reads(&self) {
+        let generation = self.search_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.tree_generation.fetch_add(1, Ordering::AcqRel);
+        self.search_cancel
+            .lock()
+            .unwrap()
+            .store(true, Ordering::Release);
+        *self.search_cancel.lock().unwrap() = Arc::new(AtomicBool::new(false));
+        *self.search_job.lock().unwrap() = None;
+        *self.facet_job.lock().unwrap() = None;
+        *self.search_publication.lock().unwrap() = Some(SearchPublication {
+            generation,
+            page: SearchPagePhase::Published,
+            pending_folders: None,
+            expected_folders: None,
+            model_published: true,
+            provisional_page_ms: None,
+            retained_status: None,
+            result_window: false,
+            viewport_anchor: None,
+        });
     }
 
     fn resume_search(self: &Arc<Self>, ui: &AppWindow, retained_status: Option<String>) {
@@ -3443,7 +4806,7 @@ impl Controller {
     }
 
     fn search_page_published(self: &Arc<Self>, ui: &AppWindow, generation: u64, succeeded: bool) {
-        let folders = {
+        let (folders, finish_tree) = {
             let mut publication = self.search_publication.lock().unwrap();
             let Some(state) = publication
                 .as_mut()
@@ -3457,14 +4820,27 @@ impl Controller {
                 SearchPagePhase::Failed
             };
             if !succeeded {
+                ui.set_folder_counts_pending(false);
                 state.pending_folders = None;
                 state.expected_folders = None;
                 return;
             }
-            state.pending_folders.take()
+            if !state.result_window {
+                ui.set_folder_counts_pending(!state.model_published);
+            }
+            let folders = state.pending_folders.take();
+            let finish_tree = state.result_window
+                && !state.model_published
+                && state.expected_folders.is_some()
+                && folders.is_none();
+            (folders, finish_tree)
         };
         if let Some(folders) = folders {
             self.apply_search_folders(ui, generation, folders);
+        } else if finish_tree {
+            // A tree handoff may have arrived while this same query's window
+            // was pending. Complete readiness without recomputing its facets.
+            self.reload_tree();
         }
     }
 
@@ -3517,10 +4893,37 @@ impl Controller {
                     };
                     state.expected_folders = Some(folders.clone());
                 }
-                self.tree.lock().unwrap().matches = folders;
-                self.reload_tree();
+                let model = ui.get_folders();
+                let reuse = {
+                    let mut tree = self.tree.lock().unwrap();
+                    tree.matches = folders.clone();
+                    model
+                        .as_any()
+                        .downcast_ref::<FolderTreeModel>()
+                        .is_some_and(|model| {
+                            model.matches.borrow().ptr_eq(&Arc::downgrade(&folders))
+                                && Arc::ptr_eq(&model.visible, &tree.visible)
+                                && model.expanded == tree.expanded
+                        })
+                };
+                if reuse && !self.has_hidden_folders() {
+                    // Complete after the page's viewport and task revision have settled,
+                    // just as a newly built model would. A pending expand owns the next tree.
+                    let tree_generation = self.tree_generation.load(Ordering::Acquire);
+                    let c = self.clone();
+                    post(self.ui.clone(), move |ui| {
+                        if c.tree_generation.load(Ordering::Acquire) == tree_generation {
+                            c.finish_folder_publication(&ui, generation);
+                        }
+                    });
+                } else {
+                    self.reload_tree();
+                }
             }
-            Err(error) => ui.set_status(error.into()),
+            Err(error) => {
+                ui.set_folder_counts_pending(false);
+                ui.set_status(error.into());
+            }
         }
     }
 
@@ -3538,11 +4941,260 @@ impl Controller {
         ui.set_status(message.into());
     }
 
+    /// Publish library choices for the current sidebar request.
+    fn publish_albums(self: &Arc<Self>, job: &SearchJob) {
+        let current = || {
+            self.search_generation.load(Ordering::Acquire) == job.generation
+                && !job.cancel.load(Ordering::Acquire)
+                && self.available()
+                && self.album_facets_available()
+        };
+        if !current() {
+            return;
+        }
+        let confirmed = self.clone();
+        let provider = job.provider.clone();
+        let ui = self.ui.clone();
+        let Ok(albums) = provider.album_facets_cancellable(&job.request, job.cancel.clone()) else {
+            return;
+        };
+        // Sidebar thumbnails read only cached pixels; source extraction stays on the
+        // independent artwork worker. slint::Image is not Send, so pixels cross to
+        // the event loop and images are built there.
+        let mut rows = Vec::with_capacity(albums.len());
+        let mut visible_index = 0;
+        for facet in albums {
+            if !current() {
+                return;
+            }
+            let thumbnail = if facet.album.kind == AlbumKind::Metadata {
+                let thumbnail = self.album_thumbnail(&provider, &facet.album, visible_index);
+                visible_index += 1;
+                thumbnail
+            } else {
+                None
+            };
+            rows.push((facet.album, facet.matching_count, thumbnail));
+        }
+        let generation = job.generation;
+        let cancel = job.cancel.clone();
+        post(ui, move |ui| {
+            if confirmed.search_generation.load(Ordering::Acquire) != generation
+                || cancel.load(Ordering::Acquire)
+                || !confirmed.available()
+                || !confirmed.album_facets_available()
+            {
+                return;
+            }
+            confirmed.remember_task_album_bindings(
+                provider.album_namespace(),
+                rows.iter().map(|(album, _, _)| album.clone()),
+            );
+            let rows: Vec<AlbumRow> = rows
+                .into_iter()
+                .filter(|(album, _, _)| album.kind == AlbumKind::Metadata)
+                .map(|(album, count, thumbnail)| AlbumRow {
+                    id: album.id.to_string().into(),
+                    name: album.name.into(),
+                    count: count.to_string().into(),
+                    cover: match thumbnail {
+                        Some((pixels, width, height)) => slint::Image::from_rgba8(
+                            slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                &pixels, width, height,
+                            ),
+                        ),
+                        None => slint::Image::default(),
+                    },
+                })
+                .collect();
+            ui.set_albums(ModelRc::new(VecModel::from(rows)));
+            if !ui.get_album_filter_unavailable()
+                && let Some(active) = ui
+                    .get_albums()
+                    .iter()
+                    .find(|row| row.id == ui.get_album_filter_id())
+            {
+                ui.set_album_filter(active.name);
+            }
+        });
+    }
+
+    /// Continuous browsing retains its proven 200-row chunks/600-row window.
+    /// The configurable size is used only for an explicit page.
+    fn result_page_size(&self) -> usize {
+        let preferences = self.audio_table.lock().unwrap();
+        if preferences.pagination_enabled {
+            preferences
+                .page_size
+                .clamp(1, audiolib_core::config::MAX_SEARCH_PAGE_SIZE) as usize
+        } else {
+            PAGE_SIZE
+        }
+    }
+
+    fn result_window_limit(&self) -> usize {
+        let preferences = self.audio_table.lock().unwrap();
+        if preferences.pagination_enabled {
+            preferences
+                .page_size
+                .clamp(1, audiolib_core::config::MAX_SEARCH_PAGE_SIZE) as usize
+        } else {
+            PAGE_SIZE * 3
+        }
+    }
+
+    fn request_page(self: &Arc<Self>, ui: &AppWindow, delta: i32) {
+        if !self.available()
+            || ui.get_searching()
+            || ui.get_background_blocked()
+            || ui.get_task_restoring()
+            || delta == 0
+            || (delta < 0 && !ui.get_can_previous())
+            || (delta > 0 && !ui.get_can_next())
+        {
+            return;
+        }
+        let page_size = self.result_page_size();
+        let mut request = self.request.lock().unwrap();
+        self.result_pages
+            .lock()
+            .unwrap()
+            .step(&mut request, delta, page_size);
+        drop(request);
+        self.request_navigation_search(ui, true, false);
+    }
+
+    /// Keep at most three pages resident, loading before the viewport reaches an edge.
+    fn extend_result_window(self: &Arc<Self>, ui: &AppWindow, direction: i32) -> bool {
+        if !self.available()
+            || self.audio_table.lock().unwrap().pagination_enabled
+            || ui.get_searching()
+            || ui.get_background_blocked()
+            || ui.get_task_restoring()
+            || direction == 0
+            || (direction < 0 && !ui.get_can_previous())
+            || (direction > 0 && !ui.get_can_next())
+        {
+            return false;
+        }
+        let mut request = self.request.lock().unwrap().clone();
+        let Some(coverage) = self.window_coverage.lock().unwrap().clone() else {
+            return false;
+        };
+        if self.records.lock().unwrap().is_empty() {
+            return false;
+        }
+        request.cursor = None;
+        if direction < 0 {
+            request.offset = coverage.before_raw.saturating_sub(PAGE_SIZE);
+        } else {
+            request.offset = coverage.after_raw;
+            if coverage.cursor_limit == PAGE_SIZE {
+                request.cursor.clone_from(&coverage.next_cursor);
+            }
+        }
+        request.limit = PAGE_SIZE;
+        let generation = self.search_generation.load(Ordering::Acquire);
+        {
+            let mut publication = self.search_publication.lock().unwrap();
+            let Some(state) = publication.as_mut().filter(|state| {
+                state.generation == generation && state.page == SearchPagePhase::Published
+            }) else {
+                return false;
+            };
+            state.page = SearchPagePhase::Pending;
+            state.result_window = true;
+        }
+        // The query and its complete directory counts have not changed. Reuse
+        // their generation/cancellation scope and only fetch the adjoining rows.
+        // A new query, sort, task or library still invalidates the entire scope.
+        let job = SearchJob {
+            backward_before: None,
+            window: Some(result_window::WindowPlan {
+                coverage,
+                direction,
+            }),
+            path_probe: self.path_probe_provider(&request),
+            request,
+            generation,
+            not_before: Instant::now(),
+            cancel: self.search_cancel.lock().unwrap().clone(),
+            facet_revision: self.facet_revision.load(Ordering::Acquire),
+            provider: self.provider(),
+        };
+        *self.search_job.lock().unwrap() = Some(job);
+        ui.set_searching(true);
+        self.search_wake.notify_one();
+        true
+    }
+
+    /// DESIGN §2.5: keep the chosen search scope in preferences.
+    fn persist_search_scope(&self, ui: &AppWindow) {
+        let scope = search_scope_from_index(ui.get_search_scope_index());
+        let mut config = self.config.lock().unwrap();
+        config.search_scope = scope.as_str().to_string();
+        if let Err(error) = config.save() {
+            tracing::warn!(%error, "Save search scope preference");
+        }
+    }
+
+    /// All uses paths only on a ready index. Path-only may also probe a migrating server.
+    fn publish_path_availability(&self, ui: &AppWindow) -> (bool, bool) {
+        let ready = self.provider().path_search_ready().ok().unwrap_or(false);
+        let probe = self.remote_read_only() && self.server_path_search_offered();
+        ui.set_path_index_ready(ready);
+        ui.set_path_search_available(ready || probe);
+        (ready, probe)
+    }
+
+    fn refresh_path_search_availability(self: &Arc<Self>, ui: &AppWindow) {
+        let (ready, probe) = self.publish_path_availability(ui);
+        if !ready && !probe && ui.get_search_scope_index() == 2 {
+            ui.set_search_scope_index(0);
+            let chinese = self.chinese.load(Ordering::Acquire);
+            ui.set_status(
+                if chinese {
+                    "当前音效库不支持路径搜索，已改回「全部」（当前仅主字段）。"
+                } else {
+                    "Path search is unavailable for this library; scope reset to All (main fields only)."
+                }
+                .into(),
+            );
+        }
+    }
+
+    /// Map the UI scope into the request, degrading when the directory index is absent.
+    fn apply_search_scope(self: &Arc<Self>, ui: &AppWindow, request: &mut SearchRequest) {
+        let (ready, probe) = self.publish_path_availability(ui);
+        if !ready {
+            self.maybe_offer_local_upgrade(ui);
+        }
+        let chosen = search_scope_from_index(ui.get_search_scope_index());
+        request.scope = match chosen {
+            SearchScope::Path if !ready && !probe => {
+                let chinese = self.chinese.load(Ordering::Acquire);
+                ui.set_status(
+                    if chinese {
+                        "路径索引尚未就绪，已切换为主字段搜索。"
+                    } else {
+                        "The path index is unavailable. Searching main fields instead."
+                    }
+                    .into(),
+                );
+                ui.set_search_scope_index(1);
+                SearchScope::Main
+            }
+            SearchScope::All if !ready => SearchScope::Main,
+            other => other,
+        };
+    }
+
     fn request_navigation_search(self: &Arc<Self>, ui: &AppWindow, immediate: bool, reset: bool) {
-        if !self.available() {
+        if !self.available() || self.search_v2_ux.lock().unwrap().declined {
             return;
         }
         self.persist_search_task(ui);
+        self.task_workspace.lock().unwrap().pending_history = None;
         // Even invalid input supersedes queued/in-flight work and its UI publications.
         self.search_cancel
             .lock()
@@ -3554,11 +5206,15 @@ impl Controller {
         let generation = self.search_generation.fetch_add(1, Ordering::AcqRel) + 1;
         self.tree_generation.fetch_add(1, Ordering::AcqRel);
         ui.set_searching(false);
-        if self.task_folder_unavailable(ui) {
-            return;
-        }
+        ui.set_folder_counts_pending(false);
+        self.cancel_deferred_task_search();
         let mut request = self.request.lock().unwrap().clone();
+        self.result_pages
+            .lock()
+            .unwrap()
+            .prepare_query(&mut request, reset);
         request.query = ui.get_query().to_string();
+        self.apply_search_scope(ui, &mut request);
         if request.needs_more_search_text() {
             ui.set_status(
                 if self.chinese.load(Ordering::Acquire) {
@@ -3570,8 +5226,13 @@ impl Controller {
             );
             return;
         }
-        request.limit = PAGE_SIZE;
+        if self.task_blocks_search(ui, &request, immediate, reset) {
+            return;
+        }
+        let page_size = self.result_page_size();
+        request.limit = request.limit.clamp(page_size, self.result_window_limit());
         if reset {
+            request.limit = page_size;
             request.offset = 0;
         }
         let samples = [0, 44_100, 48_000, 88_200, 96_000, 192_000];
@@ -3637,6 +5298,20 @@ impl Controller {
             tagged_only: ui.get_tagged_only(),
             color: (!ui.get_color_filter().trim().is_empty())
                 .then(|| ui.get_color_filter().trim().to_owned()),
+            album: (ui.get_album_filter_id().is_empty() && !ui.get_album_filter().is_empty()).then(
+                || {
+                    request
+                        .filters
+                        .album
+                        .take()
+                        .unwrap_or_else(|| ui.get_album_filter().to_string())
+                },
+            ),
+            album_id: ui
+                .get_album_filter_id()
+                .parse::<i64>()
+                .ok()
+                .filter(|id| *id > 0),
             ..SearchFilters::default()
         };
         crate::tag_chips::apply_to(ui, &mut request.filters);
@@ -3646,16 +5321,24 @@ impl Controller {
             self.reject_search(ui, error.to_string());
             return;
         }
+        if !self.result_pages.lock().unwrap().pending_for(&request) {
+            self.window_coverage.lock().unwrap().take();
+        }
         crate::gui_search_benchmark::request(ui, generation, &request);
+        ui.set_preserve_result_scroll(false);
         self.begin_task_search(reset);
         *self.request.lock().unwrap() = request.clone();
         self.persist_search_task(ui);
+        self.task_workspace.lock().unwrap().pending_history = Some(!immediate);
         let cancel = Arc::new(AtomicBool::new(false));
         std::mem::replace(&mut *self.search_cancel.lock().unwrap(), cancel.clone())
             .store(true, Ordering::Release);
         let job = SearchJob {
+            backward_before: self.result_pages.lock().unwrap().backward_before(),
+            window: None,
             cancel,
             facet_revision: self.facet_revision.load(Ordering::Acquire),
+            path_probe: self.path_probe_provider(&request),
             request,
             generation,
             not_before: Instant::now()
@@ -3676,10 +5359,15 @@ impl Controller {
             pending_folders: None,
             expected_folders: None,
             model_published: false,
+            provisional_page_ms: None,
             retained_status: None,
+            result_window: false,
+            viewport_anchor: None,
         });
-        *self.search_job.lock().unwrap() = Some(job.clone());
-        *self.facet_job.lock().unwrap() = Some(job);
+        if !job.prepares_folder_ranking() {
+            self.queue_search_folders(job.clone());
+        }
+        *self.search_job.lock().unwrap() = Some(job);
         ui.set_searching(true);
         ui.set_status(
             if self.chinese.load(Ordering::Acquire) {
@@ -3690,7 +5378,19 @@ impl Controller {
             .into(),
         );
         self.search_wake.notify_one();
-        self.facet_wake.notify_one();
+    }
+
+    fn queue_search_folders(&self, search: SearchJob) {
+        let mut pending = self.facet_job.lock().unwrap();
+        if self.search_generation.load(Ordering::Acquire) == search.generation
+            && !search.cancel.load(Ordering::Acquire)
+        {
+            *pending = Some(FacetJob {
+                search,
+                mode: FacetMode::SearchPage,
+            });
+            self.facet_wake.notify_one();
+        }
     }
 
     fn choose_folder(self: &Arc<Self>, index: i32) {
@@ -3702,23 +5402,114 @@ impl Controller {
             .get(index as usize)
             .map(|(folder, _, _)| folder.id);
         if let Some(id) = id {
-            self.select_folder_id(id);
+            self.navigate_index(SidebarIndex::Folder(id));
         }
     }
 
-    fn select_folder_id(self: &Arc<Self>, id: i64) {
-        self.clear_task_folder_error();
-        if let Some(ui) = self.ui.upgrade() {
-            // Disable current-folder menu actions until this selection's tree
-            // publication supplies its path; search may finish before the tree.
-            ui.set_selected_folder_path("".into());
+    fn navigate_index(self: &Arc<Self>, index: SidebarIndex) {
+        if !self.available() {
+            return;
         }
-        self.tree.lock().unwrap().selected = Some(id);
-        self.request.lock().unwrap().folder_id = Some(id);
-        self.reload_tree();
-        if let Some(ui) = self.ui.upgrade() {
-            self.request_navigation_search(&ui, true, true);
+        let Some(ui) = self.ui.upgrade() else { return };
+        // A second click on the already selected folder must not restart the
+        // search between the two clicks of an expand/collapse gesture.
+        if let SidebarIndex::Folder(id) = &index {
+            let selected = self.tree.lock().unwrap().selected == Some(*id);
+            let same_scope = {
+                let request = self.request.lock().unwrap();
+                request.folder_id == Some(*id)
+                    && request.filters.album_id.is_none()
+                    && request.filters.album.is_none()
+            };
+            if selected && same_scope {
+                return;
+            }
         }
+        let (folder_id, album_id) = match index {
+            SidebarIndex::All => (None, None),
+            SidebarIndex::Folder(id) => (Some(id), None),
+            SidebarIndex::Album(id) => (None, Some(id)),
+        };
+        // Commit the scope before validation: an unfinished editor draft can defer
+        // the search, but must never cache the previous page under the new scope.
+        self.begin_task_search(true);
+        self.clear_task_index_errors();
+        {
+            let mut request = self.request.lock().unwrap();
+            request.folder_id = folder_id;
+            request.filters.album = None;
+            request.filters.album_id = album_id;
+            request.offset = 0;
+        }
+        let (row, crumbs) = {
+            let mut tree = self.tree.lock().unwrap();
+            tree.selected = folder_id;
+            let (row, crumbs) = folder_selection(folder_id, &tree.known, &tree.visible);
+            tree.crumbs.clone_from(&crumbs);
+            (row, crumbs)
+        };
+        publish_folder_selection(&ui, row, &crumbs);
+        let identity = album_id.map(|id| id.to_string()).unwrap_or_default();
+        let label = album_id
+            .and_then(|_| ui.get_albums().iter().find(|row| row.id == identity))
+            .map(|row| row.name)
+            .unwrap_or_default();
+        ui.set_album_filter_id(identity.into());
+        ui.set_album_filter(label);
+        ui.set_album_filter_unavailable(false);
+        self.request_navigation_search(&ui, true, true);
+        if folder_id.is_some() && !ui.get_searching() {
+            // A rejected draft can also supersede an in-flight expansion.
+            self.reload_tree();
+        }
+    }
+
+    fn local_scan_root_rows(folders: &[Folder]) -> Vec<LocalScanRootRow> {
+        folders
+            .iter()
+            .map(|folder| LocalScanRootRow {
+                id: folder.id.to_string().into(),
+                name: folder.name.clone().into(),
+                path: folder.path.clone().into(),
+                file_count: folder.file_count.to_string().into(),
+                // Missing or non-directory paths stay listed so the user can remove the DB records.
+                invalid: !Path::new(&folder.path).is_dir(),
+            })
+            .collect()
+    }
+
+    fn displayed_folder_id(&self, id: &str, path: &str) -> Option<i64> {
+        let id = id.parse::<i64>().ok()?;
+        self.tree
+            .lock()
+            .unwrap()
+            .known
+            .get(&id)
+            .filter(|folder| folder.path == path)
+            .map(|folder| folder.id)
+    }
+
+    fn publish_local_scan_roots(ui: &AppWindow, rows: Vec<LocalScanRootRow>) {
+        let model = ui.get_local_scan_roots();
+        if model.row_count() == rows.len() && model.iter().eq(rows.iter().cloned()) {
+            return;
+        }
+        let previous_id = {
+            let selected = ui.get_local_scan_root_selected();
+            if selected >= 0 {
+                model
+                    .row_data(selected as usize)
+                    .map(|row| row.id.to_string())
+            } else {
+                None
+            }
+        };
+        let next_selected = previous_id
+            .as_deref()
+            .and_then(|id| rows.iter().position(|row| row.id.as_str() == id))
+            .map_or(-1, |index| index as i32);
+        ui.set_local_scan_roots(ModelRc::new(VecModel::from(rows)));
+        ui.set_local_scan_root_selected(next_selected);
     }
 
     fn reload_tree(self: &Arc<Self>) {
@@ -3756,10 +5547,15 @@ impl Controller {
             }
             // Clone owned folder strings on the worker, never under the UI's tree lock.
             let mut known = known.as_ref().clone();
-            let mut matches = matches.as_ref().clone();
-            c.hide_removed_folders(&mut matches);
+            let mut displayed_folders = matches.as_ref().clone();
+            c.hide_removed_folders(&mut displayed_folders);
+            let model_matches = if displayed_folders.len() == matches.len() {
+                Arc::downgrade(&matches)
+            } else {
+                Weak::new()
+            };
             let mut children = HashMap::<Option<i64>, Vec<Folder>>::new();
-            for folder in matches {
+            for folder in displayed_folders {
                 known.insert(folder.id, folder.clone());
                 children.entry(folder.parent_id).or_default().push(folder);
             }
@@ -3804,51 +5600,35 @@ impl Controller {
             if c.tree_generation.load(Ordering::Acquire) != generation {
                 return;
             }
-            let mut crumbs = Vec::new();
-            let mut next = selected;
-            let mut seen = HashSet::new();
-            while let Some(id) = next {
-                if !seen.insert(id) {
-                    break;
-                }
-                let Some(folder) = known.get(&id) else {
-                    break;
-                };
-                crumbs.push(folder.clone());
-                next = folder.parent_id;
-            }
-            crumbs.reverse();
-            let selected_row = visible
-                .iter()
-                .position(|(folder, _, _)| Some(folder.id) == selected)
-                .map_or(-1, |index| index as i32);
+            let (selected_row, crumbs) = folder_selection(selected, &known, &visible);
             let visible = Arc::new(visible);
             let c2 = c.clone();
             post(c.ui.clone(), move |ui| {
                 if c2.tree_generation.load(Ordering::Acquire) != generation {
                     return;
                 }
-                ui.set_selected_folder(selected_row);
-                // The selected descendant can remain active when its parent is
-                // collapsed. Publish its owned path separately from row indices.
-                ui.set_selected_folder_path(
-                    selected
-                        .and_then(|id| known.get(&id))
-                        .map_or_else(String::new, |folder| folder.path.clone())
-                        .into(),
-                );
-                ui.set_folders(ModelRc::new(FolderTreeModel {
-                    visible: visible.clone(),
-                    expanded,
-                }));
-                ui.set_crumbs(ModelRc::new(VecModel::from(
-                    crumbs
-                        .iter()
-                        .map(|folder| CrumbRow {
-                            name: folder.name.clone().into(),
-                        })
-                        .collect::<Vec<_>>(),
-                )));
+                publish_folder_selection(&ui, selected_row, &crumbs);
+                // Preserve Slint's click target when only selection or facet
+                // identity changed; replacing it interrupts a double-click.
+                let existing = ui
+                    .get_folders()
+                    .as_any()
+                    .downcast_ref::<FolderTreeModel>()
+                    .filter(|model| model.has_same_rows(&visible, &expanded))
+                    .map(|model| {
+                        *model.matches.borrow_mut() = model_matches.clone();
+                        model.visible.clone()
+                    });
+                let visible = if let Some(existing) = existing {
+                    existing
+                } else {
+                    ui.set_folders(ModelRc::new(FolderTreeModel {
+                        visible: visible.clone(),
+                        expanded,
+                        matches: RefCell::new(model_matches),
+                    }));
+                    visible
+                };
                 let mut tree = c2.tree.lock().unwrap();
                 tree.visible = visible;
                 tree.known = Arc::new(known);
@@ -3870,47 +5650,107 @@ impl Controller {
                         .into(),
                     );
                 }
-                if let Some(generation) = ready_generation
-                    && c2.search_generation.load(Ordering::Acquire) == generation
-                {
-                    let ready_status = {
-                        let mut publication = c2.search_publication.lock().unwrap();
-                        if let Some(state) = publication.as_mut().filter(|state| {
-                            state.generation == generation
-                                && state.page == SearchPagePhase::Published
-                                && !state.model_published
-                        }) {
-                            state.model_published = true;
-                            Some(state.retained_status.clone())
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(retained_status) = ready_status {
-                        c2.search_task_directory_ready(&ui);
-                        ui.set_searching(false);
-                        ui.set_status(
-                            retained_status
-                                .unwrap_or_else(|| {
-                                    if c2.chinese.load(Ordering::Acquire) {
-                                        "就绪 · 选择声音查看 Metadata"
-                                    } else {
-                                        "Ready · Select a sound for Metadata"
-                                    }
-                                    .into()
-                                })
-                                .into(),
-                        );
-                        if crate::gui_search_benchmark::enabled() {
-                            let folders = c2.tree.lock().unwrap().matches.clone();
-                            crate::gui_search_benchmark::folders_published(
-                                &ui, generation, folders,
-                            );
-                        }
-                    }
+                if let Some(generation) = ready_generation {
+                    c2.finish_folder_publication(&ui, generation);
                 }
             });
         });
+    }
+
+    fn publish_page_summary(
+        &self,
+        ui: &AppWindow,
+        offset: usize,
+        returned: usize,
+        total: u64,
+        exact: bool,
+        elapsed_ms: f64,
+    ) {
+        let page_size = self.result_page_size();
+        let page_count = exact.then(|| total.div_ceil(page_size as u64));
+        let first = offset / page_size + 1;
+        let last = (offset + returned.saturating_sub(1)) / page_size + 1;
+        let pages = page_count.map_or_else(|| "?".into(), |n| n.max(1).to_string());
+        let label = if self.audio_table.lock().unwrap().pagination_enabled {
+            self.result_pages
+                .lock()
+                .unwrap()
+                .explicit_page_label(page_count)
+        } else if first == last {
+            format!("{first}/{pages}")
+        } else {
+            format!("{first}–{last}/{pages}")
+        };
+        ui.set_page_label(label.into());
+        let shown = if returned == 0 {
+            "0".into()
+        } else {
+            format!("{}–{}", offset + 1, offset + returned)
+        };
+        let total = if exact {
+            total.to_string()
+        } else {
+            format!("≥{total}")
+        };
+        ui.set_result_summary(
+            if self.chinese.load(Ordering::Acquire) {
+                format!("{shown} / {total} 条 · 查询 {elapsed_ms:.1} ms")
+            } else {
+                format!("{shown} of {total} sounds · query {elapsed_ms:.1} ms")
+            }
+            .into(),
+        );
+    }
+
+    /// Update labels only, using the completed index of the displayed snapshot.
+    fn complete_page_summary(&self, ui: &AppWindow, generation: u64) {
+        let ms = self
+            .search_publication
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.generation == generation && s.page == SearchPagePhase::Published)
+            .and_then(|s| s.provisional_page_ms);
+        let Some(ms) = ms else { return };
+        if self.has_hidden_records() {
+            return;
+        }
+        let Some(revision) = self
+            .window_coverage
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|c| c.revision)
+        else {
+            return;
+        };
+        let request = self.request.lock().unwrap().clone();
+        if let Some(total) = self.provider().completed_search_total(&request, revision) {
+            let returned = self.records.lock().unwrap().len();
+            self.publish_page_summary(ui, request.offset, returned, total, true, ms);
+        }
+    }
+
+    fn finish_folder_publication(&self, ui: &AppWindow, generation: u64) {
+        let mut publication = self.search_publication.lock().unwrap();
+        let Some(state) = publication.as_mut().filter(|state| {
+            state.generation == generation
+                && self.search_generation.load(Ordering::Acquire) == generation
+                && state.page == SearchPagePhase::Published
+                && !state.model_published
+        }) else {
+            return;
+        };
+        state.model_published = true;
+        drop(publication);
+        self.complete_page_summary(ui, generation);
+        ui.set_folder_counts_pending(false);
+        ui.set_searching(false);
+        self.search_task_directory_ready(ui);
+        if crate::gui_search_benchmark::enabled() {
+            let folders = self.tree.lock().unwrap().matches.clone();
+            crate::gui_search_benchmark::folders_published(ui, generation, folders);
+        }
     }
 
     fn select(self: &Arc<Self>, index: i32, play: bool) {
@@ -3950,7 +5790,10 @@ impl Controller {
         {
             return;
         }
+        // Explicit selection may reveal its row; range publication only reindexes it.
+        ui.set_preserve_result_scroll(false);
         let generation = self.selection_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.clear_remote_audition_status();
         self.invalidate_waveform();
         self.remote_audio_cancel
             .lock()
@@ -3979,6 +5822,7 @@ impl Controller {
             && Arc::ptr_eq(&job.provider, &self.provider())
         {
             job.generation = self.selection_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            self.clear_remote_audition_status();
             self.invalidate_waveform();
             *remembered = Some(job.clone());
             *self.selection_job.lock().unwrap() = Some(job);
@@ -4003,6 +5847,11 @@ impl Controller {
     /// A consumed play request must not be replayed by a later profile save.
     fn selection_request_completed(&self, generation: u64) {
         let mut pending = self.latest_selection.lock().unwrap();
+        Self::complete_selection_request_locked(&mut pending, generation);
+    }
+
+    /// Complete a request while its caller already owns the admission mutex.
+    fn complete_selection_request_locked(pending: &mut Option<SelectionJob>, generation: u64) {
         if pending
             .as_ref()
             .is_some_and(|job| job.generation == generation)
@@ -4073,8 +5922,23 @@ impl Controller {
                 return;
             }
             // Also save edits entered after the selection request, while its read ran.
-            if let Err(error) = c2.enqueue_current_metadata(&ui) {
-                c2.selection_request_completed(generation);
+            #[cfg(test)]
+            if let Some(probe) = c2.selection_metadata_capture_probe.lock().unwrap().take() {
+                let _ = probe.send(());
+            }
+            let captured = c2.enqueue_current_metadata(&ui);
+            // Capture may have waited while IPC Load/Stop invalidated this
+            // request. Keep its existing Metadata writes, but make the second
+            // identity check and all selection/reload/job publication atomic
+            // with those commands' admission.
+            let mut remembered = c2.latest_selection.lock().unwrap();
+            if c2.selection_generation.load(Ordering::Acquire) != generation
+                || c2.closing.load(Ordering::Acquire)
+            {
+                return;
+            }
+            if let Err(error) = captured {
+                Self::complete_selection_request_locked(&mut remembered, generation);
                 ui.set_status(error.into());
                 return;
             }
@@ -4089,19 +5953,17 @@ impl Controller {
             // A page can publish while this selection waits for Metadata. Locate
             // the completed identity in the current page instead of retaining its
             // old row index or the previous inspector's highlight.
-            let selected_row = c2
-                .records
-                .lock()
-                .unwrap()
-                .iter()
-                .position(|file| file.id == displayed.id);
+            let selected_row = c2.result_row_index(displayed.id);
             ui.set_selected_row(selected_row.map_or(-1, |index| index as i32));
             ui.set_metadata_dirty(dirty);
             ui.set_audio_ready(false);
+            // Client-local covers are available even when the source WAV is missing.
+            c2.queue_artwork(&displayed);
             if displayed.missing {
-                c2.selection_request_completed(generation);
+                Self::complete_selection_request_locked(&mut remembered, generation);
                 ui.set_waveform_ready(false);
                 ui.set_waveform_image(Image::default());
+                ui.set_waveform_mask(Image::default());
                 ui.set_waveform_info(
                     if c2.chinese.load(Ordering::Acquire) {
                         "文件缺失，请重新关联 WAV"
@@ -4146,6 +6008,11 @@ impl Controller {
         });
     }
 
+    /// Cover work never delays Load/Play and never seeks a remote stream to its tail.
+    fn queue_artwork(&self, file: &AudioFile) {
+        self.enqueue_artwork(file);
+    }
+
     fn load_selection_audio(self: &Arc<Self>, job: SelectionAudioJob) {
         let _prepare = self.remote_audio_prepare.lock().unwrap();
         let SelectionAudioJob {
@@ -4179,7 +6046,17 @@ impl Controller {
             Err(error) => {
                 if !download_cancel.load(Ordering::Acquire) {
                     loading.selection_request_completed(generation);
-                    loading.status(error);
+                    let controller = loading.clone();
+                    post(loading.ui.clone(), move |ui| {
+                        if controller.available()
+                            && !ui.get_closing()
+                            && !controller.close_retains_status.load(Ordering::Acquire)
+                            && !download_cancel.load(Ordering::Acquire)
+                            && controller.selection_generation.load(Ordering::Acquire) == generation
+                        {
+                            ui.set_status(error.into());
+                        }
+                    });
                 }
                 return;
             }
@@ -4197,13 +6074,22 @@ impl Controller {
             loading.list_waveforms.note_audition_start();
             loading.audio.enqueue_with_ack(AudioCommand::Load(path))
         };
-        match completion.and_then(|completion| completion.wait(Duration::from_secs(4))) {
+        match completion.and_then(|completion| {
+            loading.wait_audio_confirmation(
+                &completion,
+                &download_cancel,
+                generation,
+                status_feedback::AudioActivity::Loading,
+                |_| true,
+            )
+        }) {
             Ok(_) => {
                 // Hold the remembered-request lock through dispatch: recovery cannot
                 // observe a consumed Play before it has actually entered the queue.
                 let mut remembered = loading.latest_selection.lock().unwrap();
                 if loading.selection_generation.load(Ordering::Acquire) != generation
                     || loading.closing.load(Ordering::Acquire)
+                    || download_cancel.load(Ordering::Acquire)
                 {
                     return;
                 }
@@ -4214,23 +6100,51 @@ impl Controller {
                 {
                     *remembered = None;
                 }
-                // Stop pressed after the first response (while loading) wins.
-                if play && !download_cancel.load(Ordering::Acquire) {
-                    loading.command(AudioCommand::Play);
+                // Keep the actual Play acknowledgment after consuming the selection:
+                // focus loss can cancel a queued Play while the engine is still Ready,
+                // and source recovery must not replay that already-dispatched Play.
+                if play
+                    && !download_cancel.load(Ordering::Acquire)
+                    && let Err(error) = loading.enqueue_selection_play_locked()
+                {
+                    loading.status(error.to_string());
                 }
                 drop(remembered);
                 let confirmed = loading.clone();
+                let confirmed_cancel = download_cancel.clone();
                 post(loading.ui.clone(), move |ui| {
-                    if confirmed.selection_generation.load(Ordering::Acquire) == generation {
+                    if confirmed.available()
+                        && !ui.get_closing()
+                        && !confirmed_cancel.load(Ordering::Acquire)
+                        && confirmed.selection_generation.load(Ordering::Acquire) == generation
+                    {
                         ui.set_audio_ready(true);
                     }
                 });
             }
             Err(error) => {
                 // A load interrupted by Stop is not a failure worth reporting.
-                if !download_cancel.load(Ordering::Acquire) {
+                if !download_cancel.load(Ordering::Acquire)
+                    && !matches!(error, audiolib_core::Error::Cancelled)
+                    && !error.is_read_interrupted()
+                {
                     loading.selection_request_completed(generation);
-                    loading.status(error.to_string());
+                    let failed = loading.audio.status();
+                    let controller = loading.clone();
+                    post(loading.ui.clone(), move |ui| {
+                        let current = controller.audio.status();
+                        if controller.available()
+                            && !ui.get_closing()
+                            && !controller.close_retains_status.load(Ordering::Acquire)
+                            && !download_cancel.load(Ordering::Acquire)
+                            && controller.selection_generation.load(Ordering::Acquire) == generation
+                            && current.generation == failed.generation
+                            && current.transport_revision == failed.transport_revision
+                            && current.error == failed.error
+                        {
+                            ui.set_status(error.to_string().into());
+                        }
+                    });
                 }
             }
         }
@@ -4238,6 +6152,26 @@ impl Controller {
 
     fn mark_audio_reload(&self, id: i64) {
         *self.audio_reload.lock().unwrap() = Some(id);
+    }
+
+    /// Dispatch under `latest_selection`; source recovery still sees a consumed job.
+    fn enqueue_selection_play_locked(&self) -> audiolib_core::Result<()> {
+        self.prune_pending_selection_plays();
+        self.list_waveforms.note_audition_start();
+        let completion = self.audio.enqueue_with_ack(AudioCommand::Play)?;
+        self.pending_selection_plays
+            .lock()
+            .unwrap()
+            .push(completion);
+        Ok(())
+    }
+
+    /// Discard only terminal command ACKs, without waiting for the audio worker.
+    /// New navigation or source generations cannot cancel an already queued Play.
+    fn prune_pending_selection_plays(&self) -> bool {
+        let mut pending = self.pending_selection_plays.lock().unwrap();
+        pending.retain(|completion| matches!(completion.wait_slice(Duration::ZERO), Ok(None)));
+        !pending.is_empty()
     }
 
     fn clear_audio_reload(&self, id: i64) {
@@ -4253,7 +6187,112 @@ impl Controller {
         reload_target(&mut self.audio_reload.lock().unwrap(), selected)
     }
 
-    /// Publish the image and its source timeline together; stale partials never win.
+    fn run_waveform_worker(self: &Arc<Self>) {
+        let mut resident: Option<(
+            Arc<AtomicBool>,
+            waveform_selection::WaveSource,
+            crate::waveform_peaks::ResidentPeaks,
+        )> = None;
+        loop {
+            let mut queue = self.waveform_job.lock().unwrap();
+            while queue.pending.is_none() && !self.shutdown.load(Ordering::Acquire) {
+                if resident
+                    .as_ref()
+                    .is_some_and(|(cancel, _, _)| cancel.load(Ordering::Acquire))
+                {
+                    resident = None;
+                }
+                queue = self.waveform_wake.wait(queue).unwrap();
+            }
+            if self.shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let mut job = queue.pending.take().unwrap();
+            drop(queue);
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            if !resident
+                .as_ref()
+                .is_some_and(|(cancel, _, _)| Arc::ptr_eq(cancel, &job.cancel))
+            {
+                resident = None;
+                let result = survive_panic(
+                    || self.load_waveform_source(&mut job),
+                    || {
+                        internal_error(
+                            self.chinese.load(Ordering::Acquire),
+                            "绘制 Waveform",
+                            "Drawing the Waveform",
+                        )
+                    },
+                );
+                match result {
+                    Ok(peaks) => resident = Some((job.cancel.clone(), job.source.clone(), peaks)),
+                    Err(error) => {
+                        self.status_when(error, move |_| !job.cancel.load(Ordering::Acquire));
+                        continue;
+                    }
+                }
+            }
+            // While loading, wheel/resize/follow may have changed the desired
+            // viewport many times. Render the most recent one from this same source.
+            let mut queue = self.waveform_job.lock().unwrap();
+            if job.cancel.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Some(newer) = queue.pending.take() {
+                job = newer;
+            }
+            drop(queue);
+            let (_, source, peaks) = resident.as_ref().unwrap();
+            job.source = source.clone();
+            let (start, end) = job.view.range(job.duration);
+            self.publish_waveform(&job, &peaks.viewport(start, end, job.width), 1.0);
+        }
+    }
+
+    fn load_waveform_source(
+        self: &Arc<Self>,
+        job: &mut WaveJob,
+    ) -> Result<crate::waveform_peaks::ResidentPeaks, String> {
+        job.source.bind_source_version(self, &job.cancel)?;
+        let request = job.source.peak_request();
+        let data = match &job.source.remote_version {
+            Some(version) => self.remote_waveform(
+                &job.source.file,
+                request,
+                &job.cancel,
+                version,
+                |partial, progress| {
+                    if job.cancel.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let mut preview = job.clone();
+                    (preview.width, preview.height) = *self.waveform_size.lock().unwrap();
+                    self.publish_waveform(
+                        &preview,
+                        &crate::waveform_peaks::loading_overview(partial, preview.width),
+                        progress,
+                    );
+                },
+            )?,
+            None => {
+                let cache = self.config.lock().unwrap().paths.cache.join("waveforms");
+                audiolib_audio::cached_waveform_with_cancel(
+                    Path::new(&job.source.file.file_path),
+                    &cache,
+                    request,
+                    &job.cancel,
+                )
+                .map_err(|error| error.to_string())?
+            }
+        };
+        job.source.check_local_version()?;
+        Ok(crate::waveform_peaks::ResidentPeaks::new(data))
+    }
+
+    /// Publish the complete viewport and its time ruler in one event-loop callback.
     fn publish_waveform(
         self: &Arc<Self>,
         job: &WaveJob,
@@ -4267,7 +6306,8 @@ impl Controller {
         }
         let job = job.clone();
         let c2 = self.clone();
-        let pixels = render_waveform(data, job.width, job.height, job.view);
+        let studio = *self.theme.lock().unwrap() == STUDIO_THEME;
+        let (pixels, mask) = render_waveform_layers(data, job.width, job.height, job.view, studio);
         let info = format!(
             "{} ch · {:.1} kHz · {}",
             data.channels,
@@ -4285,40 +6325,51 @@ impl Controller {
             {
                 return;
             }
-            ui.set_waveform_image(Image::from_rgba8(
-                SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, job.width, job.height),
-            ));
+            c2.publish_wave_source(&ui, &job.source);
+            ui.set_waveform_image(Image::from_rgba8(pixels));
+            let mask = if ui.global::<crate::Theme>().get_modern_player() {
+                mask.map_or_else(Image::default, Image::from_rgba8)
+            } else {
+                Image::default()
+            };
+            ui.set_waveform_mask(mask);
             let (start, end) = job.view.range(job.duration);
             ui.set_view_start(start as f32);
             ui.set_view_end(end as f32);
-            ui.set_wave_zoom(job.view.zoom as f32);
-            ui.set_wave_scroll(job.view.scroll as f32);
-            let labels = (0..=10)
-                .map(|index| {
-                    let time = start + (end - start) * index as f64 / 10.0;
-                    if end - start < 10.0 {
-                        format!("{}:{:04.1}", (time / 60.0) as u64, time % 60.0).into()
-                    } else {
-                        format!("{}:{:02}", (time / 60.0) as u64, time as u64 % 60).into()
-                    }
-                })
-                .collect::<Vec<slint::SharedString>>();
-            ui.set_ruler_labels(ModelRc::new(VecModel::from(labels)));
+            publish_wave_target(&ui, job.view, job.duration);
+            if progress >= 1.0 {
+                let mut queue = c2.waveform_job.lock().unwrap();
+                if job.cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                queue.loading_remote = false;
+                drop(queue);
+                ui.set_waveform_progress(1.0);
+            } else {
+                ui.set_waveform_progress((progress as f32).min(1.0 - f32::EPSILON));
+            }
             ui.set_waveform_ready(true);
             ui.set_waveform_info(info.into());
         });
     }
 
     fn invalidate_waveform(&self) {
+        let mut queue = self.waveform_job.lock().unwrap();
         self.waveform_generation.fetch_add(1, Ordering::AcqRel);
         self.waveform_cancel
             .lock()
             .unwrap()
             .store(true, Ordering::Release);
-        *self.waveform_job.lock().unwrap() = None;
+        queue.pending = None;
+        queue.source_key.clear();
+        queue.loading_remote = false;
+        self.waveform_wake.notify_one();
     }
 
     fn waveform_file(&self, status: &audiolib_audio::PlaybackStatus) -> Option<AudioFile> {
+        if let Some(file) = self.slice_wave_file(status) {
+            return Some(file);
+        }
         if self.remote_read_only() {
             let mapped = status
                 .file_path
@@ -4343,55 +6394,121 @@ impl Controller {
         playback_wave_file(status)
     }
 
+    /// A presentation-only refresh retains the displayed/queued source. The engine
+    /// can still hold the previous sound while a new selection waits for Load.
+    /// Transport and external-IPC discovery keep using `waveform_file` independently.
+    fn waveform_refresh_file(
+        &self,
+        status: &audiolib_audio::PlaybackStatus,
+        current_waveform_ready: bool,
+    ) -> Option<AudioFile> {
+        let selected = self.selected.lock().unwrap().clone();
+        let pending = *self.audio_reload.lock().unwrap();
+        let displayed_path = self.wave_view.lock().unwrap().0.clone();
+        if let Some(file) = selected.as_ref()
+            && !file.missing
+            && (pending == Some(file.id)
+                || displayed_path.is_empty()
+                || same_path(Path::new(&file.file_path), Path::new(&displayed_path)))
+        {
+            return Some(file.clone());
+        }
+        if !current_waveform_ready && selected.as_ref().is_some_and(|file| file.missing) {
+            // Missing selections intentionally clear the old picture. Resizing or
+            // changing theme must not resurrect the engine's retained previous file.
+            return None;
+        }
+        if self.waveform_cancel.lock().unwrap().load(Ordering::Acquire)
+            || status.generation == self.removed_audio_generation.load(Ordering::Acquire)
+        {
+            // Library/source invalidation can retain the engine's stopped path.
+            // Only external-playback discovery may establish a new viewport then.
+            return None;
+        }
+        let playing = if self.remote_read_only() {
+            status
+                .file_path
+                .as_deref()
+                .and_then(|path| self.remote_wave_file(path))
+                .or_else(|| playback_wave_file(status))
+        } else {
+            playback_wave_file(status)
+        };
+        playing.filter(|file| {
+            displayed_path.is_empty()
+                || same_path(Path::new(&file.file_path), Path::new(&displayed_path))
+        })
+    }
+
     fn queue_waveform(&self, file: &AudioFile) {
+        self.schedule_waveform(file, true);
+    }
+
+    fn refresh_waveform(&self, file: &AudioFile) {
+        self.schedule_waveform(file, false);
+    }
+
+    fn schedule_waveform(&self, file: &AudioFile, reload: bool) {
         if !self.available() || file.missing {
             return;
         }
-        self.waveform_cancel
-            .lock()
-            .unwrap()
-            .store(true, Ordering::Release);
-        let cancel = Arc::new(AtomicBool::new(false));
-        *self.waveform_cancel.lock().unwrap() = cancel.clone();
-        let generation = self.waveform_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let source = waveform_selection::WaveSource::capture(self, file);
+        let mut queue = self.waveform_job.lock().unwrap();
+        let mut token = self.waveform_cancel.lock().unwrap();
+        let new_source =
+            reload || token.load(Ordering::Acquire) || queue.source_key != source.request_key();
+        let initial_remote = new_source && self.remote_read_only() && file.id > 0;
+        if new_source {
+            queue.loading_remote = initial_remote;
+            token.store(true, Ordering::Release);
+            *token = Arc::new(AtomicBool::new(false));
+            self.waveform_generation.fetch_add(1, Ordering::AcqRel);
+            queue.source_key = source.request_key().to_owned();
+        }
+        let generation = self.waveform_generation.load(Ordering::Acquire);
+        let cancel = token.clone();
+        drop(token);
         let (width, height) = *self.waveform_size.lock().unwrap();
         let (view, changed) = {
             let mut state = self.wave_view.lock().unwrap();
             let changed = state.0 != file.file_path;
-            if changed {
+            if changed || initial_remote {
                 state.0 = file.file_path.clone();
                 state.1.zoom = 1.0;
                 state.1.scroll = 0.0;
+                self.wave_follow_paused.store(false, Ordering::Release);
             }
             (state.1, changed)
         };
-        let (start, end) = view.range(file.duration);
-        let start_frame = (start * file.sample_rate as f64).round() as u64;
-        let end_frame = (end * file.sample_rate as f64).round() as u64;
-        *self.waveform_job.lock().unwrap() = Some(WaveJob {
-            path: PathBuf::from(&file.file_path),
-            remote_id: (self.remote_read_only() && file.id > 0).then_some(file.id),
-            sample_rate: file.sample_rate,
-            frames: end_frame.saturating_sub(start_frame),
-            start_frame,
-            end_frame,
+        queue.pending = Some(WaveJob {
+            source,
             duration: file.duration,
             view,
             generation,
-            cancel,
+            cancel: cancel.clone(),
             width,
             height,
         });
-        if changed {
-            post(self.ui.clone(), |ui| {
-                ui.set_waveform_ready(false);
-                ui.set_waveform_image(Image::default());
+        if new_source {
+            let duration = file.duration;
+            post(self.ui.clone(), move |ui| {
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
+                if initial_remote || changed || !ui.get_waveform_ready() {
+                    ui.set_waveform_ready(false);
+                    ui.set_waveform_progress(if initial_remote { 0.0 } else { 1.0 });
+                    ui.set_waveform_image(Image::default());
+                    ui.set_waveform_mask(Image::default());
+                    publish_wave_target(&ui, view, duration);
+                }
             });
         }
         self.waveform_wake.notify_one();
     }
 
     fn save_metadata(self: &Arc<Self>, ui: &AppWindow) {
+        self.close_retains_status.store(false, Ordering::Release);
         if !self.available() {
             return;
         }
@@ -4559,6 +6676,18 @@ impl Controller {
         if self.shutdown.load(Ordering::Acquire) {
             return;
         }
+        // A global-settings draft is distinct from the preferences already saved
+        // immediately. Let its own confirmation finish before draining the app.
+        if ui.get_settings_visible()
+            && (ui.get_output_dirty()
+                || ui.get_shared_sync_dirty()
+                || ui.get_output_applying()
+                || ui.get_shared_sync_busy())
+        {
+            ui.set_settings_exit_pending(true);
+            ui.invoke_request_close_settings();
+            return;
+        }
         // The source transition already drained its old-provider drafts before
         // saving the new credentials. A pending network sync can be cancelled
         // immediately; recapturing those drafts here would retarget their writes.
@@ -4566,9 +6695,13 @@ impl Controller {
             && self.source_changing.load(Ordering::Acquire)
             && !self.library_busy.load(Ordering::Acquire);
         if self.library_busy.load(Ordering::Acquire)
+            || self.search_v2_busy.load(Ordering::Acquire)
+            || self.active_dialogs.load(Ordering::Acquire) > 0
             || (self.source_changing.load(Ordering::Acquire) && !pending_source_sync)
         {
             self.close_after_operation.store(true, Ordering::Release);
+            self.repair_cancel.store(true, Ordering::Release);
+            self.cancel_vendor_for_transition();
             return;
         }
         if self.closing.load(Ordering::Acquire) {
@@ -4606,6 +6739,7 @@ impl Controller {
         self.cancel_pending_task_restore_for_close(ui);
         self.cancel_remote();
         tracing::info!(barrier, "Desktop close requested; draining Metadata");
+        self.ai.cancel();
         self.invalidate_library_reads();
         ui.set_searching(false);
         ui.set_close_recovery_available(false);
@@ -4614,6 +6748,11 @@ impl Controller {
         self.schedule_close_poll(Some(Instant::now() + Duration::from_secs(5)));
         let c = self.clone();
         std::thread::spawn(move || {
+            // Release a final folder rollup before waiting on writers. Enumeration
+            // itself is cancelled only after Metadata has drained.
+            if let Some(cancel) = c.scan_cancel.lock().unwrap().as_ref() {
+                cancel.interrupt_finish();
+            }
             let metadata_result = c.wait_workspace_writes().and_then(|_| {
                 if recover {
                     c.wait_metadata(barrier, false)
@@ -4622,10 +6761,31 @@ impl Controller {
                     c.wait_transition_metadata(barrier)
                 }
             });
+            // Cover edits accepted before closing own their original destination.
+            // Drain them off the event loop and retain any persistence failure.
+            let artwork_result = c.wait_artwork_actions();
+            let ai_result = c.ai.wait_saves();
+            c.wait_slice_workers();
+            let metadata_result =
+                metadata_result
+                    .and(artwork_result)
+                    .and(if recover { Ok(()) } else { ai_result });
+            // The finish interrupt was only there so Metadata could take the writer.
+            // If the window stays open, clear it before a later rollup observes it.
+            // Shutdown still aborts that statement instead of starting it over.
+            if metadata_result.is_err()
+                && let Some(cancel) = c.scan_cancel.lock().unwrap().as_ref()
+            {
+                if c.shutdown.load(Ordering::Acquire) {
+                    cancel.interrupt();
+                } else {
+                    cancel.clear_finish_interrupt();
+                }
+            }
             let mut result = metadata_result.and_then(|_| {
-                tracing::info!("Desktop Metadata drained; cancelling scan");
+                tracing::info!("Desktop Metadata drained; interrupting scan");
                 if let Some(cancel) = c.scan_cancel.lock().unwrap().as_ref() {
-                    cancel.cancel();
+                    cancel.interrupt();
                 }
                 // The worker releases its database scan lease before clearing
                 // this token. Wait off the event loop before exiting the process.
@@ -4716,6 +6876,9 @@ impl Controller {
         });
         if let Err(error) = result {
             tracing::warn!(%error, "Desktop close failed; retaining drafts");
+            // Claim status before restore; clear closing so resumed reads can publish.
+            // close_retains_status keeps late Metadata/LibraryChanged off the status line.
+            self.close_retains_status.store(true, Ordering::Release);
             self.closing.store(false, Ordering::Release);
             let resumed_task = self.resume_search_task_after_failed_close(ui);
             let scanning = self.scan_cancel.lock().unwrap().is_some();
@@ -4841,7 +7004,7 @@ impl Controller {
         } else {
             "Incremental scan"
         };
-        let message = if chinese {
+        let mut message = if chinese {
             format!(
                 "{state} · 已检查 {} 个音效 · 新增 {} · 更新 {} · 未变化 {} · 问题 {}",
                 progress.processed,
@@ -4860,6 +7023,14 @@ impl Controller {
                 progress.errors
             )
         };
+        let vendor = audiolib_core::vendor_import::automatic_scan_summary(
+            &progress.vendor_metadata,
+            chinese,
+        );
+        if !vendor.is_empty() {
+            message.push_str(" · ");
+            message.push_str(&vendor);
+        }
         ui.set_scan_summary(message.clone().into());
         ui.set_status(format!("{message} · {}", progress.current_path).into());
     }
@@ -4903,6 +7074,19 @@ impl Controller {
                 .into(),
             );
         }
+        {
+            let mut mailbox = self.scan_ui.lock().unwrap();
+            *mailbox = ScanUiMailbox {
+                full,
+                library_generation,
+                scan_generation,
+                ..ScanUiMailbox::default()
+            };
+        }
+        // Same delivery as close: a 50ms UI timer pulls terminal state, so a rejected
+        // cross-thread post cannot leave `scanning` set after the worker has finished.
+        self.scan_ui_poll.store(scan_generation, Ordering::Release);
+        self.schedule_scan_ui_poll(scan_generation);
         let c = self.clone();
         std::thread::spawn(move || {
             let options = ScanOptions {
@@ -4922,9 +7106,6 @@ impl Controller {
             let scanner = ScanService::new(provider);
             let mut last = Instant::now() - Duration::from_secs(1);
             let mut last_phase = (false, false);
-            // At most one progress event is queued. A busy event loop receives the
-            // newest owned snapshot, not an ever-growing backlog of old paths.
-            let mailbox = Arc::new(Mutex::new(None));
             let result = if c.closing.load(Ordering::Acquire)
                 || c.shutdown.load(Ordering::Acquire)
                 || cancel.is_cancelled()
@@ -4942,35 +7123,23 @@ impl Controller {
                     admitted = true;
                     scanner.scan(&root, &options, &cancel, |progress| {
                         let phase = (progress.paused, progress.finalizing);
-                        if c.available()
-                            && c.library_generation.load(Ordering::Acquire) == library_generation
+                        if c.library_generation.load(Ordering::Acquire) == library_generation
                             && (last.elapsed() >= Duration::from_millis(120) || phase != last_phase)
                         {
                             last = Instant::now();
                             last_phase = phase;
-                            let already_queued =
-                                mailbox.lock().unwrap().replace(progress).is_some();
-                            if already_queued {
-                                return;
-                            }
-                            let pending = mailbox.clone();
-                            let c2 = c.clone();
-                            post(c.ui.clone(), move |ui| {
-                                let progress = pending.lock().unwrap().take();
-                                if c2.available()
-                                    && ui.get_scanning()
-                                    && c2.library_generation.load(Ordering::Acquire)
-                                        == library_generation
-                                    && c2.scan_generation.load(Ordering::Acquire) == scan_generation
-                                    && let Some(progress) = progress
-                                {
-                                    c2.publish_scan_progress(&ui, progress, full);
-                                }
-                            });
+                            c.store_scan_progress(scan_generation, progress);
                         }
                     })
                 })
             };
+            c.store_scan_terminal(ScanTerminal {
+                library_generation,
+                scan_generation,
+                full,
+                admitted,
+                result,
+            });
             {
                 let mut current = c.scan_cancel.lock().unwrap();
                 if c.scan_generation.load(Ordering::Acquire) == scan_generation {
@@ -4979,16 +7148,107 @@ impl Controller {
                 }
             }
             let c2 = c.clone();
-            post(c.ui.clone(), move |ui| {
-                c2.publish_scan_completion(
-                    &ui,
-                    library_generation,
-                    scan_generation,
-                    full,
-                    admitted,
-                    result,
-                );
-            });
+            let _ = try_post(c.ui.clone(), move |ui| c2.apply_scan_ui(&ui));
+        });
+    }
+
+    /// Keep the newest progress snapshot. The UI timer publishes it; a failed post
+    /// must not make later snapshots look already queued.
+    fn store_scan_progress(&self, scan_generation: u64, progress: audiolib_core::ScanProgress) {
+        let mut mailbox = self.scan_ui.lock().unwrap();
+        if mailbox.scan_generation != scan_generation {
+            return;
+        }
+        mailbox.progress = Some(progress);
+        mailbox.progress_nonce = mailbox.progress_nonce.wrapping_add(1);
+    }
+
+    fn store_scan_terminal(&self, terminal: ScanTerminal) {
+        let mut mailbox = self.scan_ui.lock().unwrap();
+        if mailbox.scan_generation != terminal.scan_generation {
+            return;
+        }
+        mailbox.terminal = Some(terminal);
+    }
+
+    /// Called only on the UI thread while a scan's poll generation is current.
+    fn apply_scan_ui(self: &Arc<Self>, ui: &AppWindow) {
+        let (terminal, progress, full, library_generation, scan_generation) = {
+            let mut mailbox = self.scan_ui.lock().unwrap();
+            let terminal = mailbox.terminal.take();
+            let progress = if mailbox.progress_nonce != mailbox.published_nonce {
+                mailbox.published_nonce = mailbox.progress_nonce;
+                mailbox.progress.clone()
+            } else {
+                None
+            };
+            (
+                terminal,
+                progress,
+                mailbox.full,
+                mailbox.library_generation,
+                mailbox.scan_generation,
+            )
+        };
+        if let Some(terminal) = terminal {
+            self.publish_scan_completion(
+                ui,
+                terminal.library_generation,
+                terminal.scan_generation,
+                terminal.full,
+                terminal.admitted,
+                terminal.result,
+            );
+        } else if ui.get_scanning()
+            && self.scan_cancel.lock().unwrap().is_none()
+            && self.scan_generation.load(Ordering::Acquire) == scan_generation
+            && scan_generation != 0
+        {
+            // The worker finished and its completion post was lost. Hide the chrome
+            // so Add Folder and quit are not stuck on a scan that already ended.
+            ui.set_scanning(false);
+            ui.set_scan_validating(false);
+            ui.set_scan_paused(false);
+            ui.set_scan_cancelling(false);
+            ui.set_scan_finalizing(false);
+            ui.set_scan_current_path("".into());
+        }
+        if ui.get_scanning()
+            && self.available()
+            && self.library_generation.load(Ordering::Acquire) == library_generation
+            && self.scan_generation.load(Ordering::Acquire) == scan_generation
+            && let Some(progress) = progress
+        {
+            self.publish_scan_progress(ui, progress, full);
+        }
+    }
+
+    /// Single-shot chain, stopped once the scan token, chrome and mailbox are idle.
+    fn schedule_scan_ui_poll(self: &Arc<Self>, generation: u64) {
+        let c = self.clone();
+        slint::Timer::single_shot(Duration::from_millis(50), move || {
+            if c.shutdown.load(Ordering::Acquire)
+                || c.scan_ui_poll.load(Ordering::Acquire) != generation
+            {
+                return;
+            }
+            let Some(ui) = c.ui.upgrade() else {
+                return;
+            };
+            c.apply_scan_ui(&ui);
+            if c.shutdown.load(Ordering::Acquire)
+                || c.scan_ui_poll.load(Ordering::Acquire) != generation
+            {
+                return;
+            }
+            let pending = {
+                let mailbox = c.scan_ui.lock().unwrap();
+                mailbox.terminal.is_some() || mailbox.progress_nonce != mailbox.published_nonce
+            };
+            let active = pending || ui.get_scanning() || c.scan_cancel.lock().unwrap().is_some();
+            if active {
+                c.schedule_scan_ui_poll(generation);
+            }
         });
     }
 
@@ -5033,7 +7293,8 @@ impl Controller {
         let (reply, receive) = std::sync::mpsc::sync_channel(1);
         let c = self.clone();
         let pending_cancel = cancel.clone();
-        post(self.ui.clone(), move |ui| {
+        // A rejected post drops `reply`, so admission observes disconnect immediately.
+        let _ = try_post(self.ui.clone(), move |ui| {
             let admitted = c.available()
                 && !pending_cancel.is_cancelled()
                 && c.library_generation.load(Ordering::Acquire) == library_generation
@@ -5165,6 +7426,7 @@ impl Controller {
         ui.set_buffer_frames(playback.buffer_frames.to_string().into());
         ui.set_pair_index(playback.output_pair.to_string().into());
         ui.set_source_pair(playback.source_pair.to_string().into());
+        ui.set_output_dirty(false);
     }
 
     fn refresh_devices(self: &Arc<Self>, backend: i32) {
@@ -5183,11 +7445,7 @@ impl Controller {
         }
         let c = self.clone();
         std::thread::spawn(move || {
-            let backend = if backend == 1 {
-                AudioBackend::Asio
-            } else {
-                AudioBackend::Wasapi
-            };
+            let backend = backend_for_index(backend);
             let result = audiolib_audio::list_devices(backend);
             if c.device_generation.load(Ordering::Acquire) != generation {
                 return;
@@ -5212,12 +7470,14 @@ impl Controller {
                     } else {
                         devices.iter().map(|device| device.name.clone()).collect()
                     };
-                    *c.devices.lock().unwrap() = devices;
                     let c2 = c.clone();
                     post(c.ui.clone(), move |ui| {
                         if c2.device_generation.load(Ordering::Acquire) != generation {
                             return;
                         }
+                        // Publish identities and labels together after rejecting stale
+                        // enumeration; a previous driver must not replace this list.
+                        *c2.devices.lock().unwrap() = devices;
                         ui.set_devices_loading(false);
                         ui.set_device_names(ModelRc::new(VecModel::from(
                             names
@@ -5230,12 +7490,12 @@ impl Controller {
                     });
                 }
                 Err(error) => {
-                    *c.devices.lock().unwrap() = Vec::new();
                     let c2 = c.clone();
                     post(c.ui.clone(), move |ui| {
                         if c2.device_generation.load(Ordering::Acquire) != generation {
                             return;
                         }
+                        c2.devices.lock().unwrap().clear();
                         ui.set_devices_loading(false);
                         ui.set_device_names(ModelRc::new(VecModel::from(vec![
                             c2.localized("不可用", "Unavailable"),
@@ -5295,7 +7555,16 @@ impl Controller {
     }
 
     fn apply_output(self: &Arc<Self>, ui: &AppWindow, open_panel: bool) {
-        if ui.get_output_applying() || ui.get_devices_loading() {
+        if ui.get_output_applying() {
+            return;
+        }
+        // Validation failures stop an explicitly requested save-and-close chain.
+        // Only a configuration admitted below may resume that chain on success.
+        let close_pending = ui.get_settings_close_pending();
+        let exit_pending = ui.get_settings_exit_pending();
+        ui.set_settings_close_pending(false);
+        ui.set_settings_exit_pending(false);
+        if ui.get_devices_loading() {
             return;
         }
         let frames = match ui.get_buffer_frames().trim().parse::<u32>() {
@@ -5326,11 +7595,7 @@ impl Controller {
                 return;
             }
         };
-        let backend = if ui.get_backend_index() == 1 {
-            AudioBackend::Asio
-        } else {
-            AudioBackend::Wasapi
-        };
+        let backend = backend_for_index(ui.get_backend_index());
         let devices = self.devices.lock().unwrap();
         let device = devices.get(ui.get_device_index() as usize);
         if device.is_none() {
@@ -5395,6 +7660,8 @@ impl Controller {
             },
         };
         drop(devices);
+        ui.set_settings_close_pending(close_pending);
+        ui.set_settings_exit_pending(exit_pending);
         ui.set_output_applying(true);
         ui.set_device_info(
             if self.chinese.load(Ordering::Acquire) {
@@ -5410,6 +7677,8 @@ impl Controller {
             if let Err(error) = result {
                 post(c.ui.clone(), move |ui| {
                     ui.set_output_applying(false);
+                    ui.set_settings_close_pending(false);
+                    ui.set_settings_exit_pending(false);
                     ui.set_device_info(error.into());
                 });
                 return;
@@ -5419,15 +7688,46 @@ impl Controller {
             }
             let playback = c.playback.lock().unwrap().clone();
             let mut config = c.config.lock().unwrap();
-            config.playback = serde_json::to_value(playback).unwrap_or_default();
-            let saved = config.save();
+            let mut preferences = config.clone();
+            preferences.playback = serde_json::to_value(playback).unwrap_or_default();
+            let saved = preferences.save();
+            if saved.is_ok() {
+                *config = preferences;
+            }
             drop(config);
             if let Err(error) = saved {
                 c.status(error.to_string());
+                post(c.ui.clone(), move |ui| {
+                    ui.set_output_applying(false);
+                    ui.set_settings_close_pending(false);
+                    ui.set_settings_exit_pending(false);
+                    ui.set_device_info(
+                        format!(
+                            "{}: {error}",
+                            if ui.get_chinese() {
+                                "音频输出已应用，但设置保存失败，请重试"
+                            } else {
+                                "Audio output applied, but saving settings failed; retry to save"
+                            }
+                        )
+                        .into(),
+                    );
+                });
+                return;
             }
             post(c.ui.clone(), move |ui| {
                 ui.set_output_applying(false);
-                ui.set_settings_visible(false);
+                ui.set_output_dirty(false);
+                ui.set_device_info(if ui.get_chinese() {
+                    "音频设置已应用。".into()
+                } else {
+                    "Audio settings applied.".into()
+                });
+                if ui.get_settings_close_pending() {
+                    ui.invoke_continue_settings_close();
+                } else if ui.get_settings_exit_pending() {
+                    ui.invoke_request_close_settings();
+                }
             });
             if open_panel {
                 c.command(AudioCommand::ControlPanel);
@@ -5441,18 +7741,23 @@ impl Controller {
     fn configure_output(self: &Arc<Self>, playback: PlaybackConfig) -> Result<(), String> {
         let _prepare = self.remote_audio_prepare.lock().unwrap();
         let status = self.audio.status();
-        let file = status.file_path.as_deref().and_then(|path| {
-            (self.remote_read_only()
-                && self.playback.lock().unwrap().source_pair != playback.source_pair)
-                .then(|| self.remote_wave_file(path))
-                .flatten()
-        });
+        let previous = self.playback.lock().unwrap().clone();
+        let device_changed = previous.backend != playback.backend
+            || previous.device_id != playback.device_id
+            || previous.rate_policy != playback.rate_policy;
+        let file = status
+            .file_path
+            .as_deref()
+            .filter(|_| self.remote_read_only())
+            .and_then(|path| self.remote_wave_file(path))
+            .filter(|file| {
+                previous.source_pair != playback.source_pair
+                    || (file.channels > 1 && device_changed)
+            });
         let Some(file) = file else {
             self.audio
-                .send_and_wait(
-                    AudioCommand::Configure(playback.clone()),
-                    Duration::from_secs(4),
-                )
+                .enqueue_with_ack(AudioCommand::Configure(playback.clone()))
+                .and_then(|completion| completion.wait_until_completed())
                 .map_err(|error| error.to_string())?;
             *self.playback.lock().unwrap() = playback;
             return Ok(());
@@ -5466,13 +7771,8 @@ impl Controller {
         .store(true, Ordering::Release);
         let retained = self.remote_stream.lock().unwrap().clone();
         *self.remote_retained_stream.lock().unwrap() = retained.clone();
-        let path = match self.playable_path_for_pair(
-            &file,
-            &cancel,
-            generation,
-            playback.source_pair,
-            true,
-        ) {
+        let path = match self.playable_path_for_output(&file, &cancel, generation, &playback, true)
+        {
             Ok(path) => path,
             Err(error) => {
                 *self.remote_retained_stream.lock().unwrap() = None;
@@ -5557,36 +7857,12 @@ impl Controller {
         }
     }
 
-    /// The result table shows rows `first .. first + count`: ask for their list
-    /// Waveforms, then one screen below and above. Cheap; runs on the event loop.
+    /// Request visible Waveforms first, then one screen below and above.
     fn request_list_waveforms(&self, first: i32, count: i32) {
-        let ids: Vec<i64> = self
-            .records
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|file| file.id)
-            .collect();
         let first = usize::try_from(first).unwrap_or(0);
         let count = usize::try_from(count).unwrap_or(0).max(1);
-        self.list_waveforms
-            .set_window(window_ids(&ids, first, count), count);
-    }
-
-    /// Keep already known list Waveforms on rows being (re)published.
-    fn decorate_list_waveforms(&self, mut rows: Vec<AudioRow>) -> Vec<AudioRow> {
-        let scale = self
-            .ui
-            .upgrade()
-            .map_or(1.0, |ui| ui.window().scale_factor());
-        for row in &mut rows {
-            if let Ok(id) = row.id.parse::<i64>()
-                && let Some(cell) = self.list_waveforms.cached(id)
-            {
-                apply_list_waveform(row, &cell, scale);
-            }
-        }
-        rows
+        let ids = window_ids(&self.records.lock().unwrap(), first, count, |file| file.id);
+        self.list_waveforms.set_window(ids, count);
     }
 
     fn command(&self, command: AudioCommand) {
@@ -5605,6 +7881,61 @@ impl Controller {
     /// No audio acknowledgment or network I/O is awaited while holding the lock.
     fn enqueue_stop(&self) -> audiolib_core::Result<audiolib_audio::CommandCompletion> {
         let mut remembered = self.latest_selection.lock().unwrap();
+        let completion = self.enqueue_stop_locked(&mut remembered);
+        drop(remembered);
+        self.metadata_wake.notify_all();
+        completion
+    }
+
+    /// Cancel a foreground audition before its remote bytes or engine Load arrive.
+    /// The selection admission lock binds the pending-play check to cancellation.
+    fn stop_on_focus_loss(
+        &self,
+        was_foreground: Option<bool>,
+        foreground: bool,
+    ) -> audiolib_core::Result<bool> {
+        let enabled = self.stop_playback_on_focus_loss.load(Ordering::Acquire);
+        if !enabled || was_foreground != Some(true) || foreground {
+            return Ok(false);
+        }
+        let mut remembered = self.latest_selection.lock().unwrap();
+        let generation = self.selection_generation.load(Ordering::Acquire);
+        let queued_play = self.prune_pending_selection_plays();
+        let pending_play = queued_play
+            || remembered
+                .as_ref()
+                .is_some_and(|job| job.play && job.generation == generation);
+        if !should_stop_on_focus_loss(
+            was_foreground,
+            foreground,
+            enabled,
+            self.audio.status().state,
+            pending_play,
+        ) {
+            return Ok(false);
+        }
+        let completion = self.enqueue_stop_locked(&mut remembered);
+        drop(remembered);
+        self.metadata_wake.notify_all();
+        completion.map(|_| true)
+    }
+
+    /// Shared Stop admission; the caller owns `latest_selection` until Stop queues.
+    fn enqueue_stop_locked(
+        &self,
+        remembered: &mut Option<SelectionJob>,
+    ) -> audiolib_core::Result<audiolib_audio::CommandCompletion> {
+        self.cancel_pending_selection_locked(remembered);
+        let completion = self.audio.enqueue_with_ack(AudioCommand::Stop);
+        if completion.is_ok() {
+            self.pending_selection_plays.lock().unwrap().clear();
+        }
+        completion
+    }
+
+    /// Invalidate preparations while retaining the ordered Metadata write queue.
+    /// The caller holds `latest_selection` until its replacing command is admitted.
+    fn cancel_pending_selection_locked(&self, remembered: &mut Option<SelectionJob>) {
         self.selection_generation.fetch_add(1, Ordering::AcqRel);
         *remembered = None;
         *self.selection_job.lock().unwrap() = None;
@@ -5615,13 +7946,36 @@ impl Controller {
             .store(true, Ordering::Release);
         // Interrupt decoder reads blocked on an incomplete server stream too.
         self.interrupt_remote_audio();
-        let completion = self.audio.enqueue_with_ack(AudioCommand::Stop);
+    }
+
+    /// An explicit IPC path supersedes an inspector reload and all older GUI
+    /// preparations. A later IPC Play then belongs to this admitted Load.
+    fn enqueue_ipc_load(
+        &self,
+        path: PathBuf,
+    ) -> audiolib_core::Result<audiolib_audio::CommandCompletion> {
+        let mut remembered = self.latest_selection.lock().unwrap();
+        self.cancel_pending_selection_locked(&mut remembered);
+        self.invalidate_waveform();
+        let completion = self.audio.enqueue_with_ack(AudioCommand::Load(path));
+        if completion.is_ok() {
+            *self.audio_reload.lock().unwrap() = None;
+            self.pending_selection_plays.lock().unwrap().clear();
+        }
         drop(remembered);
         self.metadata_wake.notify_all();
         completion
     }
     fn status(&self, message: String) {
-        post(self.ui.clone(), move |ui| ui.set_status(message.into()));
+        let retain = self.closing.load(Ordering::Acquire)
+            || self.close_retains_status.load(Ordering::Acquire);
+        let retained_status = self.close_retains_status.clone();
+        post(self.ui.clone(), move |ui| {
+            if retain || ui.get_closing() || retained_status.load(Ordering::Acquire) {
+                return;
+            }
+            ui.set_status(message.into());
+        });
     }
 
     fn reveal(self: &Arc<Self>) {
@@ -5642,21 +7996,23 @@ impl Controller {
     fn open_explorer(self: &Arc<Self>, path: String, select_file: bool) {
         let c = self.clone();
         std::thread::spawn(move || {
-            #[cfg(windows)]
-            if let Err(error) = std::process::Command::new("explorer.exe")
-                .arg(if select_file {
-                    format!("/select,{path}")
-                } else {
-                    path
-                })
-                .spawn()
-            {
+            // Classify before any shell launch. A relative or server path must not
+            // be resolved against the process directory, which is the application
+            // folder for a portable launch. Server mode returns before this call.
+            let result = if select_file {
+                audiolib_windows::reveal_path(Path::new(&path))
+            } else {
+                audiolib_windows::reveal_folder(Path::new(&path))
+            };
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let result = match result {
+                Ok(()) => Err(audiolib_core::Error::Validation(
+                    "Reveal in Explorer requires Windows".into(),
+                )),
+                error => error,
+            };
+            if let Err(error) = result {
                 c.status(error.to_string());
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = (path, select_file);
-                c.status("Reveal in Explorer requires Windows".into());
             }
         });
     }
@@ -5670,12 +8026,7 @@ impl Controller {
         }
         let Some(ui) = self.ui.upgrade() else { return };
         if matches!(action, 0 | 1) {
-            let index = self
-                .records
-                .lock()
-                .unwrap()
-                .iter()
-                .position(|file| file.id == id);
+            let index = self.result_row_index(id);
             ui.set_selected_row(index.map_or(-1, |index| index as i32));
             self.select_id(id, action == 0);
             return;
@@ -5695,46 +8046,99 @@ impl Controller {
             ui.set_status(error.into());
             return;
         }
-        // Match the inspector's favorite button: update its draft without
-        // implicitly submitting unrelated tags and notes. Selection autosaves it.
-        if ui.get_selected_id().as_str() == id.to_string()
-            && let Some(patch) = quick_metadata_patch(action, ui.get_edit_favorite())
-        {
-            if let Some(favorite) = patch.favorite {
-                ui.set_edit_favorite(favorite);
-            }
-            ui.set_metadata_dirty(true);
-            self.capture_metadata(&ui);
+        // The row and inspector stars persist the favorite immediately. A dirty
+        // tag or note draft is left in place and is not submitted by the click.
+        if action == 5 {
+            self.set_favorite(id, !self.displayed_favorite(&ui, id));
             return;
         }
         if action == 20 {
-            self.choose_file(false, crate::dialogs::FileKind::Wav, move |path| {
+            self.choose_file(false, Some(crate::dialogs::FileKind::Audio), move |path| {
                 LibraryOperation::Relink(id, path)
             });
         } else if action == 21 {
             self.propose_operation(LibraryOperation::RemoveAudio(vec![id]));
         } else if action == 2 {
+            // Local libraries reveal the stored absolute file. Server mode has
+            // already returned: a snapshot path is not opened from this process
+            // directory.
             let provider = self.provider();
             let c = self.clone();
             std::thread::spawn(move || match provider.get_audio(id) {
-                Ok(file) => c.open_explorer(file.file_path, true),
+                Ok(file) => c.open_explorer(file.into_data().file_path, true),
                 Err(error) => c.status(error.to_string()),
             });
-        } else if quick_metadata_patch(action, false).is_some() {
-            self.metadata
-                .lock()
-                .unwrap()
-                .enqueue(id, MetadataWrite::QuickAction(action));
-            self.metadata_wake.notify_all();
+        }
+    }
+
+    /// Favorite currently shown for `id`: the inspector draft when it is selected,
+    /// otherwise the row loaded for the current page.
+    fn displayed_favorite(&self, ui: &AppWindow, id: i64) -> bool {
+        if ui.get_selected_id().as_str() == id.to_string() {
+            return ui.get_edit_favorite();
+        }
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == id)
+            .map(|file| file.favorite)
+            .unwrap_or(false)
+    }
+
+    /// Save one favorite without a second Metadata save. The current folder and
+    /// any unsaved tags or notes stay as they are.
+    fn set_favorite(self: &Arc<Self>, id: i64, favorite: bool) {
+        if !self.available()
+            || self.closing.load(Ordering::Acquire)
+            || self.library_busy.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else {
+            return;
+        };
+        if let Err(error) = self.require_metadata_writable() {
+            ui.set_status(error.into());
+            return;
+        }
+        {
+            let mut state = self.metadata.lock().unwrap();
+            if let Some(draft) = state.drafts.get_mut(&id) {
+                draft.patch.favorite = Some(favorite);
+            }
+            state.enqueue(id, MetadataWrite::SetFavorite(favorite));
+        }
+        self.metadata_wake.notify_all();
+        if ui.get_selected_id().as_str() == id.to_string() {
+            ui.set_edit_favorite(favorite);
+        }
+        self.publish_favorite_row(&ui, id, favorite);
+    }
+
+    /// A failed favorite write must not leave the row showing a value that was not stored.
+    fn revert_unconfirmed_favorite(&self, ui: &AppWindow, id: i64, attempted: bool) {
+        let still_attempted = self
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|file| file.id == id)
+            .is_some_and(|file| file.favorite == attempted);
+        if still_attempted {
+            self.publish_favorite_row(ui, id, !attempted);
+        }
+        if ui.get_selected_id().as_str() == id.to_string() && ui.get_edit_favorite() == attempted {
+            ui.set_edit_favorite(!attempted);
         }
     }
 
     /// Drag the row (or every checked row when the dragged one is checked) to another
-    /// program as real files (CF_HDROP, copy only). Local mode offers the library files
-    /// directly. Server mode first makes complete copies in the download cache
-    /// (`<data dir>/cache`), with progress and Cancel in the status bar. The native drag
-    /// only starts while the mouse button is still held; otherwise the prepared files are
-    /// cached and the next drag starts at once.
+    /// program as real files (Windows `CF_HDROP` / macOS `public.file-url`, copy only).
+    /// Local mode offers the library files directly. Server mode first makes complete
+    /// copies in the download cache (`<data dir>/cache`), with progress and Cancel in the
+    /// status bar. The native drag only starts while the mouse button is still held;
+    /// otherwise the prepared files are cached and the next drag starts at once.
     fn drag_out(self: &Arc<Self>, id: i64) {
         const MAX_DRAG_FILES: usize = 500;
         if !self.available() || self.drag_busy.swap(true, Ordering::AcqRel) {
@@ -5814,7 +8218,7 @@ impl Controller {
                 let Some(source) = source else {
                     return Ok(files
                         .into_iter()
-                        .map(|file| PathBuf::from(file.file_path))
+                        .map(|file| PathBuf::from(&file.file_path))
                         .filter(|path| path.is_file())
                         .collect());
                 };
@@ -5960,13 +8364,27 @@ impl Controller {
 
     /// Stop background workers before the desktop event loop is dropped.
     pub fn shutdown(&self) {
+        self.ai.cancel();
+        if let Err(error) = self.ai.wait_saves() {
+            tracing::warn!(%error, "Save AI settings during shutdown");
+        }
+        self.cancel_all_slices();
+        self.wait_slice_workers();
+        self.cancel_vendor_for_transition();
         if let Some(ui) = self.ui.upgrade() {
             self.persist_search_task(&ui);
         }
         if let Err(error) = self.wait_workspace_writes() {
             tracing::warn!(%error, "Save search workspace during shutdown");
         }
+        if let Err(error) = self.wait_artwork_actions() {
+            tracing::warn!(%error, "Save artwork settings during shutdown");
+        }
         self.shutdown.store(true, Ordering::Release);
+        self.cancel_artwork_precache();
+        self.slice_preview_jobs.wake_shutdown();
+        self.slice_render_jobs.wake_shutdown();
+        self.cancel_artwork();
         {
             let _writes = self.workspace_writes.lock().unwrap();
             self.workspace_wake.notify_all();
@@ -5995,7 +8413,7 @@ impl Controller {
             .unwrap()
             .store(true, Ordering::Release);
         if let Some(cancel) = self.scan_cancel.lock().unwrap().as_ref() {
-            cancel.cancel();
+            cancel.interrupt();
         }
         self.search_cancel
             .lock()
@@ -6032,22 +8450,40 @@ impl Controller {
             self.selection_audio_wake.notify_all();
         }
         {
+            let mut pending = self.artwork_job.lock().unwrap();
+            *pending = None;
+            self.artwork_wake.notify_all();
+        }
+        {
             let _signal = self.poll_signal.lock().unwrap();
             self.poll_wake.notify_all();
         }
         let confirmed = self
             .audio
             .send_and_wait(AudioCommand::Synchronize, Duration::from_secs(4));
+        let spectral_peaks = self.spectral_peak_preferences();
         let mut config = self.config.lock().unwrap();
         config.audition_play_on_single_click = self.single_click_play.load(Ordering::Acquire);
+        config.stop_playback_on_focus_loss =
+            self.stop_playback_on_focus_loss.load(Ordering::Acquire);
+        config.show_album_artwork = self.show_album_artwork.load(Ordering::Acquire);
+        config.pregenerate_album_artwork = self.pregenerate_album_artwork.load(Ordering::Acquire);
         config.pregenerate_list_waveforms = self.pregenerate_list_waveforms.load(Ordering::Acquire);
         config.hold_list_waveform_batches_after_audition =
             self.hold_list_waveform_batches.load(Ordering::Acquire);
         config.ui_scale_percent = self.ui_scale_percent.load(Ordering::Acquire);
         config.theme = self.theme.lock().unwrap().clone();
+        config.language = self.language.lock().unwrap().clone();
+        config.appearance = self.appearance.lock().unwrap().clone();
         config.ui_font_size = self.ui_font_size.load(Ordering::Acquire);
         config.list_font_size = self.list_font_size.load(Ordering::Acquire);
         config.audio_table = self.audio_table.lock().unwrap().clone();
+        config.spectral_peaks = spectral_peaks;
+        if let Some(ui) = self.ui.upgrade() {
+            config.search_scope = search_scope_from_index(ui.get_search_scope_index())
+                .as_str()
+                .to_string();
+        }
         config.max_search_tasks = self.max_search_tasks.load(Ordering::Acquire);
         config.window_layout = self.window_layout.lock().unwrap().clone();
         if let Ok(status) = confirmed {
@@ -6055,15 +8491,33 @@ impl Controller {
         }
         config.playback =
             serde_json::to_value(self.playback.lock().unwrap().clone()).unwrap_or_default();
-        if let Err(error) = config.save() {
+        if let Err(error) = config
+            .reconcile_local_libraries()
+            .and_then(|_| config.save())
+        {
             tracing::warn!(%error,"Save desktop preferences");
         }
+        drop(config);
         let _ = self.audio.send(AudioCommand::Shutdown);
+        let current = std::thread::current().id();
+        let handles = std::mem::take(&mut *self.worker_handles.lock().unwrap());
+        for handle in handles {
+            if handle.thread().id() == current {
+                continue;
+            }
+            if let Err(payload) = handle.join() {
+                tracing::warn!(?payload, "Background worker panicked during shutdown");
+            }
+        }
     }
 
     /// Process the bounded local playback control protocol; never transports PCM.
     pub fn ipc(self: &Arc<Self>, value: serde_json::Value) -> serde_json::Value {
-        if self.library_busy.load(Ordering::Acquire) && value["command"] != "status" {
+        if (self.library_busy.load(Ordering::Acquire)
+            || self.search_v2_busy.load(Ordering::Acquire)
+            || self.search_v2_ux.lock().unwrap().declined)
+            && value["command"] != "status"
+        {
             return audiolib_core::failure("Library operation in progress");
         }
         let command = match value["command"].as_str() {
@@ -6135,42 +8589,29 @@ impl Controller {
         ) {
             self.list_waveforms.note_audition_start();
         }
-        match self.audio.send_and_wait(command, Duration::from_secs(4)) {
-            Ok(status) => {
-                if value["command"] == "volume" {
-                    self.playback.lock().unwrap().volume = status.volume;
-                }
-                audiolib_core::success(serde_json::json!(status))
-            }
+        let completion = match command {
+            AudioCommand::Load(path) => self.enqueue_ipc_load(path),
+            AudioCommand::SetVolume(volume) => self.enqueue_volume(volume),
+            command => self.audio.enqueue_with_ack(command),
+        };
+        match completion.and_then(|completion| completion.wait(Duration::from_secs(4))) {
+            Ok(status) => audiolib_core::success(serde_json::json!(status)),
             Err(error) => audiolib_core::failure(&error.to_string()),
         }
     }
 }
 
-/// Keep native pointer gestures and the viewport when a refresh retains the same row
-/// identities and order. New identities replace delegates, cancelling old gestures.
-fn publish_audio_rows(ui: &AppWindow, rows: Vec<AudioRow>) {
-    let has_page_rows = !rows.is_empty();
-    if ui.get_menu_has_page_rows() != has_page_rows {
-        ui.set_menu_has_page_rows(has_page_rows);
-    }
-    let existing = ui.get_rows();
-    if let Some(model) = existing.as_any().downcast_ref::<VecModel<AudioRow>>()
-        && model.row_count() == rows.len()
-        && rows.iter().enumerate().all(|(index, row)| {
-            model
-                .row_data(index)
-                .is_some_and(|current| current.id == row.id)
-        })
-    {
-        for (index, row) in rows.into_iter().enumerate() {
-            if model.row_data(index).as_ref() != Some(&row) {
-                model.set_row_data(index, row);
-            }
-        }
-        return;
-    }
-    ui.set_rows(ModelRc::new(VecModel::from(rows)));
+fn should_stop_on_focus_loss(
+    was_foreground: Option<bool>,
+    foreground: bool,
+    enabled: bool,
+    state: PlaybackState,
+    pending_play: bool,
+) -> bool {
+    enabled
+        && was_foreground == Some(true)
+        && !foreground
+        && (pending_play || matches!(state, PlaybackState::Playing | PlaybackState::Loading))
 }
 
 /// Retain the selected reload until its Load succeeds, so cancelled Play requests
@@ -6234,6 +8675,12 @@ fn scan_result_summary(
             progress.errors
         )
     };
+    let vendor =
+        audiolib_core::vendor_import::automatic_scan_summary(&progress.vendor_metadata, chinese);
+    if !vendor.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(&vendor);
+    }
     if full && (progress.errors > 0 || progress.state != audiolib_core::ScanState::Completed) {
         summary.push_str(if chinese {
             " · 本次未标记缺失文件"
@@ -6454,19 +8901,53 @@ fn playback_wave_file(status: &audiolib_audio::PlaybackStatus) -> Option<AudioFi
     if status.sample_rate == 0 || status.state == PlaybackState::Loading {
         return None;
     }
-    status.file_path.as_ref().map(|path| AudioFile {
-        file_path: path.to_string_lossy().into_owned(),
-        sample_rate: status.sample_rate,
-        channels: status.channels,
-        duration: status.duration,
-        ..Default::default()
+    status.file_path.as_ref().map(|path| {
+        AudioFile::from(audiolib_core::AudioFileData {
+            file_path: path.to_string_lossy().into_owned(),
+            sample_rate: status.sample_rate,
+            channels: status.channels,
+            duration: status.duration,
+            ..Default::default()
+        })
     })
+}
+
+/// Adapt imported Windows ASIO preferences to the default CoreAudio host on macOS.
+/// The persisted backend spelling stays compatible with existing settings files.
+pub(crate) fn platform_playback_config(playback: PlaybackConfig) -> PlaybackConfig {
+    playback_config_for_platform(playback, cfg!(target_os = "macos"))
+}
+
+fn playback_config_for_platform(mut playback: PlaybackConfig, macos: bool) -> PlaybackConfig {
+    if macos && playback.backend == AudioBackend::Asio {
+        playback.backend = AudioBackend::Wasapi;
+        playback.device_id = None;
+        playback.buffer_frames = 0;
+        playback.rate_policy = RatePolicy::DeviceDefault;
+    }
+    playback
+}
+
+fn backend_for_index(index: i32) -> AudioBackend {
+    if index == 1 && !cfg!(target_os = "macos") {
+        AudioBackend::Asio
+    } else {
+        AudioBackend::Wasapi
+    }
+}
+
+fn default_backend_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "CoreAudio"
+    } else {
+        "WASAPI"
+    }
 }
 
 fn output_summary(status: &audiolib_audio::PlaybackStatus) -> String {
     let output = match status.active_backend {
         Some(AudioBackend::Asio) => "ASIO",
-        Some(AudioBackend::Wasapi) => "WASAPI",
+        Some(AudioBackend::Wasapi) => default_backend_name(),
         None => "Output idle",
     };
     let pair = |value: Option<u16>| {
@@ -6493,16 +8974,16 @@ fn output_summary(status: &audiolib_audio::PlaybackStatus) -> String {
 // Keep the range anchor by file identity: a refreshed/sorted page must not reuse
 // an obsolete row index. Shift replaces the range; Ctrl+Shift extends it.
 fn update_row_selection(
-    visible_ids: &[i64],
+    visible: &[AudioFile],
     selected: &mut HashSet<i64>,
     anchor: &mut Option<i64>,
     index: usize,
     toggle: bool,
     range: bool,
 ) -> Option<i64> {
-    let &id = visible_ids.get(index)?;
+    let id = visible.get(index)?.id;
     if range {
-        let start = anchor.and_then(|id| visible_ids.iter().position(|&item| item == id));
+        let start = anchor.and_then(|id| visible.iter().position(|file| file.id == id));
         let start = start.unwrap_or_else(|| {
             *anchor = Some(id);
             index
@@ -6510,7 +8991,11 @@ fn update_row_selection(
         if !toggle {
             selected.clear();
         }
-        selected.extend(&visible_ids[start.min(index)..=start.max(index)]);
+        selected.extend(
+            visible[start.min(index)..=start.max(index)]
+                .iter()
+                .map(|file| file.id),
+        );
     } else {
         if toggle {
             if !selected.remove(&id) {
@@ -6605,16 +9090,39 @@ fn same_patch(left: &MetadataPatch, right: &MetadataPatch) -> bool {
 }
 
 fn present_file(ui: &AppWindow, file: &AudioFile) {
+    crate::detail_presentation::present(ui, file);
+    let album = file
+        .album_entity
+        .as_ref()
+        .map(|album| album.name.clone())
+        .unwrap_or_else(|| file.album.clone());
+    let identity = file.album_id.map(|id| id.to_string()).unwrap_or_default();
+    let directory = audiolib_db::source_parent_path_identity(&file.file_path);
+    let same_cover = !identity.is_empty()
+        && ui.get_selected_album_id().as_str() == identity
+        && ui.get_selected_artwork_directory().as_str() == directory;
     ui.set_selected_id(file.id.to_string().into());
     ui.set_has_selection(true);
     ui.set_selected_missing(file.missing);
     ui.set_selected_name(file.filename.clone().into());
     ui.set_selected_path(file.file_path.clone().into());
+    // Members retain pixels only within the same album and direct parent directory.
+    if !same_cover {
+        ui.set_album_cover_ready(false);
+        ui.set_album_cover(Image::default());
+    }
+    ui.set_selected_album(album.into());
+    ui.set_selected_album_id(identity.into());
+    ui.set_selected_artwork_directory(directory.into());
     ui.set_selected_format(
         format!(
-            "{:.1} kHz / {} bit / {} ch / {}",
+            "{:.1} kHz / {} / {} ch / {}",
             file.sample_rate as f64 / 1000.0,
-            file.bit_depth,
+            if file.bit_depth == 0 {
+                "—".to_owned()
+            } else {
+                format!("{} bit", file.bit_depth)
+            },
             file.channels,
             format_time(file.duration)
         )
@@ -6669,22 +9177,18 @@ fn apply_list_waveform(row: &mut AudioRow, cell: &ListWaveformCell, scale: f32) 
 }
 
 /// Publish worker results into the matching rows of the current model.
-fn publish_list_waveforms(ui: &AppWindow, cells: Vec<(i64, ListWaveformCell)>) {
+fn publish_list_waveforms(
+    ui: &AppWindow,
+    indices: &HashMap<i64, usize>,
+    cells: Vec<(i64, ListWaveformCell)>,
+) {
     let rows = ui.get_rows();
-    let Some(model) = rows.as_any().downcast_ref::<VecModel<AudioRow>>() else {
-        return;
-    };
     let scale = ui.window().scale_factor();
-    let cells: HashMap<String, ListWaveformCell> = cells
-        .into_iter()
-        .map(|(id, cell)| (id.to_string(), cell))
-        .collect();
-    for index in 0..model.row_count() {
-        if let Some(mut row) = model.row_data(index)
-            && let Some(cell) = cells.get(row.id.as_str())
-        {
-            apply_list_waveform(&mut row, cell, scale);
-            model.set_row_data(index, row);
+    for (id, cell) in cells {
+        if let Some(&index) = indices.get(&id) {
+            update_result_row(&rows, index, id, |row| {
+                apply_list_waveform(row, &cell, scale);
+            });
         }
     }
 }
@@ -6714,44 +9218,15 @@ impl ListWaveformHost for Controller {
     }
     fn deliver_list_waveforms(&self, generation: u64, cells: Vec<(i64, ListWaveformCell)>) {
         let service = self.list_waveforms.clone();
+        let indices = self.result_row_indices.clone();
         post(self.ui.clone(), move |ui| {
             if service.generation() == generation {
-                publish_list_waveforms(&ui, cells);
+                publish_list_waveforms(&ui, &indices.lock().unwrap(), cells);
             }
         });
     }
 }
 
-fn audio_row(file: &AudioFile) -> AudioRow {
-    let marker = file
-        .color
-        .as_deref()
-        .and_then(parse_color)
-        .unwrap_or(slint::Color::from_rgb_u8(51, 58, 69));
-    AudioRow {
-        id: file.id.to_string().into(),
-        file_path: file.file_path.clone().into(),
-        name: file.filename.clone().into(),
-        folder: Path::new(&file.file_path)
-            .parent()
-            .map_or(String::new(), |path| path.to_string_lossy().into_owned())
-            .into(),
-        duration: format!("{:.2}s", file.duration).into(),
-        format: format!(
-            "{:.1}k / {}b",
-            file.sample_rate as f64 / 1000.0,
-            file.bit_depth
-        )
-        .into(),
-        channels: file.channels.to_string().into(),
-        tags: audiolib_core::display_tags(&file.tags, &file.attributes).into(),
-        favorite: file.favorite,
-        missing: file.missing,
-        checked: false,
-        marker,
-        ..Default::default()
-    }
-}
 fn parse_color(value: &str) -> Option<slint::Color> {
     let value = value.strip_prefix('#')?;
     if value.len() != 6 {
@@ -6777,14 +9252,53 @@ pub(crate) fn zoom_waveform_at_pointer(
     fraction: f32,
     duration: f64,
 ) {
-    let start = f64::from(ui.get_view_start());
-    let end = f64::from(ui.get_view_end());
+    // Anchor to the range drawn under the pointer: a pending request's range,
+    // else the displayed image's own range.
+    let (mut start, mut end) = (ui.get_wave_target_start(), ui.get_wave_target_end());
+    if end <= start {
+        (start, end) = (ui.get_view_start(), ui.get_view_end());
+    }
+    let (start, end) = (f64::from(start), f64::from(end));
     if end <= start {
         return;
     }
     let fraction = f64::from(fraction).clamp(0.0, 1.0);
     let anchor = start + (end - start) * fraction;
     view.zoom_at_anchor(f64::from(factor), anchor, fraction, duration);
+}
+
+/// UI publication state advances only after a current playback snapshot is accepted.
+#[derive(Default)]
+struct PlaybackUiState {
+    audition: Option<AuditionSettings>,
+    error: Option<(u64, u64, Option<String>)>,
+    progress: PlaybackProgress,
+}
+
+/// Publish only the current audition's delayed wait hint, preserving general feedback.
+fn publish_audio_buffering_status(
+    ui: &AppWindow,
+    status: &audiolib_audio::PlaybackStatus,
+    delayed: bool,
+    protected: bool,
+) {
+    let text = if delayed
+        && status.buffering
+        && status.state == PlaybackState::Playing
+        && status.error.is_none()
+        && !protected
+    {
+        if ui.get_chinese() {
+            "正在缓冲音频…（网络较慢，数据到达后自动继续）"
+        } else {
+            "Buffering audio… (slow network; playback resumes by itself)"
+        }
+    } else {
+        ""
+    };
+    if ui.get_audio_buffering_status().as_str() != text {
+        ui.set_audio_buffering_status(text.into());
+    }
 }
 
 /// A transport discontinuity invalidates prediction even between two Playing snapshots.
@@ -6825,10 +9339,112 @@ pub(crate) fn publish_playback_progress(
     ui.set_play_end(format_time(status.duration).into());
 }
 
+/// Player-bar transport phase, see `AppWindow.playback-state`.
+fn playback_state_code(state: PlaybackState) -> i32 {
+    match state {
+        PlaybackState::Empty => 0,
+        PlaybackState::Loading => 1,
+        PlaybackState::Ready => 2,
+        PlaybackState::Playing => 3,
+        PlaybackState::Paused => 4,
+        PlaybackState::Stopped => 5,
+        PlaybackState::Ended => 6,
+        PlaybackState::Error => 7,
+    }
+}
+
+/// Publish the transport phase, playback error and output route that the player
+/// bar draws as state. `buffering` is the delayed network-starvation hint.
+pub(crate) fn publish_player_state(
+    ui: &AppWindow,
+    status: &audiolib_audio::PlaybackStatus,
+    buffering: bool,
+) {
+    ui.set_playback_state(playback_state_code(status.state));
+    ui.set_monitor_source_channels(i32::from(status.channels));
+    ui.set_monitor_output_channels(i32::from(status.output_channels));
+    let error = status.error.as_deref().unwrap_or_default();
+    if ui.get_playback_error().as_str() != error {
+        ui.set_playback_error(error.into());
+    }
+    ui.set_playback_buffering(buffering && status.state == PlaybackState::Playing);
+    let (backend, rate) = output_route(status);
+    if ui.get_output_backend().as_str() != backend {
+        ui.set_output_backend(backend.into());
+    }
+    if ui.get_output_rate().as_str() != rate {
+        ui.set_output_rate(rate.into());
+    }
+    ui.set_output_xruns(i32::try_from(status.underruns).unwrap_or(i32::MAX));
+}
+
+/// Active backend ("" while idle) and device rate, e.g. `("WASAPI", "48 kHz")`.
+fn output_route(status: &audiolib_audio::PlaybackStatus) -> (&'static str, String) {
+    let backend = match status.active_backend {
+        Some(AudioBackend::Asio) => "ASIO",
+        Some(AudioBackend::Wasapi) => default_backend_name(),
+        None => return ("", String::new()),
+    };
+    if status.device_sample_rate == 0 {
+        return (backend, String::new());
+    }
+    let khz = f64::from(status.device_sample_rate) / 1000.0;
+    let rate = if khz.fract() == 0.0 {
+        format!("{khz:.0} kHz")
+    } else {
+        format!("{khz:.1} kHz")
+    };
+    (backend, rate)
+}
+
+/// Publish the source range, zoom and ruler for the visible Waveform frame.
+pub(crate) fn publish_wave_target(ui: &AppWindow, view: WaveView, duration: f64) {
+    let (start, end) = view.range(duration);
+    ui.set_wave_target_start(start as f32);
+    ui.set_wave_target_end(end as f32);
+    ui.set_wave_zoom(view.zoom as f32);
+    ui.set_wave_scroll(view.scroll as f32);
+    let mut label_index = 0;
+    let ticks = ruler_marks(start, end)
+        .into_iter()
+        .map(|mark| {
+            let major = mark.label.is_some();
+            let tick = RulerTick {
+                fraction: mark.fraction as f32,
+                major,
+                label: mark.label.unwrap_or_default().into(),
+                label_index,
+            };
+            label_index += i32::from(major);
+            tick
+        })
+        .collect::<Vec<_>>();
+    ui.set_ruler_ticks(ModelRc::new(VecModel::from(ticks)));
+}
+
+/// Typed transform fields the engine would reject: bit 1 Pitch, bit 2 Rate.
+pub(crate) fn rejected_audition_fields(pitch: &str, rate: &str) -> i32 {
+    let valid = |settings: AuditionSettings| settings.validate().is_ok();
+    let pitch_ok = pitch.trim().parse::<f32>().is_ok_and(|pitch_semitones| {
+        valid(AuditionSettings {
+            pitch_semitones,
+            ..AuditionSettings::default()
+        })
+    });
+    let rate_ok = rate.trim().parse::<f32>().is_ok_and(|rate| {
+        valid(AuditionSettings {
+            rate,
+            ..AuditionSettings::default()
+        })
+    });
+    i32::from(!pitch_ok) | (i32::from(!rate_ok) << 1)
+}
+
 fn publish_audition(ui: &AppWindow, settings: AuditionSettings) {
     ui.set_pitch_text(format!("{:.2}", settings.pitch_semitones).into());
     ui.set_speed_text(format!("{:.2}", settings.rate).into());
     ui.set_audition_mono(settings.mono);
+    ui.set_audition_stereo_pair(settings.stereo_pair);
     ui.set_audition_repeat(settings.loop_enabled);
 }
 fn publish_volume(ui: &AppWindow, volume: f32) {
@@ -6950,6 +9566,63 @@ impl PlaybackHistoryTracker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn focus_loss_stops_active_or_pending_playback_after_leaving_this_app() {
+        assert!(should_stop_on_focus_loss(
+            Some(true),
+            false,
+            true,
+            PlaybackState::Playing,
+            false
+        ));
+        assert!(should_stop_on_focus_loss(
+            Some(true),
+            false,
+            true,
+            PlaybackState::Loading,
+            false
+        ));
+        for state in [
+            PlaybackState::Empty,
+            PlaybackState::Ready,
+            PlaybackState::Paused,
+            PlaybackState::Stopped,
+            PlaybackState::Ended,
+            PlaybackState::Error,
+        ] {
+            assert!(should_stop_on_focus_loss(
+                Some(true),
+                false,
+                true,
+                state,
+                true
+            ));
+            assert!(!should_stop_on_focus_loss(
+                Some(true),
+                false,
+                true,
+                state,
+                false
+            ));
+        }
+        for (previous, current, enabled, state) in [
+            (None, false, true, PlaybackState::Playing),
+            (Some(false), false, true, PlaybackState::Playing),
+            (Some(true), true, true, PlaybackState::Playing),
+            (Some(true), false, false, PlaybackState::Playing),
+        ] {
+            for pending_play in [false, true] {
+                assert!(!should_stop_on_focus_loss(
+                    previous,
+                    current,
+                    enabled,
+                    state,
+                    pending_play
+                ));
+            }
+        }
+    }
+
     /// Timers and loop exit work, but every cross-thread UI notification fails.
     /// This reproduces the lost close-completion path without a native user window.
     fn init_close_without_post_delivery() -> Arc<AtomicU64> {
@@ -7025,6 +9698,159 @@ mod tests {
         assert_eq!(reload_target(&mut pending, None), None);
     }
     use audiolib_audio::{WaveformData, WaveformPeak};
+
+    #[test]
+    fn presentation_refresh_retains_pending_selection_and_rejects_cleared_missing_waveform() {
+        i_slint_backend_testing::init_no_event_loop();
+        let root = tempfile::tempdir().unwrap();
+        let path_a = root.path().join("A.wav");
+        let path_b = root.path().join("B.wav");
+        std::fs::write(&path_a, tiny_pcm_wav()).unwrap();
+        std::fs::write(&path_b, tiny_pcm_wav()).unwrap();
+        let provider = Arc::new(SqliteProvider::open(&root.path().join("library.db")).unwrap());
+        let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
+        // Load establishes the retained engine source without opening an output
+        // device or playing sound. B's Load is deliberately still pending below.
+        let loaded = engine
+            .handle()
+            .send_and_wait(AudioCommand::Load(path_a.clone()), Duration::from_secs(4))
+            .unwrap();
+        assert_eq!(loaded.state, PlaybackState::Ready);
+        let ui = AppWindow::new().unwrap();
+        let controller = Controller::new(
+            &ui,
+            provider,
+            engine.handle(),
+            AppConfig::load_in(root.path().join("preferences")).unwrap(),
+            PlaybackConfig::default(),
+        );
+        // Let external-playback discovery baseline A before staging B. Otherwise
+        // the poller's first observation could race this deliberately pending view.
+        let baseline = Instant::now();
+        while controller.wave_view.lock().unwrap().0 != path_a.to_string_lossy() {
+            assert!(
+                baseline.elapsed() < Duration::from_secs(2),
+                "A was not baselined"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let file_b = AudioFile::from(audiolib_core::AudioFileData {
+            id: 20,
+            filename: "B.wav".into(),
+            file_path: path_b.to_string_lossy().into_owned(),
+            sample_rate: loaded.sample_rate,
+            channels: loaded.channels,
+            duration: loaded.duration,
+            ..Default::default()
+        });
+        *controller.selected.lock().unwrap() = Some(file_b.clone());
+        present_file(&ui, &file_b);
+        controller.mark_audio_reload(file_b.id);
+        *controller.wave_view.lock().unwrap() = (
+            file_b.file_path.clone(),
+            WaveView {
+                zoom: 4.0,
+                scroll: 0.25,
+                ..Default::default()
+            },
+        );
+        ui.set_waveform_ready(false);
+        ui.invoke_theme_requested(crate::theme::theme_index(STUDIO_THEME));
+        let assert_b_view = || {
+            let state = controller.wave_view.lock().unwrap();
+            assert_eq!(state.0, file_b.file_path);
+            assert_eq!((state.1.zoom, state.1.scroll), (4.0, 0.25));
+        };
+        assert_b_view();
+        ui.invoke_waveform_resize_requested(480, 72);
+        assert_b_view();
+        // Presentation controls must keep the same pending B, just like a theme
+        // or size refresh, even though the engine is still reporting A.
+        ui.invoke_waveform_zoom_requested(2.0);
+        assert_eq!(controller.wave_view.lock().unwrap().0, file_b.file_path);
+        ui.invoke_waveform_wheel_zoom_requested(2.0, 0.5);
+        assert_eq!(controller.wave_view.lock().unwrap().0, file_b.file_path);
+        ui.invoke_waveform_pan_requested(0.4);
+        assert_eq!(controller.wave_view.lock().unwrap().0, file_b.file_path);
+        ui.invoke_peak_style_requested();
+        assert_eq!(controller.wave_view.lock().unwrap().0, file_b.file_path);
+        assert_eq!(
+            engine.handle().status().file_path.as_deref(),
+            Some(path_a.as_path())
+        );
+
+        // A missing B clears a formerly displayed A but leaves A loaded. Neither
+        // theme entry nor a presenter resize may start a fresh A render.
+        let mut missing_b = file_b.clone();
+        missing_b.missing = true;
+        *controller.selected.lock().unwrap() = Some(missing_b.clone());
+        present_file(&ui, &missing_b);
+        *controller.wave_view.lock().unwrap() =
+            (path_a.to_string_lossy().into_owned(), WaveView::default());
+        controller.invalidate_waveform();
+        ui.set_waveform_ready(false);
+        ui.set_waveform_image(Image::default());
+        ui.set_waveform_mask(Image::default());
+        let generation = controller.waveform_generation.load(Ordering::Acquire);
+        ui.invoke_theme_requested(crate::theme::theme_index(
+            audiolib_core::config::DEFAULT_THEME,
+        ));
+        ui.invoke_theme_requested(crate::theme::theme_index(STUDIO_THEME));
+        ui.invoke_waveform_resize_requested(500, 84);
+        ui.invoke_waveform_zoom_requested(2.0);
+        ui.invoke_waveform_wheel_zoom_requested(2.0, 0.5);
+        ui.invoke_waveform_pan_requested(0.5);
+        ui.invoke_peak_style_requested();
+        assert_eq!(
+            controller.waveform_generation.load(Ordering::Acquire),
+            generation
+        );
+        assert!(ui.get_selected_missing());
+        assert!(!ui.get_waveform_ready());
+        assert_eq!(ui.get_waveform_image().size().width, 0);
+        assert_eq!(ui.get_waveform_mask().size().width, 0);
+
+        // A genuine external audition already owning the viewport remains the
+        // refresh source even when the inspector points at another valid record.
+        *controller.selected.lock().unwrap() = Some(file_b.clone());
+        *controller.audio_reload.lock().unwrap() = None;
+        *controller.waveform_cancel.lock().unwrap() = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            controller
+                .waveform_refresh_file(&loaded, true)
+                .unwrap()
+                .file_path,
+            path_a.to_string_lossy()
+        );
+        let remote_file = AudioFile::from(audiolib_core::AudioFileData {
+            id: 70,
+            file_path: "Z:/Server/Original.wav".into(),
+            ..file_b.into_data()
+        });
+        controller.set_remote_wave_file_for_test(path_a.clone(), remote_file.clone());
+        controller.remote_mode.store(true, Ordering::Release);
+        controller.wave_view.lock().unwrap().0 = remote_file.file_path.clone();
+        assert_eq!(
+            controller
+                .waveform_refresh_file(&loaded, true)
+                .unwrap()
+                .file_path,
+            remote_file.file_path
+        );
+        controller.remote_mode.store(false, Ordering::Release);
+        // A source/library reset invalidates the old viewport even though the
+        // engine still reports A. A presentation change must not re-admit it.
+        *controller.selected.lock().unwrap() = None;
+        controller.wave_view.lock().unwrap().0 = path_a.to_string_lossy().into_owned();
+        controller.invalidate_waveform();
+        assert!(controller.waveform_refresh_file(&loaded, false).is_none());
+        *controller.waveform_cancel.lock().unwrap() = Arc::new(AtomicBool::new(false));
+        controller
+            .removed_audio_generation
+            .store(loaded.generation, Ordering::Release);
+        assert!(controller.waveform_refresh_file(&loaded, true).is_none());
+        controller.shutdown();
+    }
 
     #[test]
     fn missing_selection_rejects_queued_and_late_waveform_partials() {
@@ -7111,13 +9937,8 @@ mod tests {
         );
         *controller.selected.lock().unwrap() = Some(present.clone());
         present_file(&ui, present);
-        let job = WaveJob {
-            path: PathBuf::from(&present.file_path),
-            remote_id: Some(present.id),
-            sample_rate: 48000,
-            frames: 1,
-            start_frame: 0,
-            end_frame: 1,
+        let mut job = WaveJob {
+            source: waveform_selection::WaveSource::capture(&controller, present),
             duration: present.duration,
             view: WaveView::default(),
             generation: controller.waveform_generation.load(Ordering::Acquire),
@@ -7156,6 +9977,19 @@ mod tests {
                     }
                     match observed.get() {
                         0 if ui.get_waveform_ready() => {
+                            if ui.get_waveform_mask().size().width != 0 {
+                                return Err("Default presentation retained a Studio mask".into());
+                            }
+                            // The real theme callback must refresh an idle selected
+                            // Waveform; no transport tick or new selection is needed.
+                            ui.invoke_theme_requested(crate::theme::theme_index(STUDIO_THEME));
+                            observed.set(4);
+                        }
+                        4 if ui.get_waveform_ready()
+                            && ui.get_waveform_mask().size().width != 0 =>
+                        {
+                            job.generation = c.waveform_generation.load(Ordering::Acquire);
+                            job.cancel = c.waveform_cancel.lock().unwrap().clone();
                             // This callback is queued with the old valid generation.
                             c.publish_waveform(&job, &data, 0.75);
                             c.select_id(missing_id, false);
@@ -7169,7 +10003,10 @@ mod tests {
                             observed.set(1);
                         }
                         1 if ui.get_selected_id() == missing_id.to_string() => {
-                            if !ui.get_selected_missing() || ui.get_waveform_ready() {
+                            if !ui.get_selected_missing()
+                                || ui.get_waveform_ready()
+                                || ui.get_waveform_mask().size().width != 0
+                            {
                                 return Err(
                                     "Missing selection retained the previous Waveform".into()
                                 );
@@ -7181,6 +10018,7 @@ mod tests {
                         2 => {
                             if ui.get_waveform_ready()
                                 || ui.get_waveform_image().size().width != 0
+                                || ui.get_waveform_mask().size().width != 0
                                 || !ui.get_selected_missing()
                             {
                                 return Err(
@@ -7218,6 +10056,18 @@ mod tests {
     #[test]
     fn row_multiselection_toggles_ranges_and_reanchors_after_page_changes() {
         let ids = [10, 20, 30, 40, 50];
+        let files = |ids: &[i64]| {
+            ids.iter()
+                .map(|&id| {
+                    audiolib_core::AudioFileData {
+                        id,
+                        ..Default::default()
+                    }
+                    .into()
+                })
+                .collect::<Vec<AudioFile>>()
+        };
+        let records = files(&ids);
         let mut selected = HashSet::new();
         let mut anchor = None;
         for (index, toggle, range, expected) in [
@@ -7232,14 +10082,28 @@ mod tests {
             (0, true, false, vec![10]),
         ] {
             assert_eq!(
-                update_row_selection(&ids, &mut selected, &mut anchor, index, toggle, range),
+                update_row_selection(&records, &mut selected, &mut anchor, index, toggle, range),
                 Some(ids[index])
             );
             assert_eq!(selected, expected.into_iter().collect());
         }
-        update_row_selection(&[30, 10, 20], &mut selected, &mut anchor, 2, false, true);
+        update_row_selection(
+            &files(&[30, 10, 20]),
+            &mut selected,
+            &mut anchor,
+            2,
+            false,
+            true,
+        );
         assert_eq!(selected, HashSet::from([10, 20]));
-        update_row_selection(&[50, 60], &mut selected, &mut anchor, 1, false, true);
+        update_row_selection(
+            &files(&[50, 60]),
+            &mut selected,
+            &mut anchor,
+            1,
+            false,
+            true,
+        );
         assert_eq!(selected, HashSet::from([60]));
         assert_eq!(anchor, Some(60));
         assert_eq!(
@@ -7332,7 +10196,8 @@ mod tests {
             .next()
             .unwrap();
         favorite.mock_single_click(PointerEventButton::Left);
-        assert!(ui.get_edit_favorite() && ui.get_metadata_dirty());
+        assert!(ui.get_edit_favorite());
+        assert!(!ui.get_metadata_dirty());
         favorite.invoke_accessible_default_action();
         assert!(!ui.get_edit_favorite());
 
@@ -7341,30 +10206,21 @@ mod tests {
             let transformed = transformed.clone();
             move |pitch, _, _, _| transformed.set(pitch == "7.00")
         });
-        let pitch = ElementHandle::find_by_accessible_label(
-            &ui,
-            "Pitch semitones, applied on Enter or focus loss",
-        )
-        .next()
-        .unwrap();
-        let rate = ElementHandle::find_by_accessible_label(
-            &ui,
-            "Pitch-preserving speed, applied on Enter or focus loss",
-        )
-        .next()
-        .unwrap();
+        let pitch = ElementHandle::find_by_accessible_label(&ui, "Adjust pitch")
+            .next()
+            .unwrap();
+        let rate = ElementHandle::find_by_accessible_label(&ui, "Adjust speed")
+            .next()
+            .unwrap();
         assert!(
             pitch.absolute_position().x + pitch.size().width <= rate.absolute_position().x,
             "Narrow input paint and hit regions must not overlap the next field"
         );
-        pitch.set_accessible_value("7.00");
         pitch.mock_single_click(PointerEventButton::Left);
-        ui.window().dispatch_event(WindowEvent::KeyPressed {
-            text: Key::Return.into(),
-        });
-        ui.window().dispatch_event(WindowEvent::KeyReleased {
-            text: Key::Return.into(),
-        });
+        let cents = ElementHandle::find_by_accessible_label(&ui, "Adjust pitch")
+            .find(|item| item.accessible_value_minimum() == Some(-2400.0))
+            .expect("pitch slider in the open popup");
+        cents.set_accessible_value("700");
         assert!(transformed.get());
         ui.hide().unwrap();
     }
@@ -7568,6 +10424,9 @@ mod tests {
     #[test]
     #[ignore = "helper invoked by the close-grace regression in an isolated process"]
     fn child_close_finishes_within_remote_grace() {
+        // This child polls close completion without running a native event loop.
+        // Keep UI notifications unavailable, as in the other close-drain fixtures.
+        let _rejected = init_close_without_post_delivery();
         let root = std::env::temp_dir().join(format!(
             "audiolib-desktop-close-grace-{}-{}",
             std::process::id(),
@@ -7861,19 +10720,26 @@ mod tests {
             language: "en".into(),
             playback: serde_json::to_value(&playback).unwrap(),
             audition_play_on_single_click: false,
+            stop_playback_on_focus_loss: false,
             play_history_limit: audiolib_core::config::PLAY_HISTORY_LIMIT_PER_LIBRARY,
+            show_album_artwork: true,
+            pregenerate_album_artwork: false,
+            slice_export_directory: None,
             max_search_tasks: 6,
             pregenerate_list_waveforms: false,
             hold_list_waveform_batches_after_audition: false,
             ui_scale_percent: 0,
             theme: audiolib_core::config::DEFAULT_THEME.into(),
+            appearance: Default::default(),
             ui_font_size: audiolib_core::config::DEFAULT_FONT_SIZE,
             list_font_size: audiolib_core::config::DEFAULT_FONT_SIZE,
             audio_table: Default::default(),
+            spectral_peaks: Default::default(),
             window_layout: Default::default(),
             allowed_scan_roots: Vec::new(),
             data_source: Default::default(),
             data_source_fallback: None,
+            search_scope: "all".into(),
         };
         config.save().unwrap();
         let engine = audiolib_audio::AudioEngine::new(playback.clone()).unwrap();
@@ -7883,6 +10749,11 @@ mod tests {
         present_file(&ui, &file);
         ui.set_edit_notes("draft retained after failed close".into());
         ui.set_metadata_dirty(true);
+        // Close interrupts folder rollup before this drain. A failed save must
+        // clear that flag; the retry below must not inherit a sticky interrupt.
+        let finish_interrupt = ScanCancellation::default();
+        *controller.scan_cancel.lock().unwrap() = Some(finish_interrupt.clone());
+        let failed_close_scan = finish_interrupt;
         // Real cross-instance administration exclusion rejects the first save.
         // Release only after the UI has consumed the failed close completion.
         let lease = std::fs::OpenOptions::new()
@@ -7936,6 +10807,17 @@ mod tests {
                     slint::quit_event_loop().unwrap();
                     return;
                 }
+                if failed_close_scan.is_interrupted() || failed_close_scan.is_cancelled() {
+                    *errors.borrow_mut() = Some(
+                        "Failed close left the scan finish interrupt set, so a later rollup would abort"
+                            .into(),
+                    );
+                    slint::quit_event_loop().unwrap();
+                    return;
+                }
+                // The simulated scan never reaches finish. Drop it before the
+                // successful retry, which would otherwise wait on this token.
+                *c.scan_cancel.lock().unwrap() = None;
                 retry_lease.borrow_mut().take().unwrap().unlock().unwrap();
                 observed_retry.set(true);
                 c.request_close(&ui);
@@ -8523,6 +11405,43 @@ mod tests {
     }
 
     #[test]
+    fn local_scan_root_rows_flag_missing_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "audiolib-desktop-scan-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let missing = root.join("does-not-exist");
+        let rows = Controller::local_scan_root_rows(&[
+            Folder {
+                id: 1,
+                path: root.to_string_lossy().into_owned(),
+                name: "present".into(),
+                parent_id: None,
+                file_count: 4,
+            },
+            Folder {
+                id: 2,
+                path: missing.to_string_lossy().into_owned(),
+                name: "gone".into(),
+                parent_id: None,
+                file_count: 0,
+            },
+        ]);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name.as_str(), "present");
+        assert_eq!(rows[0].file_count.as_str(), "4");
+        assert!(!rows[0].invalid, "existing directory must be valid");
+        assert_eq!(rows[1].name.as_str(), "gone");
+        assert!(rows[1].invalid, "missing directory must be invalid");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn library_management_drains_drafts_before_batch_switch_and_close() {
         i_slint_backend_testing::init_integration_test_with_system_time();
         let root = std::env::temp_dir().join(format!(
@@ -8590,7 +11509,7 @@ mod tests {
         )
         .unwrap();
         ui.set_selected_folder_path("previous folder".into());
-        controller.select_folder_id(a.folders(None).unwrap()[0].id);
+        controller.navigate_index(SidebarIndex::Folder(a.folders(None).unwrap()[0].id));
         assert_eq!(ui.get_selected_folder_path(), "");
         ui.set_edit_notes("draft before batch".into());
         ui.set_metadata_dirty(true);
@@ -8755,10 +11674,10 @@ mod tests {
     }
 
     fn saved_file(job: &MetadataJob) -> AudioFile {
-        let mut file = AudioFile {
+        let mut file = AudioFile::from(audiolib_core::AudioFileData {
             id: job.id,
             ..Default::default()
-        };
+        });
         if let MetadataWrite::Draft(draft) = &job.write {
             apply_metadata_patch(&mut file, &draft.patch);
         }
@@ -8824,10 +11743,10 @@ mod tests {
         state.complete(&next, &Ok(saved_file(&next)));
         assert_eq!(state.completed, next_barrier);
         let (file, dirty) = state.for_display(
-            &AudioFile {
+            &AudioFile::from(audiolib_core::AudioFileData {
                 id: 1,
                 ..Default::default()
-            },
+            }),
             barrier,
         );
         assert_eq!(file.tags, "library B");
@@ -8854,11 +11773,11 @@ mod tests {
     #[test]
     fn returning_to_a_file_preserves_its_draft_and_a_late_save_overrides_a_stale_read() {
         let mut state = MetadataState::default();
-        let stale_a = AudioFile {
+        let stale_a = AudioFile::from(audiolib_core::AudioFileData {
             id: 1,
             tags: "old database value".into(),
             ..Default::default()
-        };
+        });
         state.edit(1, annotation("new A", "pending A"));
         state.enqueue_draft(1).unwrap();
         let pending_a = state.next().unwrap();
@@ -8920,20 +11839,20 @@ mod tests {
         let mut state = MetadataState::default();
         present_file(
             &ui,
-            &AudioFile {
+            &AudioFile::from(audiolib_core::AudioFileData {
                 id: 1,
                 filename: "A.wav".into(),
                 ..Default::default()
-            },
+            }),
         );
         ui.set_edit_tags("A draft".into());
         ui.set_metadata_dirty(true);
         // B's background read has finished, but B's event-loop publication has not.
-        let background_b = AudioFile {
+        let background_b = AudioFile::from(audiolib_core::AudioFileData {
             id: 2,
             filename: "B.wav".into(),
             ..Default::default()
-        };
+        });
         capture_editor_draft(&mut state, &ui);
         capture_editor_draft(&mut state, &ui);
         assert!(state.drafts.contains_key(&1));
@@ -8978,7 +11897,7 @@ mod tests {
         };
         let text = output_summary(&fallback);
         assert!(
-            text.contains("WASAPI")
+            text.contains(default_backend_name())
                 && text.contains("src 3/4 → out 1/2")
                 && text.contains("resampling")
         );
@@ -8987,16 +11906,95 @@ mod tests {
     }
 
     #[test]
+    fn output_route_names_the_active_backend_and_device_rate() {
+        let idle = audiolib_audio::PlaybackStatus::default();
+        assert_eq!(output_route(&idle), ("", String::new()));
+        let mut status = audiolib_audio::PlaybackStatus {
+            active_backend: Some(AudioBackend::Asio),
+            device_sample_rate: 48_000,
+            ..Default::default()
+        };
+        assert_eq!(output_route(&status), ("ASIO", "48 kHz".to_string()));
+        status.active_backend = Some(AudioBackend::Wasapi);
+        status.device_sample_rate = 44_100;
+        assert_eq!(
+            output_route(&status),
+            (default_backend_name(), "44.1 kHz".to_string())
+        );
+    }
+
+    #[test]
+    fn rejected_audition_fields_name_each_invalid_input() {
+        assert_eq!(rejected_audition_fields("0.00", "1.00"), 0);
+        assert_eq!(rejected_audition_fields(" -24 ", "4"), 0);
+        assert_eq!(rejected_audition_fields("25", "1.00"), 1);
+        assert_eq!(rejected_audition_fields("abc", "1.00"), 1);
+        assert_eq!(rejected_audition_fields("0", "0.2"), 2);
+        assert_eq!(rejected_audition_fields("NaN", "inf"), 3);
+    }
+
+    #[test]
+    fn imported_asio_preferences_keep_user_controls_when_adapted_to_coreaudio() {
+        let playback = PlaybackConfig {
+            backend: AudioBackend::Asio,
+            device_id: Some("windows-driver".into()),
+            buffer_frames: 128,
+            rate_policy: RatePolicy::Native,
+            volume: 0.35,
+            output_pair: 2,
+            source_pair: 1,
+            audition: AuditionSettings {
+                pitch_semitones: 3.0,
+                rate: 0.75,
+                mono: true,
+                stereo_pair: false,
+                loop_enabled: true,
+            },
+        };
+        let expected = serde_json::to_value(&playback).unwrap();
+        assert_eq!(
+            serde_json::to_value(playback_config_for_platform(playback.clone(), false)).unwrap(),
+            expected
+        );
+        let adapted = playback_config_for_platform(playback.clone(), true);
+        assert_eq!(adapted.backend, AudioBackend::Wasapi);
+        assert_eq!(adapted.device_id, None);
+        assert_eq!(adapted.buffer_frames, 0);
+        assert_eq!(adapted.rate_policy, RatePolicy::DeviceDefault);
+        assert_eq!(adapted.volume, playback.volume);
+        assert_eq!(adapted.output_pair, playback.output_pair);
+        assert_eq!(adapted.source_pair, playback.source_pair);
+        assert_eq!(
+            serde_json::to_value(adapted.audition).unwrap(),
+            serde_json::to_value(playback.audition).unwrap()
+        );
+    }
+
+    #[test]
+    fn macos_default_host_preferences_are_not_rewritten() {
+        let playback = PlaybackConfig {
+            device_id: Some("coreaudio-device".into()),
+            buffer_frames: 256,
+            volume: 0.4,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(playback_config_for_platform(playback.clone(), true)).unwrap(),
+            serde_json::to_value(playback).unwrap()
+        );
+    }
+
+    #[test]
     fn inspector_drafts_allow_legacy_colors_without_submitting_them() {
         i_slint_backend_testing::init_no_event_loop();
         let ui = AppWindow::new().unwrap();
         present_file(
             &ui,
-            &AudioFile {
+            &AudioFile::from(audiolib_core::AudioFileData {
                 id: 42,
                 color: Some("legacy-blue".into()),
                 ..Default::default()
-            },
+            }),
         );
         ui.set_edit_favorite(true);
         ui.set_metadata_dirty(true);
@@ -9060,7 +12058,7 @@ mod tests {
             samples_per_pixel: 2,
             peaks: vec![vec![peak(241.0); 4], vec![peak(36.0); 4]],
         };
-        let pixels = render_waveform(
+        let pixels = crate::waveform_view::render_waveform(
             &data,
             4,
             20,
@@ -9075,5 +12073,281 @@ mod tests {
         assert_eq!(pixel(2, 15), [255, 0, 24, 255]);
         assert_eq!(pixel(2, 10), [132, 144, 148, 255]);
         assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn scan_completion_while_library_open_survives_rejected_posts() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller::tests::child_scan_completion_while_library_open_survives_rejected_posts",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "Rejected-post scan completion regression failed: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    #[test]
+    #[ignore = "helper invoked by the rejected-post scan completion regression"]
+    fn child_scan_completion_while_library_open_survives_rejected_posts() {
+        let rejected = init_close_without_post_delivery();
+        let root = std::env::temp_dir().join(format!(
+            "audiolib-desktop-scan-reject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sounds = root.join("sounds");
+        std::fs::create_dir_all(&sounds).unwrap();
+        let provider = Arc::new(SqliteProvider::open(&root.join("library.db")).unwrap());
+        let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
+        config.language = "cn".into();
+        config.pregenerate_list_waveforms = false;
+        let controller = Controller::new(
+            &ui,
+            provider,
+            engine.handle(),
+            config,
+            PlaybackConfig::default(),
+        );
+        ui.invoke_open_library(0);
+        assert!(ui.get_library_visible());
+        let started = Instant::now();
+        controller.scan_with_validator(sounds, audiolib_core::validate_scan_root);
+        assert!(ui.get_scanning());
+        let failure = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let errors = failure.clone();
+        let cleared = std::rc::Rc::new(std::cell::Cell::new(false));
+        let saw_clear = cleared.clone();
+        let c = controller.clone();
+        let window = ui.as_weak();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                if started.elapsed() > Duration::from_secs(8) {
+                    *errors.borrow_mut() =
+                        Some("Scan chrome stayed up or close did not finish".into());
+                    slint::quit_event_loop().ok();
+                    return;
+                }
+                let Some(ui) = window.upgrade() else { return };
+                if !saw_clear.get() {
+                    if ui.get_scanning() || !ui.get_library_visible() {
+                        return;
+                    }
+                    if !ui.get_scan_summary().contains("已取消，未开始扫描") {
+                        *errors.borrow_mut() = Some(format!(
+                            "Unexpected scan summary: {}",
+                            ui.get_scan_summary()
+                        ));
+                        slint::quit_event_loop().ok();
+                        return;
+                    }
+                    if started.elapsed() > Duration::from_secs(2) {
+                        *errors.borrow_mut() = Some(
+                            "Admission waited instead of failing with the rejected post".into(),
+                        );
+                        slint::quit_event_loop().ok();
+                        return;
+                    }
+                    saw_clear.set(true);
+                    c.request_close(&ui);
+                    return;
+                }
+                if !ui.window().is_visible() {
+                    slint::quit_event_loop().ok();
+                }
+            },
+        );
+        ui.show().unwrap();
+        slint::run_event_loop().unwrap();
+        timer.stop();
+        let hidden = !ui.window().is_visible();
+        let scanning = ui.get_scanning();
+        controller.shutdown();
+        ui.hide().ok();
+        assert!(failure.borrow().is_none(), "{:?}", failure.borrow());
+        assert!(cleared.get(), "scan chrome was not cleared");
+        assert!(hidden, "close stayed on the saving overlay");
+        assert!(!scanning);
+        assert!(rejected.load(Ordering::Acquire) > 0);
+        drop(controller);
+        drop(engine);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn scan_completion_clears_chrome_while_library_stays_open() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller::tests::child_scan_completion_clears_chrome_while_library_stays_open",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "Open-library scan completion regression failed: {}\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+
+    #[test]
+    #[ignore = "helper invoked by the open-library scan completion regression"]
+    fn child_scan_completion_clears_chrome_while_library_stays_open() {
+        i_slint_backend_testing::init_integration_test_with_system_time();
+        let root = std::env::temp_dir().join(format!(
+            "audiolib-desktop-scan-library-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sounds = root.join("sounds");
+        std::fs::create_dir_all(&sounds).unwrap();
+        std::fs::write(sounds.join("tone.wav"), tiny_pcm_wav()).unwrap();
+        let provider = Arc::new(SqliteProvider::open(&root.join("library.db")).unwrap());
+        ScanService::new(provider.clone())
+            .scan(
+                &sounds,
+                &ScanOptions::default(),
+                &ScanCancellation::default(),
+                |_| {},
+            )
+            .unwrap();
+        let engine = audiolib_audio::AudioEngine::new(PlaybackConfig::default()).unwrap();
+        let ui = AppWindow::new().unwrap();
+        let mut config = AppConfig::load_in(root.join("preferences")).unwrap();
+        config.language = "cn".into();
+        config.pregenerate_list_waveforms = false;
+        let controller = Controller::new(
+            &ui,
+            provider,
+            engine.handle(),
+            config,
+            PlaybackConfig::default(),
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        controller.scan_with_validator(sounds, move |path, roots| {
+            release_rx
+                .recv_timeout(Duration::from_secs(8))
+                .map_err(|_| audiolib_core::Error::Busy("Manage Library was not opened".into()))?;
+            audiolib_core::validate_scan_root(path, roots)
+        });
+        assert!(ui.get_scanning());
+        let failure = std::rc::Rc::new(std::cell::RefCell::new(None::<String>));
+        let errors = failure.clone();
+        let stage = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let observed = stage.clone();
+        let c = controller.clone();
+        let window = ui.as_weak();
+        let started = Instant::now();
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(20),
+            move || {
+                if started.elapsed() > Duration::from_secs(12) {
+                    *errors.borrow_mut() = Some(format!(
+                        "Library-open scan did not settle at stage {}",
+                        observed.get()
+                    ));
+                    slint::quit_event_loop().ok();
+                    return;
+                }
+                let Some(ui) = window.upgrade() else { return };
+                match observed.get() {
+                    0 if ui.get_scanning() => {
+                        ui.invoke_open_library(0);
+                        if !ui.get_library_visible() {
+                            *errors.borrow_mut() =
+                                Some("Manage Library did not open during the scan".into());
+                            slint::quit_event_loop().ok();
+                            return;
+                        }
+                        release_tx.send(()).ok();
+                        observed.set(1);
+                    }
+                    1 if !ui.get_scanning() && ui.get_scan_summary().contains("增量扫描已完成") =>
+                    {
+                        if !ui.get_library_visible() || c.scan_cancel.lock().unwrap().is_some() {
+                            *errors.borrow_mut() = Some(
+                                "Completed scan left its token or closed the library early".into(),
+                            );
+                            slint::quit_event_loop().ok();
+                            return;
+                        }
+                        ui.invoke_close_library_manager();
+                        if ui.get_library_visible() || ui.get_scanning() {
+                            *errors.borrow_mut() = Some(
+                                "Closing Manage Library left scan chrome or the manager open"
+                                    .into(),
+                            );
+                            slint::quit_event_loop().ok();
+                            return;
+                        }
+                        c.request_close(&ui);
+                        observed.set(2);
+                    }
+                    2 if !ui.window().is_visible() => {
+                        observed.set(3);
+                        slint::quit_event_loop().ok();
+                    }
+                    _ => {}
+                }
+            },
+        );
+        ui.show().unwrap();
+        slint::run_event_loop().unwrap();
+        timer.stop();
+        let hidden = !ui.window().is_visible();
+        let scanning = ui.get_scanning();
+        controller.shutdown();
+        ui.hide().ok();
+        assert!(failure.borrow().is_none(), "{:?}", failure.borrow());
+        // Close hides the window and quits the loop from its own timer, which can
+        // run before this test timer records the final stage.
+        assert!(stage.get() >= 2, "stage {}", stage.get());
+        assert!(hidden && !scanning);
+        drop(controller);
+        drop(engine);
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    fn tiny_pcm_wav() -> Vec<u8> {
+        let mut wav = Vec::new();
+        wav.extend(b"RIFF");
+        wav.extend(38u32.to_le_bytes());
+        wav.extend(b"WAVEfmt ");
+        wav.extend(16u32.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(1u16.to_le_bytes());
+        wav.extend(48000u32.to_le_bytes());
+        wav.extend(96000u32.to_le_bytes());
+        wav.extend(2u16.to_le_bytes());
+        wav.extend(16u16.to_le_bytes());
+        wav.extend(b"data");
+        wav.extend(2u32.to_le_bytes());
+        wav.extend(0i16.to_le_bytes());
+        wav
     }
 }

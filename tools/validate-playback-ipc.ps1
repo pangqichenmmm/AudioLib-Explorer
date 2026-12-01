@@ -1,10 +1,23 @@
 # tools/validate-playback-ipc.ps1
 [CmdletBinding()]
-param([string]$BinaryDirectory = 'target/x86_64-pc-windows-msvc/release', [switch]$CleanCheckout)
+param([string]$BinaryDirectory, [switch]$CleanCheckout)
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'console-utf8.ps1')
 try {
+. (Join-Path $PSScriptRoot 'native-desktop-window.ps1')
+if (!('AudioLibPlaybackCloseNative' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class AudioLibPlaybackCloseNative {
+    [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+}
+'@
+}
 $taskRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+. (Join-Path $PSScriptRoot 'build-cache.ps1')
+if (!$BinaryDirectory) { $BinaryDirectory = Join-Path (Get-AudioLibTargetDirectory $taskRoot) 'x86_64-pc-windows-msvc/release' }
 $binaryRoot = if ([IO.Path]::IsPathRooted($BinaryDirectory)) { $BinaryDirectory } else { Join-Path $taskRoot $BinaryDirectory }
 $cli = Join-Path $binaryRoot 'AudioLibCli.exe'
 $desktop = Join-Path $binaryRoot 'AudioLibExplorer.exe'
@@ -136,7 +149,15 @@ function Close-OwnedDesktop($Process) {
     if (!$Process) { return $true }
     $Process.Refresh()
     if (!$Process.HasExited) {
-        $null = $Process.CloseMainWindow()
+        $window = [AudioLibDesktopWindowSelector]::FindApplicationWindow($Process.Id)
+        if ($window -eq [IntPtr]::Zero) {
+            $Process.Refresh()
+            if ($Process.HasExited) { return $true }
+            Write-Warning "Owned test process $($Process.Id) has no visible application window; it and its temporary data are retained."
+            return $false
+        }
+        [AudioLibDesktopWindowSelector]::AssertApplicationWindow($window,$Process.Id)
+        if (![AudioLibPlaybackCloseNative]::PostMessage($window,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)) { return $false }
         if (!$Process.WaitForExit(25000)) { return $false }
     }
     return $true
@@ -154,12 +175,12 @@ function Remove-OwnedTemporaryRoot {
     Remove-Item -LiteralPath $resolvedRoot -Recurse -Force
 }
 try {
-    $absent = (& $cli status | Out-String) | ConvertFrom-Json
-    if ($absent.success) { throw 'Close the existing desktop instance before this isolated playback test.' }
-    $checks.Add('absent desktop returns explicit failure')
     New-Item -ItemType Directory -Path $testRoot | Out-Null
     $env:AUDIOLIB_DATA_DIR = Join-Path $testRoot 'userdata'
     New-Item -ItemType Directory -Path $env:AUDIOLIB_DATA_DIR | Out-Null
+    $absent = (& $cli status | Out-String) | ConvertFrom-Json
+    if ($absent.success) { throw 'The empty test profile unexpectedly reached a desktop instance.' }
+    $checks.Add('absent desktop returns explicit failure')
     $libraryPath = Join-Path $env:AUDIOLIB_DATA_DIR 'library.db'
     $settingsPath = Join-Path $env:AUDIOLIB_DATA_DIR 'settings.json'
     # Explicit preferences and an owned database exclude all first-run legacy inputs.
@@ -203,6 +224,14 @@ try {
         if ($ownedProcess.HasExited) { throw 'Desktop exited before the local control server became available.' }
     } while (!$ready.success -and [DateTime]::UtcNow -lt $deadline)
     if (!$ready.success) { throw 'Local control server did not become ready.' }
+    $activeProfile = $env:AUDIOLIB_DATA_DIR
+    try {
+        $env:AUDIOLIB_DATA_DIR = Join-Path $testRoot 'other-profile'
+        New-Item -ItemType Directory -Path $env:AUDIOLIB_DATA_DIR | Out-Null
+        $otherStatus = (& $cli status | Out-String) | ConvertFrom-Json
+        if ($LASTEXITCODE -eq 0 -or $otherStatus.success) { throw 'A different profile reached the active playback pipe.' }
+    } finally { $env:AUDIOLIB_DATA_DIR = $activeProfile }
+    $checks.Add('a different user-data profile cannot reach this playback session')
     # Selection in UI smoke happens at 900 ms; finish it before this IPC load.
     Start-Sleep -Milliseconds 1000
     $settingsHash = (Get-FileHash -LiteralPath $settingsPath -Algorithm SHA256).Hash

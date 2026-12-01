@@ -9,10 +9,14 @@ use audiolib_server::{
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "Usage: audiolib-server [--config <path>]
+mod diagnostics;
+use diagnostics::Diagnostics;
+
+const USAGE: &str = "Usage: audiolib-server [--config <path>] [--debug]
 
 Options:
   --config <path>  Server TOML configuration (default: $AUDIOLIB_SERVER_CONFIG)
+  --debug          Append a diagnostic summary every minute to <config>.debug.log
   -h, --help       Print this help
   -V, --version    Print the version
 
@@ -25,7 +29,10 @@ and accepted next to tokens generated on the LAN-only admin page
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
-    Serve(Option<PathBuf>),
+    Serve {
+        config: Option<PathBuf>,
+        debug: bool,
+    },
     Help,
     Version,
 }
@@ -33,10 +40,12 @@ enum Command {
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
     let mut args = args.into_iter();
     let mut config = None;
+    let mut debug = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "-V" | "--version" => return Ok(Command::Version),
+            "--debug" => debug = true,
             "--config" => {
                 let value = args.next().context("--config requires a path")?;
                 config = Some(PathBuf::from(value));
@@ -47,7 +56,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command> {
             },
         }
     }
-    Ok(Command::Serve(config))
+    Ok(Command::Serve { config, debug })
 }
 
 /// Upper bound for runtime teardown after the server stopped: blocking library tasks
@@ -60,11 +69,49 @@ fn main() -> Result<()> {
     if audiolib_update::handle_update_helper()? {
         return Ok(());
     }
+    let (config, debug) = match parse_args(std::env::args().skip(1))? {
+        Command::Help => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Command::Version => {
+            println!("audiolib-server {}", audiolib_server::VERSION);
+            return Ok(());
+        }
+        Command::Serve { config, debug } => (config, debug),
+    };
+    let config = config
+        .or_else(|| std::env::var_os(CONFIG_ENV).map(PathBuf::from))
+        .with_context(|| format!("Pass --config <path> or set {CONFIG_ENV}"))?;
+    let diagnostics = if debug {
+        match Diagnostics::start(&config) {
+            Ok(log) => Some(log),
+            Err(error) => {
+                eprintln!("Server debug log unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let result = run_server(config, diagnostics.as_ref());
+    if let Some(log) = diagnostics {
+        log.finish(result.is_ok());
+    }
+    result
+}
+
+fn run_server(config: PathBuf, diagnostics: Option<&Diagnostics>) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("Cannot start the async runtime")?;
-    let result = runtime.block_on(run());
+    let result = runtime.block_on(run(config, diagnostics));
+    if result.is_ok()
+        && let Some(log) = diagnostics
+    {
+        log.phase("runtime_shutdown");
+    }
     if matches!(&result, Ok(Some(_))) {
         // Updating must wait for every admitted blocking task. Abandoning one before
         // Unix exec could interrupt its database/cache write in the middle.
@@ -73,6 +120,9 @@ fn main() -> Result<()> {
         runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
     }
     if let Some((prepared, args)) = result? {
+        if let Some(log) = diagnostics {
+            log.phase("update_restart");
+        }
         prepared.deploy_and_restart(&args)?;
     }
     Ok(())
@@ -80,18 +130,10 @@ fn main() -> Result<()> {
 
 type Deployment = (audiolib_update::PreparedUpdate, Vec<OsString>);
 
-async fn run() -> Result<Option<Deployment>> {
-    let config_arg = match parse_args(std::env::args().skip(1))? {
-        Command::Help => {
-            println!("{USAGE}");
-            return Ok(None);
-        }
-        Command::Version => {
-            println!("audiolib-server {}", audiolib_server::VERSION);
-            return Ok(None);
-        }
-        Command::Serve(path) => path,
-    };
+async fn run(
+    config_path: PathBuf,
+    diagnostics: Option<&Diagnostics>,
+) -> Result<Option<Deployment>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -105,13 +147,10 @@ async fn run() -> Result<Option<Deployment>> {
         }
         None => tracing::info!(sqlite = linked_sqlite, "Linked SQLite version"),
     }
-    let config_path = match config_arg {
-        Some(path) => path,
-        None => std::env::var_os(CONFIG_ENV)
-            .map(PathBuf::from)
-            .with_context(|| format!("Pass --config <path> or set {CONFIG_ENV}"))?,
-    };
     let config = ServerConfig::load(&config_path)?;
+    if let Some(log) = diagnostics {
+        log.phase("initializing");
+    }
     tracing::info!(config = %config_path.display(), auth = config.auth, "Configuration loaded");
     let token_env = config.token_env_name().to_string();
     let token = if config.auth {
@@ -142,10 +181,10 @@ async fn run() -> Result<Option<Deployment>> {
     );
     match mode {
         AuthMode::Off => tracing::warn!(
-            "Authentication is DISABLED (auth_mode = off): every endpoint accepts requests without a token"
+            "Authentication is DISABLED for ordinary endpoints (auth_mode = off); AI relay still requires a token"
         ),
         AuthMode::External => tracing::info!(
-            "LAN-direct requests need no token; proxied or public requests need a bearer token"
+            "Ordinary LAN-direct requests need no token; AI relay, proxied or public requests need a bearer token"
         ),
         AuthMode::All => tracing::info!(
             token_env,
@@ -163,7 +202,7 @@ async fn run() -> Result<Option<Deployment>> {
     let listener = tokio::net::TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("Cannot bind {}", config.bind))?;
-    let service = Service::starting_with(security.clone());
+    let service = Service::starting_with_config(security.clone(), &config)?;
     let updates = service.updates().clone();
     if let Err(error) = updates.start(std::env::args_os().skip(1).collect()) {
         tracing::warn!(%error, "Automatic update check could not start; server remains available");
@@ -179,7 +218,11 @@ async fn run() -> Result<Option<Deployment>> {
         tokio::runtime::Handle::current(),
     )
     .context("Cannot start the library open thread")?;
-    let app = router(service.clone());
+    let mut app = router(service.clone());
+    if let Some(log) = diagnostics {
+        log.phase("serving");
+        app = log.observe(app, service.clone());
+    }
     let options = ServeOptions::default();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     // The optional native TLS listener follows the admin settings without a restart.
@@ -197,6 +240,9 @@ async fn run() -> Result<Option<Deployment>> {
                     }
                 } => tracing::info!("Verified update requested graceful shutdown"),
             }
+            if let Some(log) = diagnostics {
+                log.phase("draining_connections");
+            }
             signal_service.updates().stop_admission();
             signal_service.request_stop();
             let _ = stop_tx.send(true);
@@ -208,7 +254,13 @@ async fn run() -> Result<Option<Deployment>> {
         options,
     )
     .await;
+    if let Some(log) = diagnostics {
+        log.phase("stopping_tls");
+    }
     let _ = tls_manager.await;
+    if let Some(log) = diagnostics {
+        log.phase("closing_library");
+    }
     let updating = *updates.shutdown_watch().borrow();
     let mut clean_shutdown = true;
     let waiting = std::time::Instant::now();
@@ -229,6 +281,10 @@ async fn run() -> Result<Option<Deployment>> {
         }
     } else {
         tracing::warn!("Library startup has not reached a cancellation boundary");
+        clean_shutdown = false;
+    }
+    if !service.drain_shutdown(SCAN_SHUTDOWN).await {
+        tracing::warn!("Schema-9 migration worker did not finish before shutdown timeout");
         clean_shutdown = false;
     }
     if let Readiness::Ready(state) = service.readiness() {
@@ -304,14 +360,26 @@ mod tests {
 
     #[test]
     fn arguments_select_config_help_and_version() {
-        assert_eq!(parse(&[]).unwrap(), Command::Serve(None));
         assert_eq!(
-            parse(&["--config", "a.toml"]).unwrap(),
-            Command::Serve(Some("a.toml".into()))
+            parse(&[]).unwrap(),
+            Command::Serve {
+                config: None,
+                debug: false
+            }
         );
         assert_eq!(
-            parse(&["--config=b.toml"]).unwrap(),
-            Command::Serve(Some("b.toml".into()))
+            parse(&["--config", "a.toml"]).unwrap(),
+            Command::Serve {
+                config: Some("a.toml".into()),
+                debug: false
+            }
+        );
+        assert_eq!(
+            parse(&["--debug", "--config=b.toml"]).unwrap(),
+            Command::Serve {
+                config: Some("b.toml".into()),
+                debug: true
+            }
         );
         assert_eq!(parse(&["--help"]).unwrap(), Command::Help);
         assert_eq!(parse(&["-V"]).unwrap(), Command::Version);

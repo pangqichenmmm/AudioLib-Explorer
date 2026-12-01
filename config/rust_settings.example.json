@@ -1,11 +1,21 @@
 {
-  "language": "en",
+  "language": "system",
+  "appearance": {
+    "font_family": "",
+    "text_colors": {},
+    "presets": []
+  },
   "active_database": null,
   "audition_play_on_single_click": true,
   "play_history_limit": 5000,
-  "pregenerate_list_waveforms": false,
+  "show_album_artwork": true,
+  "pregenerate_list_waveforms": true,
   "hold_list_waveform_batches_after_audition": false,
-  "max_search_tasks": 6,
+  "max_search_tasks": 30,
+  "spectral_peaks": {
+    "noise": 1.0,
+    "variance": 0.38
+  },
   "audio_table": {
     "name_width": 360.0,
     "duration_width": 80.0,
@@ -13,7 +23,12 @@
     "channels_width": 64.0,
     "tags_width": 160.0,
     "order_by": "relevance",
-    "descending": false
+    "descending": false,
+    "pagination_enabled": false,
+    "page_size": 200
+  },
+  "window_layout": {
+    "sidebar_visible": true
   },
   "playback": {
     "backend": "wasapi",

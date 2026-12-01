@@ -120,7 +120,7 @@ function Normalize-SearchRequest([object]$Request) {
     # deliberately rejects unknown/case-mismatched keys instead of dropping them.
     if (!($Request -is [Management.Automation.PSCustomObject])) { throw 'Every request must be a SearchRequest object' }
     $required = @('query','include_subfolders','filters','limit','offset','order_by','descending')
-    $allowed = $required + @('folder_id')
+    $allowed = $required + @('folder_id','scope')
     $names = @($Request.PSObject.Properties.Name)
     foreach ($name in $names) { if ($allowed -cnotcontains $name) { throw "Unknown SearchRequest field: $name" } }
     foreach ($name in $required) {
@@ -143,6 +143,11 @@ function Normalize-SearchRequest([object]$Request) {
     }
     foreach ($name in $filterOptional) {
         if ($filterNames -cnotcontains $name) { $filters | Add-Member -NotePropertyName $name -NotePropertyValue $null }
+    }
+    # The Rust wire format omits the default main scope from both recorded requests.
+    if ($names -ccontains 'scope') {
+        if (@('main','all','filename','path') -cnotcontains $Request.scope) { throw 'Unknown SearchRequest scope' }
+        if ($Request.scope -ceq 'main') { $Request.PSObject.Properties.Remove('scope') }
     }
     if ($names -cnotcontains 'folder_id') { $Request | Add-Member -NotePropertyName 'folder_id' -NotePropertyValue $null }
     return $Request

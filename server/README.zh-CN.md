@@ -10,18 +10,32 @@
 
 ## 功能
 
+下一大型版本的原生服务端包使用 layout 2，同时包含同目录的 `audiolib-server` 与
+`audiolib-migrate`（Windows 为 `.exe`）；Docker 镜像在 `/opt/audiolibserver` 保留两者。
+迁移工具输出 JSON，以显式 `--db` 执行 `status`、`start`、`rollback`，没有 `--version`
+命令；正式构建不带 test-hooks，清单和验收报告绑定两个文件的 SHA256。
+
+从 0.9 之前的安装升级这次包布局必须先**人工引导升级服务端**。冻结的旧更新器确实会
+拒绝新增迁移程序，不能把它记作自动更新兼容；包报告明确写 layout revision 2、
+`automatic_upgrade_compatible=false`、`manual_bootstrap_required=true`、最低已发布更新器
+版本 `0.9.0`。当前程序版本已冻结为 0.9.0，尚未发布。保留数据库、配置及配套回退备份，
+正常停服后安装完整原生负载，再按双端迁移方案显式迁移库。停服后的离线恢复可用
+`audiolib-migrate.exe status --db <库路径>`（Unix 去掉 `.exe`），`start`/`rollback`
+使用同一明确路径。Docker 通过替换镜像升级并保留数据挂载。仍为七归档、十四资产。
+
 - 每次启动在后台检查 GitHub Release；管理页提示新版本，确认后下载、校验、安全关闭并自动部署重启，见[自动更新](deploy/README.md#automatic-release-updates)。
 - 库快照（`/library/snapshot`，可选 zstd）和基于 revision 的变更轮询。
 - `/audio/{id}/stream`：单段 `Range`、`ETag`、`If-Range`；`?download=1` 用于下载。
 - `/audio/{id}/preview` 低带宽试听：WAV 在进程内做 PCM 降采样（`codec=pcm`），可选 ffmpeg FLAC 转码（`codec=flac`）。
 - `/audio/{id}/waveform`，带磁盘 LRU 缓存。
+- `/albums/{id}/artwork` 按共享专辑返回内嵌 JPEG/PNG 封面（可选 `?side=`），以 `album_entity_artwork` 能力、库身份和专辑 namespace 绑定。兼容 `/audio/{id}/artwork` 保留原语义；图片不写入数据库，缓存在库目录旁的 `artwork/`。schema 8 升级须配套更新客户端，并保留原库回退备份；见[共享专辑与存储](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Shared_Albums.md)。
 - 元数据写入（播放历史只在客户端本地记录；`POST /audio/{id}/plays` 已弃用为空操作，`GET /history/plays` 总是空）、远程扫描（开始/暂停/继续/取消）、记录与文件夹移除（可用 `manage_mode` 限制）。
 - Token 鉴权三种模式（`off`、`external`、`all`），token 在管理页生成（只保存哈希）或来自环境变量，可选原生 TLS 监听。
-- 内置管理页（`/admin`，仅局域网）：公网地址、鉴权模式、token、库根目录。
+- 内置管理页（`/admin`，仅局域网）：按运行概览、目录与扫描、数据库、波形与资源、连接与权限分栏。数据库页可调整旧客户端兼容快照、查看迁移状态和控制迁移。波形页可调整预生成与试听期间的文件属性读取。
 
 ## 下载预编译服务端
 
-[GitHub Releases](https://github.com/Freedragonlancer/AudioLib-Explorer/releases) 的正式发布只包含 Windows 客户端和 macOS arm64 服务端，均附 `.sha256` 文件。核验校验和后解压，使用根目录的程序及自己的配置启动（`--config <path>`）；公共配置示例位于 `server/audiolib-server/`。其他平台请从源码构建（`cargo build --release -p audiolib-server --target <triple>`，见下文）；这类构建没有对应的发布包，因此不会自动更新。升级保留原有资料库、资源路径、配置和凭据，安装与回滚见[部署指南](deploy/README.md)。
+[GitHub Releases](https://github.com/Freedragonlancer/AudioLib-Explorer/releases) 提供 Mac arm64 服务端归档；从 0.8.4 起增加 Linux x64 原生包和 Docker amd64/arm64 离线镜像，均附 `.sha256`。校验后再解压原生包或导入镜像。Linux 包以 Debian 12 为 GNU libc 构建基线；原生程序位于归档根目录，配置示例位于 `server/audiolib-server/`。Windows 和独立 Linux arm64 服务端从源码构建。升级保留原资料库、根目录、配置和凭据；Docker 保留数据卷并替换镜像，不在容器内更新二进制。详见 [Linux 与 Docker 交付](https://github.com/Freedragonlancer/AudioLib-Explorer/blob/main/doc/Rust_Linux_Docker_Release.md) 和[部署指南](deploy/README.md)。
 
 ## 快速开始：从源码构建
 
@@ -30,7 +44,7 @@
 **macOS（Apple 芯片）**（`server/rust-toolchain.toml` 固定 1.97.1）：
 
 ```sh
-cargo build -p audiolib-server --release --target aarch64-apple-darwin
+cargo build -p audiolib-server -p audiolib-db --bin audiolib-server --bin audiolib-migrate --release --locked --no-default-features --target aarch64-apple-darwin
 # 产物：target/aarch64-apple-darwin/release/audiolib-server
 ```
 
@@ -40,7 +54,7 @@ cargo build -p audiolib-server --release --target aarch64-apple-darwin
 sudo apt-get install -y build-essential pkg-config clang libclang-dev
 export RUSTUP_TOOLCHAIN=1.97.1          # 覆盖仓库的 Windows 工具链文件
 rustup toolchain install 1.97.1
-cargo build -p audiolib-server --release --locked --target x86_64-unknown-linux-gnu
+cargo build -p audiolib-server -p audiolib-db --bin audiolib-server --bin audiolib-migrate --release --locked --no-default-features --target x86_64-unknown-linux-gnu
 #   ARM64 用 --target aarch64-unknown-linux-gnu
 cargo test  -p audiolib-server --locked --target x86_64-unknown-linux-gnu   # 可选
 ```
@@ -56,7 +70,7 @@ cargo test  -p audiolib-server --locked --target x86_64-unknown-linux-gnu   # �
 鉴权由 `auth_mode` 决定（API 文档 §2.2）：
 
 - `external`（默认）：使用可信 Host 的局域网直连请求不需要 token；经反向代理（`X-Forwarded-For`、`Forwarded`、`X-Real-IP`、`X-Forwarded-Proto`/`-Host`）或来自非私有网段的请求需要 `Authorization: Bearer <token>`。
-- `off`：任何接口都不需要 token。
+- `off`：普通接口不需要 token。AI 请求转发仍然需要 Bearer 令牌，见[服务端设置](#服务端设置)。
 - `all`（或旧的 `auth = true`）：除 `/health` 外所有接口都需要 token。
 
 有效 token：环境变量 token（`token_env` 指定的变量，默认 `AUDIOLIB_SERVER_TOKEN`，至少 32 个随机可见 ASCII 字符，不会写入日志）和管理页生成的 token。**安全建议：** 任何可从公网访问的部署都应使用带 TLS 的反向代理并要求 token；不要直接暴露明文 HTTP 端口，也不要使用 `auth_mode = "off"`。`external` 模式下局域网客户端无需 token 即被信任。
@@ -66,6 +80,54 @@ cargo test  -p audiolib-server --locked --target x86_64-unknown-linux-gnu   # �
 Docker Desktop、rootless 容器、SNAT 或隐藏真实来源的反代应设置 `trust_lan_peers = false` 与 `auth_mode = "all"`；此时无密码管理页关闭，通过 TOML 管理。容器示例已采用此配置，端口只绑定宿主机回环。免令牌 API 同时校验 Host，失败鉴权按实际 socket IP 每分钟最多 60 次。
 
 原生 TLS 每分钟检查续期文件，成功后只替换新握手的证书，失败时保留旧证书并显示原因。每个监听器最多 1024 连接（含握手）；波形整包复用缓存，最多 8 个下载，每次发送最长 15 分钟。
+
+## 服务端设置
+
+`config.toml` 提供启动时的值。库文件旁边的 `admin-settings.json` 保存局域网管理页和 `PATCH /api/v1/settings` 写入的覆盖。那里缺一个字段，就表示沿用 TOML 的值。清除已保存的覆盖会回到 TOML 的值。服务端不改写 TOML。`trust_lan_peers` 只在启动时读取，管理页不能把它重新打开。英文对照是 [README.md](README.md#server-settings)，部署步骤里的同一节是 [Server deployment](../doc/Server_Deployment.md#server-settings)。
+
+### 不需要重启的设置
+
+| 键 | 默认 | 必填 | 配置位置 | 如何生效 |
+| --- | --- | --- | --- | --- |
+| `legacy_snapshot_enabled` | `true` | 否 | TOML。管理页「数据库」和 `PATCH /api/v1/settings` 可以覆盖 | 开启时，schema 9 的库还可以提供一份派生的只读 schema 8 快照，其中只有 WAV。这些旧客户端不能写 schema 9 源库。关闭后，它们留在最后一次有效缓存。能接受 schema 9 的客户端仍取得原生快照。 |
+| `list_waveform_pause_stats_on_playback` | `false` | 否 | TOML。管理页「波形与资源」和 `PATCH /api/v1/settings` 可以覆盖 | 开启后，`GET /audio/{id}/stream` 或 `GET /audio/{id}/preview` 开始后的 3 秒内，`POST /waveforms` 不读取文件属性。`HEAD` 不开启这段窗口。 |
+| `pregenerate_list_waveforms` | 省略时关闭 | 否 | TOML。管理页和 `PATCH /api/v1/settings` 可以覆盖 | 后台生成列表缩略波形。保存下来的 `false` 是一项覆盖；清除覆盖才会回到 TOML 的值。 |
+| `list_waveform_rate` | `10` | 否 | TOML。管理页「波形与资源」可以覆盖 | 预生成每秒最多开始处理的文件数，范围 1 到 1000。按需缩略图请求不受这个速率限制。 |
+| `lan_url` | 从主机网卡检测 | 否 | 只在 `admin-settings.json`。它不是 `config.toml` 的键 | 显示给客户端的局域网基址。清除后重新检测。 |
+
+供应商账号、模型 ID 和供应商 API Key 不是服务端设置。桌面端把它们保存在自己的数据目录。
+
+### AI 请求转发
+
+`ai_upstreams` 至少有一条之前，转发保持关闭。列表为空时，`POST /api/v1/ai/models` 和 `POST /api/v1/ai/generate` 返回 403 `AI_DISABLED`。允许列表只写在 TOML 里。管理页不能修改它，改动在下一次进程启动后生效。服务端配置没有模型 ID 字段；模型由桌面端在每次请求里提交。
+
+```toml
+max_ai_requests = 4
+
+[[ai_upstreams]]
+protocol = "magpie"
+base_url = "http://127.0.0.1:3425/v1"
+
+[[ai_upstreams]]
+protocol = "chat_completions"
+base_url = "https://api.example.com/v1"
+```
+
+`protocol` 只能是 `chat_completions`、`responses`、`anthropic`、`gemini`、`jev`、`open_code_go`、`deepseek`、`magpie` 或 `open_ai_official`。
+
+- 最多 64 条。规范化之后重复的协议和地址，以及未知协议或地址，都会在启动时被拒绝。
+- `max_ai_requests` 的范围是 1 到 64，默认 4。超出的在途请求返回 503 `BUSY`。客户端断开后，槽位要等正在进行的阻塞上游调用结束才释放。
+- 协议、主机、端口和基础路径在规范化之后必须与某一条一致，否则返回 403 `AI_UPSTREAM_FORBIDDEN`。不跟随重定向。客户端不能另选一个内网地址。
+- 即使 `auth_mode` 是 `off`，或请求来自受信任的局域网，也必须带有效的 AudioLib Bearer 令牌。缺少令牌是 401。供应商 API Key 只在这一次请求正文里，不写入 TOML、`admin-settings.json` 或日志。
+- 请求正文最多 64 KiB。这条路由允许 620 秒。请求里的供应商期限是 2 到 600 秒。转发不等待库打开，也不读取迁移状态。
+- 已发布的 Docker 配置没有 `ai_upstreams`，因此在挂载一份列出端点的 TOML 之前，转发保持关闭。
+- 验收：对已列入允许列表的协议和 Base URL，带令牌的 `POST /api/v1/ai/models` 会被接受；换成另一个 Base URL 返回 403 `AI_UPSTREAM_FORBIDDEN`；不带令牌返回 401；允许列表为空返回 403 `AI_DISABLED`。这项检查不调用付费供应商。
+
+请求和错误契约见 [API §12](../doc/api/README.md#12-ai-请求转发)。
+
+### 需要重启的资源限制
+
+管理页「波形与资源」只读显示 `max_streams`、`max_previews`、`max_transcodes`、`max_waveforms`、`waveform_cache_mb` 和 `list_waveform_cache_mb`，并标明需要重启。`max_ai_requests`、`list_waveform_workers`（默认 3，并且不超过 `max(1, max_waveforms - 1)`）、`ffmpeg_path`、`bind`、`revision_poll_secs`、`snapshot_wait_secs`、`root_check_secs` 和 `root_offline_secs` 也是修改 TOML 后重启进程才生效。管理页不会列出其中的每一个键。
 
 ## 运行
 
@@ -120,7 +182,7 @@ AUDIOLIB_SERVER_TOKEN='<至少 32 个随机可见 ASCII 字符>' audiolib-server
 
 ## API 概览
 
-`/health`、`/library`、`/library/snapshot`、`/roots`、`POST /roots/{name}/check`、`/audio/{id}`、`/audio/{id}/waveform`、`/audio/{id}/preview`、`/audio/{id}/stream`、元数据写入（`PATCH /audio/{id}/metadata`、`POST /audio/metadata/batch`、`POST /audio/{id}/plays`）、远程扫描（`POST /scans`、`GET /scans/current`、`GET /scans/{id}`、`POST /scans/{id}/pause|resume|cancel`）、历史（`GET /history/scans|plays`）、移除（`POST /audio/remove`、`DELETE /folders/{id}`）和 `GET /capabilities`。详情、错误码和示例见 [doc/api/README.md](../doc/api/README.md)。
+`/health`、`/library`、`/library/snapshot`、`/roots`、`POST /roots/{name}/check`、`/audio/{id}`、`/audio/{id}/waveform`、`/audio/{id}/preview`、`/audio/{id}/stream`、`/audio/{id}/artwork`、元数据写入（`PATCH /audio/{id}/metadata`、`POST /audio/metadata/batch`、`POST /audio/{id}/plays`）、远程扫描（`POST /scans`、`GET /scans/current`、`GET /scans/{id}`、`POST /scans/{id}/pause|resume|cancel`）、历史（`GET /history/scans|plays`）、移除（`POST /audio/remove`、`DELETE /folders/{id}`）和 `GET /capabilities`。详情、错误码和示例见 [doc/api/README.md](../doc/api/README.md)。
 
 库根目录可在仅局域网可用的管理页（`http://<局域网地址>:8790/admin`）管理：只读的服务器磁盘浏览、添加/移除根目录（移除只让库忘记记录，不触碰音频文件；扫描期间返回 409 `BUSY`）和扫描控制。修改即时生效，保存在库文件旁的 `admin-settings.json`（其中的 `roots` 此后取代 `config.toml` 的 `[[roots]]`）。`/admin/api/*` 不属于客户端 API。
 

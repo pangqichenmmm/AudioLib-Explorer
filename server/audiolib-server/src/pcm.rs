@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::VecDeque, io, sync::Arc, thread::JoinHandl
 
 /// Bumped whenever the output bytes for the same source and parameters change; part of
 /// the preview `ETag`.
-pub const ALGORITHM_VERSION: u32 = 2;
+pub const ALGORITHM_VERSION: u32 = 3;
 /// Size of the synthesized canonical WAV header (`RIFF` + 16-byte `fmt ` + `data`).
 pub const HEADER_BYTES: u64 = 44;
 /// Filter half-length per decimation step: `taps = 2 * HALF_TAPS_PER_STEP * factor + 1`.
@@ -405,6 +405,8 @@ pub fn parse_wav<R: ReadAt + ?Sized>(source: &R, len: u64) -> Result<WavInfo, Wa
     if &head[8..12] != b"WAVE" {
         return unsupported("not a WAV file (RIFF form is not WAVE)");
     }
+    let riff_size = u32_at(&head, 4);
+    let streaming_riff = !rf64 && matches!(riff_size, 0 | u32::MAX);
     let mut position = 12_u64;
     let mut ds64_data_size = None;
     let mut fmt = None;
@@ -449,7 +451,7 @@ pub fn parse_wav<R: ReadAt + ?Sized>(source: &R, len: u64) -> Result<WavInfo, Wa
                 }
                 let available = len.saturating_sub(body);
                 // 0 / 0xFFFFFFFF are placeholders of unfinished or streamed recordings.
-                let usable = if size == 0 || size == u64::from(u32::MAX) {
+                let usable = if streaming_riff && (size == 0 || size == u64::from(u32::MAX)) {
                     available
                 } else {
                     size.min(available)
@@ -1049,6 +1051,18 @@ mod tests {
     }
 
     #[test]
+    fn finalized_empty_pcm_does_not_render_trailing_metadata() {
+        let mut wav = wav_bytes(1, 1, 8000, 16, &[]);
+        wav.extend_from_slice(b"LIST\x04\0\0\0INFO");
+        let size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(
+            parse_wav(wav.as_slice(), wav.len() as u64).unwrap().frames,
+            0
+        );
+    }
+
+    #[test]
     fn rejects_compressed_and_foreign_files() {
         let adpcm = wav_bytes(0x0011, 1, 48_000, 4, &[0; 8]);
         let reject = |bytes: &[u8]| match parse_wav(bytes, bytes.len() as u64) {
@@ -1098,7 +1112,7 @@ mod tests {
             (3, 960_001, false)
         );
         let etag = plan.etag("\"abc-1\"");
-        assert_eq!(etag, "\"abc-1-pcm2-48000-16-2\"");
+        assert_eq!(etag, "\"abc-1-pcm3-48000-16-2\"");
         assert_ne!(etag, mono.etag("\"abc-1\""));
         let plain16 = WavInfo {
             format: SampleFormat::I16,

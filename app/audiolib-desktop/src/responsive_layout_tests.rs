@@ -1,9 +1,316 @@
 // app/audiolib-desktop/src/responsive_layout_tests.rs
 //! Pointer and accessibility regressions for resizable panes and source Metadata disclosure.
-use crate::{AppWindow, AudioRow, FolderRow};
+use crate::{AlbumRow, AppWindow, AudioRow, FolderRow};
 use i_slint_backend_testing::ElementHandle;
 use slint::{ComponentHandle, ModelRc, VecModel, platform::WindowEvent};
 use std::{cell::RefCell, rc::Rc, time::Duration};
+
+#[test]
+fn live_scale_changes_refresh_compact_details_and_pane_budgets_without_resize() {
+    i_slint_backend_testing::init_no_event_loop();
+    for theme in audiolib_core::config::THEME_IDS {
+        let ui = window(false, 1440.0, 900.0);
+        crate::theme::apply_theme(&ui, theme);
+        ui.set_has_selection(true);
+        ui.set_selected_description("A source description".into());
+        ui.set_sidebar_preferred_width(480.0);
+        ui.set_inspector_preferred_width(600.0);
+        let modern = ui.global::<crate::Theme>().get_modern_style();
+        let description = if modern {
+            "AppWindow::studio-source-description"
+        } else {
+            "AppWindow::source-description"
+        };
+        near(
+            element(&ui, description).size().height,
+            if modern { 72.0 } else { 96.0 },
+        );
+
+        // Change only Appearance; the OS window does not emit a resize event.
+        ui.global::<crate::Theme>().set_ui_scale(1.25);
+        settle();
+        near(element(&ui, description).size().height, 56.0 * 1.25);
+        let content_width: f32 = 1440.0 - if modern { 8.0 } else { 32.0 } * 1.25;
+        let pane_budget = content_width - (520.0 + 24.0) * 1.25;
+        near(
+            ui.get_sidebar_width(),
+            (pane_budget - 240.0 * 1.25).min(480.0),
+        );
+        near(
+            ui.get_inspector_width(),
+            pane_budget - ui.get_sidebar_width(),
+        );
+
+        // Scaling down returns the same view to its full-height presentation.
+        ui.global::<crate::Theme>().set_ui_scale(1.0);
+        settle();
+        near(
+            element(&ui, description).size().height,
+            if modern { 72.0 } else { 96.0 },
+        );
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn hidden_library_sidebar_releases_its_width_and_divider_for_details() {
+    i_slint_backend_testing::init_no_event_loop();
+    for theme in audiolib_core::config::THEME_IDS {
+        let ui = window(false, 1250.0, 900.0);
+        crate::theme::apply_theme(&ui, theme);
+        ui.set_inspector_preferred_width(600.0);
+        ui.set_folders(ModelRc::new(VecModel::from(
+            (0..80)
+                .map(|index| FolderRow {
+                    name: format!("Retained folder {index}").into(),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>(),
+        )));
+        settle();
+        let modern = ui.global::<crate::Theme>().get_modern_style();
+        // Switching workbenches restores its native viewport over layout turns.
+        // Establish this fixture's scroll only after that prior restore drains.
+        for _ in 0..16 {
+            element(
+                &ui,
+                if modern {
+                    "AppWindow::studio-folder-list"
+                } else {
+                    "AppWindow::folder-list"
+                },
+            )
+            .size();
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+            if !ui.get_task_restoring() {
+                break;
+            }
+        }
+        assert!(
+            !ui.get_task_restoring(),
+            "{theme}: fixture restore must finish"
+        );
+        scroll_to_bottom(
+            &ui,
+            if modern {
+                "AppWindow::studio-folder-list"
+            } else {
+                "AppWindow::folder-list"
+            },
+        );
+        let folder_offset = ui.get_task_folder_scroll_y();
+        assert!(folder_offset < 0.0, "{theme}: folder fixture must scroll");
+        let constrained_width = ui.get_inspector_width();
+        assert!(constrained_width < 600.0);
+        ui.set_sidebar_visible(false);
+        settle();
+        near(ui.get_inspector_width(), 600.0);
+        let details = element(
+            &ui,
+            if ui.global::<crate::Theme>().get_modern_style() {
+                "AppWindow::studio-details-sidebar"
+            } else {
+                "AppWindow::details-sidebar"
+            },
+        );
+        near(details.size().width, 600.0);
+        assert!(details.absolute_position().x + details.size().width <= 1250.0);
+        let center = element(
+            &ui,
+            if modern {
+                "AppWindow::studio-results-column"
+            } else {
+                "AppWindow::results-column"
+            },
+        );
+        // Hiding must collapse the layout allocation, not just its paint.
+        near(
+            center.absolute_position().x,
+            if modern { 4.0 } else { 16.0 },
+        );
+        assert!(center.size().width >= 520.0);
+        assert!(
+            center.absolute_position().x + center.size().width <= details.absolute_position().x
+        );
+        assert!(ui.get_main_viewport_width() <= 1250.0);
+        ui.set_sidebar_visible(true);
+        settle();
+        near(ui.get_inspector_width(), constrained_width);
+        near(ui.get_inspector_preferred_width(), 600.0);
+        near(ui.get_task_folder_scroll_y(), folder_offset);
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn wide_selection_actions_follow_visible_panes_in_each_workbench() {
+    i_slint_backend_testing::init_no_event_loop();
+    for theme in audiolib_core::config::THEME_IDS {
+        let ui = window(false, 1080.0, 700.0);
+        crate::theme::apply_theme(&ui, theme);
+        ui.set_inspector_visible(false);
+        ui.set_sidebar_preferred_width(480.0);
+        ui.set_checked_count(2);
+        settle();
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, "Batch edit")
+                .next()
+                .is_none()
+        );
+        ui.set_sidebar_visible(false);
+        settle();
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, "Batch edit")
+                .next()
+                .is_some()
+        );
+        ui.set_sidebar_visible(true);
+        settle();
+        assert!(
+            ElementHandle::find_by_accessible_label(&ui, "Batch edit")
+                .next()
+                .is_none()
+        );
+        ui.hide().unwrap();
+    }
+}
+
+#[test]
+fn folder_and_album_indexes_stay_visible_and_clickable_in_small_windows() {
+    i_slint_backend_testing::init_no_event_loop();
+    for chinese in [false, true] {
+        // Cover the reported small client area, the declared minimum, and the
+        // same compact content budget at fractional interface scales.
+        for (width, height, scale) in [
+            (1080.0, 690.0, 1.0),
+            (1080.0, 700.0, 1.0),
+            (1350.0, 875.0, 1.25),
+            (1620.0, 1050.0, 1.5),
+        ] {
+            let ui = AppWindow::new().unwrap();
+            ui.global::<crate::Theme>().set_ui_scale(scale);
+            ui.set_chinese(chinese);
+            ui.window().set_size(slint::LogicalSize::new(width, height));
+            let folder_names = ["BOOM root", "Alien Life child"];
+            ui.set_folders(ModelRc::new(VecModel::from(vec![
+                FolderRow {
+                    name: folder_names[0].into(),
+                    count: "761".into(),
+                    path: "C:/Fixture/BOOM".into(),
+                    expanded: true,
+                    has_children: true,
+                    ..Default::default()
+                },
+                FolderRow {
+                    name: folder_names[1].into(),
+                    count: "143".into(),
+                    path: "C:/Fixture/BOOM/Alien Life".into(),
+                    depth: 1,
+                    ..Default::default()
+                },
+            ])));
+            let album_names = ["Alien Life library", "Cinematic Metal library"];
+            ui.set_albums(ModelRc::new(VecModel::from(vec![
+                AlbumRow {
+                    id: "71".into(),
+                    name: album_names[0].into(),
+                    count: "143".into(),
+                    ..Default::default()
+                },
+                AlbumRow {
+                    id: "92".into(),
+                    name: album_names[1].into(),
+                    count: "618".into(),
+                    ..Default::default()
+                },
+            ])));
+            let folders = Rc::new(RefCell::new(Vec::new()));
+            let observed = folders.clone();
+            ui.on_folder_requested(move |index| observed.borrow_mut().push(index));
+            let albums = Rc::new(RefCell::new(Vec::new()));
+            let observed = albums.clone();
+            ui.on_album_selected(move |identity| observed.borrow_mut().push(identity.to_string()));
+            ui.show().unwrap();
+            settle();
+
+            for (index, name) in folder_names.into_iter().enumerate() {
+                let entry = labelled(&ui, name);
+                assert_sidebar_entry_visible(&ui, &entry, "AppWindow::folder-list", name);
+                click_element(&ui, &entry);
+                assert_eq!(
+                    folders.borrow().last().copied(),
+                    Some(index as i32),
+                    "Pointer input must reach folder {name} at {width}x{height}, scale={scale}, chinese={chinese}"
+                );
+            }
+            for (index, (name, identity)) in album_names.into_iter().zip(["71", "92"]).enumerate() {
+                if index > 0 {
+                    // Large cover cards intentionally extend beyond a compact list.
+                    scroll_to_bottom(&ui, "AppWindow::album-list");
+                }
+                // A missing cover and the card title both expose the album name.
+                // In a short viewport the cover can be clipped while the title
+                // remains visible and clickable after scrolling.
+                let list = element(&ui, "AppWindow::album-list");
+                let list_top = list.absolute_position().y;
+                let list_bottom = list_top + list.size().height;
+                let entry = ElementHandle::find_by_accessible_label(&ui, name)
+                    .find(|candidate| {
+                        let top = candidate.absolute_position().y;
+                        top >= list_top - 1.0 && top + candidate.size().height <= list_bottom + 1.0
+                    })
+                    .unwrap_or_else(|| panic!("Missing visible album label: {name}"));
+                assert_sidebar_entry_visible(&ui, &entry, "AppWindow::album-list", name);
+                click_element(&ui, &entry);
+                assert_eq!(
+                    albums.borrow().last().map(String::as_str),
+                    Some(identity),
+                    "Pointer input must reach Album {name} at {width}x{height}, scale={scale}, chinese={chinese}"
+                );
+            }
+            assert_eq!(&*folders.borrow(), &[0, 1]);
+            assert_eq!(&*albums.borrow(), &["71", "92"]);
+            ui.global::<crate::Theme>().set_ui_scale(1.0);
+            ui.hide().unwrap();
+        }
+    }
+}
+
+fn assert_sidebar_entry_visible(ui: &AppWindow, entry: &ElementHandle, list_id: &str, name: &str) {
+    let viewport = ui.window().size().to_logical(ui.window().scale_factor());
+    let mut left: f32 = 0.0;
+    let mut top: f32 = 0.0;
+    let mut right = viewport.width;
+    let mut bottom = viewport.height;
+    for id in [
+        "AppWindow::main-scroll",
+        "AppWindow::library-sidebar",
+        list_id,
+    ] {
+        let clip = element(ui, id);
+        let origin = clip.absolute_position();
+        let size = clip.size();
+        assert!(
+            size.width > 0.0 && size.height > 0.0,
+            "{name} has a collapsed viewport {id}: {origin:?} + {size:?} in {viewport:?}"
+        );
+        left = left.max(origin.x);
+        top = top.max(origin.y);
+        right = right.min(origin.x + size.width);
+        bottom = bottom.min(origin.y + size.height);
+    }
+    let origin = entry.absolute_position();
+    let size = entry.size();
+    assert!(
+        size.width > 0.0
+            && size.height > 0.0
+            && origin.x >= left - 1.0
+            && origin.y >= top - 1.0
+            && origin.x + size.width <= right + 1.0
+            && origin.y + size.height <= bottom + 1.0,
+        "{name} is clipped: {origin:?} + {size:?}, visible sidebar/list intersection ({left}, {top})..({right}, {bottom}), window {viewport:?}"
+    );
+}
 
 #[test]
 fn folder_counts_keep_a_scrollbar_gutter_and_remain_clickable_when_sidebar_resizes() {
@@ -513,7 +820,11 @@ fn keyboard_navigation_keeps_long_extracted_tags_visible() {
             ui.set_selected_source_tags(tags.clone().into());
             settle();
             let field = labelled_value(&ui, source_tags_label(chinese));
+            let viewport = element(&ui, "AppWindow::source-tags");
             let initial = field.absolute_position();
+            // Native text navigation may also scroll the enclosing details pane.
+            // Measure the tag input inside its own viewport, independently of it.
+            let initial_offset = initial.y - viewport.absolute_position().y;
             click_at(
                 &ui,
                 slint::LogicalPosition::new(initial.x + 10.0, initial.y + 8.0),
@@ -522,33 +833,45 @@ fn keyboard_navigation_keeps_long_extracted_tags_visible() {
                 &ui,
                 &[
                     slint::platform::Key::Control.into(),
-                    slint::platform::Key::End.into(),
+                    text_document_end_key(),
                 ],
             );
             settle();
-            assert!(field.absolute_position().y < initial.y - 100.0);
+            assert!(
+                field.absolute_position().y - viewport.absolute_position().y
+                    < initial_offset - 100.0
+            );
             crate::ui_tests::send_keys(
                 &ui,
                 &[
                     slint::platform::Key::Control.into(),
-                    slint::platform::Key::Home.into(),
+                    text_document_start_key(),
                 ],
             );
             settle();
-            near(field.absolute_position().y, initial.y);
+            near(
+                field.absolute_position().y - viewport.absolute_position().y,
+                initial_offset,
+            );
             crate::ui_tests::send_keys(
                 &ui,
                 &[
                     slint::platform::Key::Control.into(),
                     slint::platform::Key::Shift.into(),
-                    slint::platform::Key::End.into(),
+                    text_document_end_key(),
                 ],
             );
             settle();
-            assert!(field.absolute_position().y < initial.y - 100.0);
+            assert!(
+                field.absolute_position().y - viewport.absolute_position().y
+                    < initial_offset - 100.0
+            );
             ui.set_selected_id("43".into());
             settle();
-            near(field.absolute_position().y, initial.y);
+            near(
+                field.absolute_position().y - viewport.absolute_position().y,
+                initial_offset,
+            );
             assert_eq!(field.accessible_value().as_deref(), Some(tags.as_str()));
             assert!(!ui.get_metadata_dirty());
             ui.hide().unwrap();
@@ -582,7 +905,7 @@ fn selecting_another_file_resets_description_scroll_and_keyboard_selection() {
                 &[
                     slint::platform::Key::Control.into(),
                     slint::platform::Key::Shift.into(),
-                    slint::platform::Key::End.into(),
+                    text_document_end_key(),
                 ],
             );
             settle();
@@ -594,6 +917,26 @@ fn selecting_another_file_resets_description_scroll_and_keyboard_selection() {
             ui.hide().unwrap();
         }
     }
+}
+
+// Slint's normalized Control modifier uses vertical arrows for text boundaries
+// on macOS; other native platforms use Home/End for the same editing actions.
+fn text_document_start_key() -> slint::SharedString {
+    if cfg!(target_os = "macos") {
+        slint::platform::Key::UpArrow
+    } else {
+        slint::platform::Key::Home
+    }
+    .into()
+}
+
+fn text_document_end_key() -> slint::SharedString {
+    if cfg!(target_os = "macos") {
+        slint::platform::Key::DownArrow
+    } else {
+        slint::platform::Key::End
+    }
+    .into()
 }
 
 fn long_tags(prefix: &str) -> String {

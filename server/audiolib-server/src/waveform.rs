@@ -7,7 +7,7 @@
 //! request parameters, so a cache hit only needs the file's metadata, never its audio
 //! data. Compressed copies (`Accept-Encoding: zstd`) are cached next to the JSON. The
 //! cache is trimmed to `waveform_cache_mb`, least recently used first.
-use audiolib_audio::{WAVEFORM_CACHE_VERSION, WaveformData, WaveformRequest};
+use audiolib_audio::{WAVEFORM_CACHE_VERSION, WaveformData};
 use audiolib_core::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -307,28 +307,25 @@ impl WaveformCache {
 
 /// Blocking. Compute the reply for `path` (no cache involved); honours `cancel`.
 pub fn compute(path: &Path, params: &WaveformParams, cancel: &AtomicBool) -> Result<Vec<u8>> {
-    let metadata = audiolib_audio::probe(path)?;
-    let total = metadata.frames;
+    compute_file(fs::File::open(path)?, params, cancel)
+}
+
+/// Compute peaks from the same opened source that supplied the cache validator.
+pub fn compute_file(
+    file: fs::File,
+    params: &WaveformParams,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>> {
     let start = params.start_frame.unwrap_or(0);
-    let end = params.end_frame.unwrap_or(total).min(total);
-    if start >= end {
-        return Err(Error::Validation(format!(
-            "The frame range {start}..{end} is empty for a file of {total} frames"
-        )));
-    }
-    let samples_per_pixel = u32::try_from((end - start).div_ceil(u64::from(params.buckets)))
-        .unwrap_or(u32::MAX)
-        .max(1);
-    let waveform = audiolib_audio::waveform_with_cancel(
-        path,
-        WaveformRequest {
-            samples_per_pixel,
-            start_frame: start,
-            end_frame: Some(end),
-            include_colors: params.colors,
-        },
+    let (waveform, total) = audiolib_audio::waveform_file_range(
+        file,
+        start,
+        params.end_frame,
+        params.buckets,
+        params.colors,
         cancel,
     )?;
+    let end = start + waveform.frames;
     serde_json::to_vec(&WaveformResponse {
         waveform,
         start_frame: start,

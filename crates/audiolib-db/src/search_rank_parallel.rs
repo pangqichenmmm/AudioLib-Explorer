@@ -191,7 +191,7 @@ impl Shared {
         if *remaining == 0 {
             match self
                 .reserved
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                     (used < search_cache::MAX_RANKED_IDS)
                         .then(|| used + (search_cache::MAX_RANKED_IDS - used).min(BUDGET_BATCH))
                 }) {
@@ -252,6 +252,7 @@ impl Parallel<'_> {
     fn partials(
         &mut self,
         cancel: Option<&Arc<AtomicBool>>,
+        mut on_partial: impl FnMut(&search_bm25::PartialStats) -> Result<()>,
     ) -> Result<Option<Vec<search_bm25::PartialStats>>> {
         let mut partials = Vec::with_capacity(self.worker_count);
         while partials.len() < self.worker_count {
@@ -261,7 +262,10 @@ impl Parallel<'_> {
                 return Ok(None);
             }
             match self.prepared.recv_timeout(Duration::from_millis(20)) {
-                Ok(partial) => partials.push(partial),
+                Ok(partial) => {
+                    on_partial(&partial)?;
+                    partials.push(partial);
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.stop(FallbackReason::WorkerUnavailable)?;
                     return Ok(None);
@@ -646,6 +650,62 @@ pub(crate) fn collect(
     )
 }
 
+/// Build one complete immutable ranking on the caller's current transaction.
+/// This is suitable for a writer's uncommitted batch: no provider readers or
+/// auxiliary threads participate, and every DF/N/avgdl comes from this transaction.
+/// The caller must bind the resulting candidate to its exact epoch, publish only
+/// after commit, and drop it on abort. Capacity overflow retains normal fallback.
+pub(crate) fn collect_serial(
+    conn: &Connection,
+    query: String,
+    lengths: Option<Arc<search_bm25::Lengths>>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Arc<Vec<i64>>>> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
+    if conn.is_autocommit() {
+        return Ok(None);
+    }
+    let plan = search_bm25::Prepared::empty(query);
+    let private = lengths.is_some();
+    plan.set_lengths(lengths)?;
+    // The same expression/statistics path as normal serial scoring, without a
+    // global registry/cache mutex held while SQLite enumerates phrase postings.
+    let _registration = private
+        .then(|| search_bm25::register_prepared(conn, plan.clone()))
+        .transpose()?;
+    let sql = if private {
+        "SELECT rowid,rank FROM audio_search WHERE audio_search MATCH ?1 AND rank MATCH 'audiolib_bm25()' ORDER BY rowid ASC"
+    } else {
+        "SELECT rowid,rank FROM audio_search WHERE audio_search MATCH ?1 AND rank MATCH 'bm25()' ORDER BY rowid ASC"
+    };
+    let mut statement = conn.prepare(sql).map_err(db_error)?;
+    let mut rows = statement.query([plan.query()]).map_err(db_error)?;
+    let mut ranked: RankedRows = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        if ranked.len().is_multiple_of(BUDGET_BATCH)
+            && cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        {
+            return Err(Error::Cancelled);
+        }
+        if ranked.len() == search_cache::MAX_RANKED_IDS {
+            return Ok(None);
+        }
+        ranked.push((row.get(0).map_err(db_error)?, row.get(1).map_err(db_error)?));
+    }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
+    ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(Error::Cancelled);
+    }
+    let mut ids = ranked.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    ids.shrink_to_fit();
+    Ok(Some(Arc::new(ids)))
+}
+
 fn collect_inner(
     provider: &SqliteProvider,
     tx: &Connection,
@@ -682,13 +742,7 @@ fn collect_inner(
     // Like rank_document_lengths(), reuse requires this request's stable revision;
     // the Arc remains owned by this pinned snapshot even if a later commit occurs.
     let cached_lengths = if cache_eligible {
-        provider
-            .document_lengths
-            .lock()
-            .map_err(|_| Error::Database("Document-length cache lock was poisoned".into()))?
-            .as_ref()
-            .filter(|(cached_revision, _)| *cached_revision == revision)
-            .map(|(_, lengths)| lengths.clone())
+        provider.cached_document_lengths(tx, revision)?
     } else {
         None
     };
@@ -701,7 +755,8 @@ fn collect_inner(
         )
     };
     // Two-letter and other single-token phrases still overlap all DF work with
-    // length loading. Only a cold positional phrase first waits for exact DFs.
+    // length loading. A cold positional query can defer that scan until the
+    // phrase counts rule out using native lengths for its matches.
     let mut lengths = if defer_lengths {
         None
     } else if cached_lengths.is_some() {
@@ -709,8 +764,17 @@ fn collect_inner(
     } else {
         load_lengths()?
     };
+    let mut length_scan_pending = defer_lengths;
     let prepared_parallel = if let Some(mut active) = parallel.take() {
-        if let Some(partials) = active.partials(cancel)? {
+        // A completed group above the sparse budget proves the full length scan
+        // is needed. Overlap it with the remaining positional phrase counts.
+        if let Some(partials) = active.partials(cancel, |partial| {
+            if length_scan_pending && partial.requires_full_lengths() {
+                lengths = load_lengths()?;
+                length_scan_pending = false;
+            }
+            Ok(())
+        })? {
             plan.complete_preparation(partials)?;
             Some(active)
         } else {
@@ -721,7 +785,7 @@ fn collect_inner(
     };
     let sparse_native_lengths =
         defer_lengths && prepared_parallel.is_some() && plan.sparse_native_lengths();
-    if defer_lengths && !sparse_native_lengths {
+    if length_scan_pending && !sparse_native_lengths {
         check_cancel(cancel)?;
         lengths = load_lengths()?;
     }
@@ -1034,6 +1098,99 @@ mod tests {
     }
 
     #[test]
+    fn serial_candidates_use_uncommitted_writer_statistics_and_keep_abort_private() {
+        let (_directory, provider) = fixture();
+        let query = crate::compile_query(&provider.tokenizer, "metal").unwrap();
+        let mut writer = provider.writer().unwrap();
+        let tx = writer.transaction().unwrap();
+        let previous = search_bm25::load_lengths(&tx, None).unwrap().unwrap();
+        tx.execute(
+            "UPDATE audio_files SET filename='removed.wav',user_tags='' WHERE id=?1",
+            [i64::MIN],
+        )
+        .unwrap();
+        let lengths = search_bm25::apply_length_delta(&tx, &previous, &[i64::MIN], None)
+            .unwrap()
+            .unwrap();
+        let actual = collect_serial(&tx, query.clone(), Some(lengths), None)
+            .unwrap()
+            .unwrap();
+        let mut expected = native(&tx, &query);
+        expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+        assert_eq!(
+            actual.as_slice(),
+            expected
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        assert_eq!(actual.len(), 511);
+        assert!(!actual.contains(&i64::MIN));
+        assert!(
+            collect_serial(&tx, "filename : \"absentserialword\"".into(), None, None)
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(
+            collect_serial(&tx, query.clone(), None, Some(&cancel)),
+            Err(Error::Cancelled)
+        ));
+        tx.rollback().unwrap();
+        assert_eq!(
+            native(&writer, &query).len(),
+            512,
+            "unpublished candidate did not commit the writer transaction"
+        );
+        assert!(!provider.parallel_rank_reserved.load(Ordering::Acquire));
+    }
+
+    #[test]
+    #[ignore = "requires AUDIOLIB_RANKING_SNAPSHOT pointing to a large read-only benchmark library"]
+    fn compound_snapshot_scores_match_native_bm25() {
+        let path = std::env::var_os("AUDIOLIB_RANKING_SNAPSHOT").expect("ranking snapshot");
+        let provider = SqliteProvider::open_read_only(Path::new(&path)).unwrap();
+        let revision = provider.observe_search_revision().unwrap();
+        let mut reader = provider.reader().unwrap();
+        let tx = reader.transaction().unwrap();
+        let query = crate::compile_query(&provider.tokenizer, "metal impact").unwrap();
+        let expected = native(&tx, &query);
+        assert!(!expected.is_empty());
+        assert_eq!(revision, provider.observe_search_revision().unwrap());
+        let plan = search_bm25::Prepared::empty(query);
+        let workers = auxiliary_search_reader_count();
+        assert!(workers > 0);
+        let actual = collect_inner(
+            &provider,
+            &tx,
+            plan.clone(),
+            Snapshot {
+                revision,
+                cache_eligible: true,
+                cancel: None,
+            },
+            None,
+            workers,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(plan.parallel_worthy() && plan.split_points().is_some());
+        assert_native_ranking(&actual, &expected);
+        let max_ulp = actual
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.1.to_bits().abs_diff(b.1.to_bits()))
+            .max()
+            .unwrap();
+        println!(
+            "{} BM25 scores compared, maximum difference {max_ulp} ULP",
+            actual.len()
+        );
+    }
+
+    #[test]
     fn shared_global_statistics_preserve_native_scores_across_extreme_id_ranges() {
         let (_directory, provider) = fixture();
         let mut reader = provider.reader().unwrap();
@@ -1118,7 +1275,7 @@ mod tests {
         assert_eq!(cold.len(), 17);
         assert!(cold_plan.sparse_native_lengths());
         assert!(!cold_plan.has_cached_lengths());
-        assert!(provider.document_lengths.lock().unwrap().is_none());
+        assert!(provider.document_lengths.lock().unwrap().is_empty());
         assert!(!provider.parallel_rank_reserved.load(Ordering::Acquire));
         assert_native_ranking(&cold, &expected);
 
@@ -1134,13 +1291,7 @@ mod tests {
         assert!(warm_plan.has_cached_lengths());
         assert!(Arc::ptr_eq(
             &lengths,
-            &provider
-                .document_lengths
-                .lock()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .1
+            &provider.document_lengths.lock().unwrap().back().unwrap().1
         ));
         assert_eq!(
             cold.iter()
@@ -1188,7 +1339,7 @@ mod tests {
             assert_eq!(plan.has_complex_phrase(), complex);
             assert_eq!(plan.sparse_native_lengths(), sparse);
             assert!(plan.has_cached_lengths());
-            assert!(provider.document_lengths.lock().unwrap().is_some());
+            assert!(!provider.document_lengths.lock().unwrap().is_empty());
             assert_native_ranking(&actual, &expected);
             assert!(!provider.parallel_rank_reserved.load(Ordering::Acquire));
         }
@@ -1235,7 +1386,7 @@ mod tests {
         assert!(matches!(actual, Err(Error::Database(_))));
         assert!(plan.sparse_native_lengths());
         assert!(!plan.has_cached_lengths());
-        assert!(provider.document_lengths.lock().unwrap().is_none());
+        assert!(provider.document_lengths.lock().unwrap().is_empty());
         assert!(!provider.parallel_rank_reserved.load(Ordering::Acquire));
     }
 
@@ -1262,8 +1413,13 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        plan.complete_preparation(active.partials(Some(&cancelled)).unwrap().unwrap())
-            .unwrap();
+        plan.complete_preparation(
+            active
+                .partials(Some(&cancelled), |_| Ok(()))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         assert!(plan.sparse_native_lengths());
         cancelled.store(true, Ordering::Release);
         active.score_gate.decide(false);
@@ -1277,7 +1433,7 @@ mod tests {
             check_cancel(Some(&cancelled)),
             Err(Error::Cancelled)
         ));
-        assert!(provider.document_lengths.lock().unwrap().is_none());
+        assert!(provider.document_lengths.lock().unwrap().is_empty());
         assert_eq!(
             provider
                 .search(&SearchRequest::default())
@@ -1483,7 +1639,11 @@ mod tests {
         // Every worker has published its sole result, and the score gate remains
         // undecided. Cancellation now forces every worker down the error path.
         assert_eq!(
-            active.partials(Some(&cancelled)).unwrap().unwrap().len(),
+            active
+                .partials(Some(&cancelled), |_| Ok(()))
+                .unwrap()
+                .unwrap()
+                .len(),
             AUXILIARY_READERS_MAX
         );
         cancelled.store(true, Ordering::Release);
@@ -1523,7 +1683,10 @@ mod tests {
             if finish_preparation {
                 let lengths = search_bm25::load_lengths(&tx, None).unwrap();
                 plan.set_lengths(lengths).unwrap();
-                let partials = active.partials(Some(&cancelled)).unwrap().unwrap();
+                let partials = active
+                    .partials(Some(&cancelled), |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
                 plan.complete_preparation(partials).unwrap();
                 active.score_gate.decide(true);
             }
